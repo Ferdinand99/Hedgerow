@@ -188,6 +188,7 @@ fn tool() -> Command {
     for var in [
         "CATALOG_SIGNING_KEY",
         "CATALOG_SIGNING_KEY_PASSWORD",
+        "GITHUB_TOKEN",
         "HEDGEROW_TOOL_TEST_ROOT",
         "HEDGEROW_TOOL_TEST_PORT",
     ] {
@@ -409,6 +410,114 @@ async fn build_without_artifacts_fetches_only_latest_json() {
     assert_eq!(env.built().apps[0].latest_version, "0.3.0".parse().unwrap());
     let paths: Vec<String> = env.server.requests().into_iter().map(|r| r.path).collect();
     assert_eq!(paths, vec![LATEST_PATH.to_string()]);
+}
+
+const TOKEN: &str = "ghp_test_token_0123456789";
+
+fn authorization_of(env: &Env, path: &str) -> Vec<Option<String>> {
+    env.server
+        .requests()
+        .into_iter()
+        .filter(|r| r.path == path)
+        .map(|r| r.header("authorization").map(String::from))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_sends_github_token_to_the_api_host_only() {
+    let env = Env::start(release("0.3.0")).await;
+    let source = env.source(|_| {});
+    let mut cmd = env.build(&source);
+    cmd.env("GITHUB_TOKEN", TOKEN);
+    let out = run(cmd).await;
+    out.clone().assert().success();
+    let bearer = Some(format!("Bearer {TOKEN}"));
+    // The installers are asked for at api.github.com; latest.json is at github.com.
+    assert_eq!(authorization_of(&env, WIN_PATH), vec![bearer.clone()]);
+    assert_eq!(authorization_of(&env, MAC_PATH), vec![bearer]);
+    assert_eq!(authorization_of(&env, LATEST_PATH), vec![None]);
+    // And the token is not shown anywhere.
+    assert!(!String::from_utf8_lossy(&out.stdout).contains(TOKEN));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains(TOKEN));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_without_a_github_token_sends_no_authorization() {
+    for token in [None, Some(""), Some("  ")] {
+        let env = Env::start(release("0.3.0")).await;
+        let source = env.source(|_| {});
+        let mut cmd = env.build(&source);
+        if let Some(token) = token {
+            cmd.env("GITHUB_TOKEN", token);
+        }
+        run(cmd).await.assert().success();
+        for request in env.server.requests() {
+            assert_eq!(request.header("authorization"), None, "{}", request.path);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_github_token_does_not_follow_a_redirect_to_another_host() {
+    // api.github.com redirects the download of an asset to another host. Here that is 127.0.0.1,
+    // another host of the test server.
+    let mut routes = release("0.3.0");
+    routes.insert(
+        WIN_PATH.to_string(),
+        Reply::Redirect("https://127.0.0.1:{port}/storage/win".into()),
+    );
+    routes.insert("/storage/win".to_string(), Reply::Ok(WIN_BYTES.to_vec()));
+    let env = Env::start(routes).await;
+    let source = env.source(|_| {});
+    let mut cmd = env.build(&source);
+    cmd.env("GITHUB_TOKEN", TOKEN);
+    run(cmd).await.assert().success();
+    assert_eq!(
+        authorization_of(&env, WIN_PATH),
+        vec![Some(format!("Bearer {TOKEN}"))]
+    );
+    assert_eq!(authorization_of(&env, "/storage/win"), vec![None]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_github_refusal_tells_about_the_token() {
+    for (path, status) in [(WIN_PATH, 403), (LATEST_PATH, 429)] {
+        let mut routes = release("0.3.0");
+        routes.insert(path.to_string(), Reply::Status(status));
+        let env = Env::start(routes).await;
+        let source = env.source(|_| {});
+
+        // Without a token: say that it is probably the limit, and what to do.
+        let out = run(env.build(&source)).await;
+        out.clone().assert().failure();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(stderr.contains(&format!("status {status}")), "{stderr}");
+        assert!(stderr.contains("limit"), "{stderr}");
+        assert!(stderr.contains("Set GITHUB_TOKEN"), "{stderr}");
+
+        // With one: do not tell to set it again, and never show it.
+        let mut cmd = env.build(&source);
+        cmd.env("GITHUB_TOKEN", TOKEN);
+        let out = run(cmd).await;
+        out.clone().assert().failure();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(stderr.contains("GITHUB_TOKEN is set"), "{stderr}");
+        assert!(!stderr.contains("Set GITHUB_TOKEN"), "{stderr}");
+        assert!(!stderr.contains(TOKEN), "{stderr}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_github_token_that_is_not_a_header_value_is_refused_without_showing_it() {
+    let env = Env::start(release("0.3.0")).await;
+    let source = env.source(|_| {});
+    let mut cmd = env.build(&source);
+    cmd.env("GITHUB_TOKEN", "abc\u{1}def");
+    let out = run(cmd).await;
+    out.clone().assert().failure();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(stderr.contains("GITHUB_TOKEN"), "{stderr}");
+    assert!(!stderr.contains("abc"), "{stderr}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
