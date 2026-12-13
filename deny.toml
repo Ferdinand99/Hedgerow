@@ -5,7 +5,12 @@
 # An ignore that no longer matches anything in Cargo.lock fails the check, so stale ignores get
 # removed.
 unused-ignored-advisory = "deny"
-ignore = []
+ignore = [
+    # gpui 0.3.0 depends on ttf-parser directly and its author has stopped maintaining it. It is
+    # an unmaintained-crate notice, not a vulnerability, and there is no upgrade to move to. Look
+    # at it again with every gpui release (gpui upgrades are PRs of their own).
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser is unmaintained; gpui 0.3.0 depends on it directly, no known vulnerability" },
+]
 
 [licenses]
 # Licences of the crates we depend on. Copyleft is not on this list. The project's own crates
