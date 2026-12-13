@@ -52,8 +52,8 @@ use std::fmt;
 
 pub use freshness::{freshness, Freshness, CLOCK_SKEW_TOLERANCE};
 pub use model::{
-    AppEntry, AppId, Catalog, Feature, InvalidAppId, KeyId, License, Localized, MacTarget,
-    Platforms, Screenshot, Theme, WindowsTarget,
+    AppEntry, AppId, Catalog, Feature, Illustration, InvalidAppId, KeyId, License, Localized,
+    MacTarget, News, Platforms, Screenshot, Theme, WindowsTarget,
 };
 pub use validate::{parse_and_validate, APP_RELEASE_ACCOUNT, APP_RELEASE_REPOS};
 pub use verify::{

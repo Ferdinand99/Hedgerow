@@ -29,7 +29,16 @@
         "darwin_universal": { "bundle_id": "net.opland.nimblenewt", "app_name": "Nimble Newt.app" }
       },
       "license": "free",
-      "features": [{ "id": "sync", "license": "free" }]
+      "features": [{ "id": "sync", "license": "free" }],
+      "illustration": {
+        "light": "https://hedgerow.tools/assets/apps/nimble-newt-illustration-light.png",
+        "dark": "https://hedgerow.tools/assets/apps/nimble-newt-illustration-dark.png"
+      },
+      "news": {
+        "title": { "en": "Something new", "nb": "Noe nytt" },
+        "text": { "en": "A short line about it.", "nb": "En kort linje om det." },
+        "published_at": "2026-12-10T12:00:00Z"
+      }
     },
     {
       "id": "patient-partridge",

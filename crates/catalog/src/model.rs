@@ -50,6 +50,32 @@ pub struct AppEntry {
     pub license: License,
     #[serde(default)]
     pub features: Vec<Feature>,
+    /// A drawing of the app for the launcher, one per theme. Optional.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub illustration: Option<Illustration>,
+    /// A short news item about the app, shown by the launcher. Optional.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub news: Option<News>,
+}
+
+/// The illustration of an app in both themes. The names say which theme the file is for, not
+/// the colour of the lines: `light` has dark strokes (for the light theme) and `dark` has light
+/// strokes (for the dark theme).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Illustration {
+    pub light: Url,
+    pub dark: Url,
+}
+
+/// A news item of an app. The launcher shows the newest one of all the apps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct News {
+    /// 1 to 60 characters in each language.
+    pub title: Localized,
+    /// 1 to 160 characters in each language.
+    pub text: Localized,
+    /// When the news was published; not after `generated_at` of the catalog.
+    pub published_at: Timestamp,
 }
 
 /// The identifier of an app: lowercase letters, digits and dashes, 1 to 40 characters. It is

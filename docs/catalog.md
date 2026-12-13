@@ -57,9 +57,39 @@ Per app:
 | `platforms.darwin_universal` | `{ bundle_id, app_name }`; `app_name` ends in `.app`. |
 | `license` | `"free"` or `"required"`. `required` is shown as not available yet. |
 | `features` | `[{ id, license }]`. |
+| `illustration` | Optional. `{ light, dark }`, two `https` addresses on `hedgerow.tools` (no port, no escapes, the same rule as `icon_url`). The names say which theme the picture is for: `light` is for the light theme (dark strokes) and `dark` is for the dark theme (light strokes). Both are needed when the field is there. |
+| `news` | Optional. `{ title, text, published_at }`. `title` and `text` are `{ en, nb }` with both languages filled in; the title is 1 to 60 characters and the text 1 to 160 characters (counted as characters, not bytes), with no control or invisible characters (a line break is one). `published_at` is RFC 3339 and not after the catalog's `generated_at`. |
 
 At least one platform is needed. Names that end up in the file system must not contain `/`, `\` or
 `..`.
+
+### Illustration and news
+
+`illustration` and `news` are optional and are signed with the rest of the catalog. A launcher that
+does not know them ignores them, so they do not change `schema`. The launcher shows the newest
+`news` of all the apps (the latest `published_at`) in the "Nytt i Hedgerow" banner, together with
+the `illustration` of the app that the news belongs to, in the picture for the current theme. An
+app without an `illustration` shows the banner without a picture. To take the banner away, remove
+the `news` field from the source; the next catalog no longer has it.
+
+```json
+"illustration": {
+  "light": "https://hedgerow.tools/assets/apps/patient-partridge-illustration-light.png",
+  "dark": "https://hedgerow.tools/assets/apps/patient-partridge-illustration-dark.png"
+},
+"news": {
+  "title": { "en": "Annotations in Patient Partridge", "nb": "Merknader i Patient Partridge" },
+  "text": {
+    "en": "Highlight text and add comments to PDF files.",
+    "nb": "Marker tekst og legg til kommentarer i PDF-filer."
+  },
+  "published_at": "2026-12-13T12:00:00Z"
+}
+```
+
+The tool copies both fields from the source into the catalog as they are, after the rules above
+have been checked on the bytes it writes. A `published_at` that is later than the time of the build
+stops the build.
 
 ## The source file
 

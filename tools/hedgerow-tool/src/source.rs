@@ -7,7 +7,8 @@
 //! before it is written.
 
 use hedgerow_catalog::{
-    AppEntry, AppId, Feature, License, Localized, Platforms, Screenshot, MAX_CATALOG_BYTES,
+    AppEntry, AppId, Feature, Illustration, License, Localized, News, Platforms, Screenshot,
+    MAX_CATALOG_BYTES,
 };
 use semver::Version;
 use serde::Deserialize;
@@ -44,6 +45,10 @@ pub struct SourceApp {
     pub license: License,
     #[serde(default)]
     pub features: Vec<Feature>,
+    #[serde(default)]
+    pub illustration: Option<Illustration>,
+    #[serde(default)]
+    pub news: Option<News>,
 }
 
 impl SourceApp {
@@ -65,6 +70,8 @@ impl SourceApp {
             platforms: self.platforms,
             license: self.license,
             features: self.features,
+            illustration: self.illustration,
+            news: self.news,
         }
     }
 }

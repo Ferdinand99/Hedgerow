@@ -34,6 +34,16 @@ fn the_fixture_is_valid() {
     assert_eq!(c.apps[0].id.as_str(), "nimble-newt");
     assert_eq!(c.apps[0].screenshots[0].theme, Theme::Light);
     assert_eq!(c.apps[0].license, License::Free);
+    let illustration = c.apps[0].illustration.as_ref().unwrap();
+    assert!(illustration
+        .light
+        .path()
+        .ends_with("-illustration-light.png"));
+    assert!(illustration.dark.path().ends_with("-illustration-dark.png"));
+    let news = c.apps[0].news.as_ref().unwrap();
+    assert_eq!(news.title.nb, "Noe nytt");
+    assert_eq!(news.published_at.to_string(), "2026-12-10T12:00:00Z");
+    assert!(c.apps[1].illustration.is_none() && c.apps[1].news.is_none());
     assert!(c.apps[0].platforms.windows_x86_64.is_some());
     assert!(c.apps[0].platforms.darwin_universal.is_some());
     assert!(c.apps[1].platforms.darwin_universal.is_none());
@@ -587,4 +597,180 @@ fn bundle_ids_follow_reverse_dns_parts() {
         app(v)["platforms"]["darwin_universal"]["bundle_id"] = json!("net.opland.nimble-newt")
     }))
     .is_ok());
+}
+
+// ---- illustration and news ----------------------------------------------------------------
+
+#[test]
+fn illustration_and_news_are_optional() {
+    let c = parse(&with(|v| {
+        let a = app(v).as_object_mut().unwrap();
+        a.remove("illustration");
+        a.remove("news");
+    }))
+    .unwrap();
+    assert!(c.apps[0].illustration.is_none() && c.apps[0].news.is_none());
+}
+
+#[test]
+fn absent_illustration_and_news_are_not_written_back() {
+    let c = parse(&fixture_bytes()).unwrap();
+    let value = serde_json::to_value(&c).unwrap();
+    assert!(value["apps"][0].get("illustration").is_some());
+    assert!(value["apps"][0].get("news").is_some());
+    assert!(value["apps"][1].get("illustration").is_none());
+    assert!(value["apps"][1].get("news").is_none());
+}
+
+#[test]
+fn illustration_needs_both_themes() {
+    assert!(matches!(
+        parse(&with(|v| {
+            app(v)["illustration"]
+                .as_object_mut()
+                .unwrap()
+                .remove("dark");
+        })),
+        Err(CatalogError::BadJson(_))
+    ));
+}
+
+#[test]
+fn illustration_on_foreign_host_is_invalid() {
+    invalid("illustration.light", |v| {
+        app(v)["illustration"]["light"] = json!("https://example.com/l.png")
+    });
+    invalid("illustration.dark", |v| {
+        app(v)["illustration"]["dark"] = json!("https://example.com/d.png")
+    });
+}
+
+#[test]
+fn illustration_follows_the_same_url_rules_as_the_icon() {
+    for url in [
+        "http://hedgerow.tools/i.png",
+        "https://hedgerow.tools.evil.example/i.png",
+        "https://sub.hedgerow.tools/i.png",
+        "https://hedgerow.tools:8443/i.png",
+        "https://user:pw@hedgerow.tools/i.png",
+        "https://hedgerow.tools/a%2e%2e/i.png",
+    ] {
+        invalid("illustration.light", |v| {
+            app(v)["illustration"]["light"] = json!(url)
+        });
+        invalid("illustration.dark", |v| {
+            app(v)["illustration"]["dark"] = json!(url)
+        });
+    }
+}
+
+#[test]
+fn news_title_and_text_must_not_be_empty() {
+    for (part, lang) in [
+        ("title", "en"),
+        ("title", "nb"),
+        ("text", "en"),
+        ("text", "nb"),
+    ] {
+        for value in ["", "   "] {
+            invalid(&format!("news.{part}.{lang}"), |v| {
+                app(v)["news"][part][lang] = json!(value)
+            });
+        }
+    }
+}
+
+#[test]
+fn news_title_is_at_most_60_characters_in_both_languages() {
+    for lang in ["en", "nb"] {
+        let ok = parse(&with(|v| {
+            app(v)["news"]["title"][lang] = json!("a".repeat(60))
+        }));
+        assert!(ok.is_ok(), "60 characters are allowed ({lang})");
+        invalid(&format!("news.title.{lang}"), |v| {
+            app(v)["news"]["title"][lang] = json!("a".repeat(61))
+        });
+    }
+}
+
+#[test]
+fn news_text_is_at_most_160_characters_in_both_languages() {
+    for lang in ["en", "nb"] {
+        let ok = parse(&with(|v| {
+            app(v)["news"]["text"][lang] = json!("a".repeat(160))
+        }));
+        assert!(ok.is_ok(), "160 characters are allowed ({lang})");
+        invalid(&format!("news.text.{lang}"), |v| {
+            app(v)["news"]["text"][lang] = json!("a".repeat(161))
+        });
+    }
+}
+
+#[test]
+fn news_length_counts_characters_not_bytes() {
+    // 60 letters of two bytes each is 120 bytes but 60 characters.
+    let title = "\u{e6}".repeat(60);
+    assert!(parse(&with(|v| app(v)["news"]["title"]["nb"] = json!(title))).is_ok());
+    let text = "\u{f8}".repeat(160);
+    assert!(parse(&with(|v| app(v)["news"]["text"]["nb"] = json!(text))).is_ok());
+    // One character too many is refused even when it is a single code point of four bytes.
+    let title = format!("{}\u{1f33f}", "a".repeat(60));
+    invalid("news.title.en", |v| {
+        app(v)["news"]["title"]["en"] = json!(title)
+    });
+}
+
+#[test]
+fn news_text_must_not_contain_control_or_invisible_characters() {
+    for bad in [
+        "line\nbreak",
+        "tab\there",
+        "nul\u{0}",
+        "esc\u{1b}[0m",
+        "del\u{7f}",
+        "c1\u{85}",
+        "zero\u{200b}width",
+        "bidi\u{202e}text",
+    ] {
+        invalid("news.title.en", |v| {
+            app(v)["news"]["title"]["en"] = json!(bad)
+        });
+        invalid("news.text.nb", |v| {
+            app(v)["news"]["text"]["nb"] = json!(bad)
+        });
+    }
+}
+
+#[test]
+fn news_may_not_be_published_after_the_catalog_was_generated() {
+    // generated_at of the fixture is 2026-12-13T00:00:00Z.
+    assert!(parse(&with(|v| {
+        app(v)["news"]["published_at"] = json!("2026-12-13T00:00:00Z")
+    }))
+    .is_ok());
+    invalid("news.published_at", |v| {
+        app(v)["news"]["published_at"] = json!("2026-12-13T00:00:01Z")
+    });
+    invalid("news.published_at", |v| {
+        app(v)["news"]["published_at"] = json!("2027-01-01T00:00:00Z")
+    });
+}
+
+#[test]
+fn news_without_a_valid_time_is_bad_json() {
+    assert!(matches!(
+        parse(&with(
+            |v| app(v)["news"]["published_at"] = json!("yesterday")
+        )),
+        Err(CatalogError::BadJson(_))
+    ));
+    assert!(matches!(
+        parse(&with(|v| {
+            app(v)["news"]
+                .as_object_mut()
+                .unwrap()
+                .remove("published_at");
+        })),
+        Err(CatalogError::BadJson(_))
+    ));
 }

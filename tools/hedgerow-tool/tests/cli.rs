@@ -670,6 +670,89 @@ async fn build_validates_what_it_writes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn build_copies_illustration_and_news_unchanged() {
+    let env = Env::start(release("0.3.0")).await;
+    let source = env.source(|_| {});
+    let mut cmd = env.build(&source);
+    cmd.arg("--no-artifacts");
+    run(cmd).await.assert().success();
+    let c = env.built();
+    let illustration = c.apps[0].illustration.as_ref().expect("an illustration");
+    assert_eq!(
+        illustration.light.as_str(),
+        "https://hedgerow.tools/assets/apps/nimble-newt-illustration-light.png"
+    );
+    assert_eq!(
+        illustration.dark.as_str(),
+        "https://hedgerow.tools/assets/apps/nimble-newt-illustration-dark.png"
+    );
+    let news = c.apps[0].news.as_ref().expect("a news item");
+    assert_eq!(news.title.en, "Something new");
+    assert_eq!(news.title.nb, "Noe nytt");
+    assert_eq!(news.text.en, "A short line about it.");
+    assert_eq!(news.text.nb, "En kort linje om det.");
+    assert_eq!(news.published_at.to_string(), "2026-12-10T12:00:00Z");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_leaves_out_illustration_and_news_when_the_source_has_none() {
+    let env = Env::start(release("0.3.0")).await;
+    let source = env.source(|v| {
+        let app = v["apps"][0].as_object_mut().unwrap();
+        app.remove("illustration");
+        app.remove("news");
+    });
+    let mut cmd = env.build(&source);
+    cmd.arg("--no-artifacts");
+    run(cmd).await.assert().success();
+    let text = std::fs::read_to_string(env.path("catalog.json")).unwrap();
+    assert!(
+        !text.contains("illustration") && !text.contains("news"),
+        "{text}"
+    );
+    let c = env.built();
+    assert!(c.apps[0].illustration.is_none() && c.apps[0].news.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_refuses_an_illustration_on_a_foreign_host() {
+    let env = Env::start(release("0.3.0")).await;
+    let source =
+        env.source(|v| v["apps"][0]["illustration"]["dark"] = "https://example.com/d.png".into());
+    run(env.build(&source))
+        .await
+        .assert()
+        .failure()
+        .stderr(contains("illustration.dark"));
+    assert!(!env.path("catalog.json").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_refuses_news_published_after_the_build_time() {
+    let env = Env::start(release("0.3.0")).await;
+    let source =
+        env.source(|v| v["apps"][0]["news"]["published_at"] = "2026-12-13T00:00:01Z".into());
+    run(env.build(&source))
+        .await
+        .assert()
+        .failure()
+        .stderr(contains("news.published_at"));
+    assert!(!env.path("catalog.json").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_refuses_a_news_title_that_is_too_long() {
+    let env = Env::start(release("0.3.0")).await;
+    let source = env.source(|v| v["apps"][0]["news"]["title"]["nb"] = "x".repeat(61).into());
+    run(env.build(&source))
+        .await
+        .assert()
+        .failure()
+        .stderr(contains("news.title.nb"));
+    assert!(!env.path("catalog.json").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn build_takes_revoked_keys_from_the_source() {
     let env = Env::start(release("0.3.0")).await;
     let source = env.source(|v| v["revoked_key_ids"] = serde_json::json!(["E7620F1842B4E81F"]));
