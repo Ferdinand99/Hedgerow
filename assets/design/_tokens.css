@@ -19,9 +19,18 @@
   --text: light-dark(#1d1d1f, #f5f5f7);
   --text-2: light-dark(#6e6e73, #a1a1a6);
 
-  /* Brand: links, focus, selection and the main button. Used sparingly. */
-  --brand: light-dark(#6656e8, #8b7dff);
+  /* Brand (hedge green, the launcher only: the other Hedgerow apps keep their own colour): the
+     main button, links, focus and selection. Used sparingly. */
+  --brand: light-dark(#3f7d45, #8cc084);
   --on-brand: light-dark(#ffffff, #0b0b0d);
+  --link: light-dark(#2f5f35, #a9d3a2);
+  --link-hover: light-dark(#1f4a25, #c6e3c0);
+  --brand-soft: light-dark(rgba(63, 125, 69, 0.12), rgba(140, 192, 132, 0.13));
+
+  /* The side menu and the cards sit one step off the window. */
+  --sidebar: light-dark(#ececf0, #111113);
+  --card: light-dark(#ffffff, #141416);
+  --text-muted: light-dark(#636366, #8e8e93);
 
   /* Status colours: for meaning only. */
   --ok: light-dark(#34c759, #30d158);

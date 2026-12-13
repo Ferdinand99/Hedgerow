@@ -73,7 +73,7 @@ fn css_dark(name: &str) -> Rgba {
     light_dark(name).1
 }
 
-fn colors(p: &Palette) -> [(&'static str, Rgba); 12] {
+fn colors(p: &Palette) -> [(&'static str, Rgba); 18] {
     [
         ("bg", p.bg),
         ("surface", p.surface),
@@ -83,6 +83,12 @@ fn colors(p: &Palette) -> [(&'static str, Rgba); 12] {
         ("line", p.line),
         ("brand", p.brand),
         ("on-brand", p.on_brand),
+        ("link", p.link),
+        ("link-hover", p.link_hover),
+        ("brand-soft", p.brand_soft),
+        ("sidebar", p.sidebar),
+        ("card", p.card),
+        ("text-muted", p.text_muted),
         ("ok", p.ok),
         ("warn", p.warn),
         ("bad", p.bad),
@@ -138,4 +144,30 @@ fn secondary_text_and_brand_button_are_readable() {
 fn contrast_of_black_on_white_is_21() {
     let ratio = contrast(Rgba(0x000000ff), Rgba(0xffffffff));
     assert!((ratio - 21.0).abs() < 0.001, "{ratio}");
+}
+
+#[test]
+fn the_brand_is_hedge_green_in_both_themes() {
+    assert_eq!(DARK.brand, Rgba(0x8cc084ff));
+    assert_eq!(DARK.on_brand, Rgba(0x0b0b0dff));
+    assert_eq!(LIGHT.brand, Rgba(0x3f7d45ff));
+    assert_eq!(LIGHT.on_brand, Rgba(0xffffffff));
+}
+
+#[test]
+fn links_and_muted_text_are_readable() {
+    assert!(contrast(LIGHT.link, LIGHT.bg) >= 4.5);
+    assert!(contrast(DARK.link, DARK.bg) >= 4.5);
+    assert!(contrast(LIGHT.link, LIGHT.card) >= 4.5);
+    assert!(contrast(DARK.link, DARK.card) >= 4.5);
+    assert!(contrast(LIGHT.text_muted, LIGHT.sidebar) >= 4.5);
+    assert!(contrast(DARK.text_muted, DARK.sidebar) >= 4.5);
+}
+
+#[test]
+fn the_paper_of_the_news_is_readable_in_both_themes() {
+    use hedgerow_ui_model::PAPER;
+    assert!(contrast(PAPER.title, PAPER.background) >= 4.5);
+    assert!(contrast(PAPER.body, PAPER.background) >= 4.5);
+    assert!(contrast(PAPER.accent, PAPER.background) >= 4.5);
 }
