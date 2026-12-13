@@ -154,6 +154,13 @@ impl Fetcher {
     /// The newest releases of a repository, as the GitHub API lists them (for the news). `repo`
     /// must already be one of the account of the apps (see `source::is_news_source_repo`).
     pub async fn releases_list(&self, repo: &str) -> Result<Vec<u8>, String> {
+        // The source file was checked when it was read; the address is never made from anything
+        // else.
+        if !crate::source::is_news_source_repo(repo) {
+            return Err(format!(
+                "{repo:?} is not a repository of the account of the apps"
+            ));
+        }
         let url = Url::parse(&format!(
             "https://{TOKEN_HOST}/repos/{repo}/releases?per_page=30"
         ))

@@ -8,14 +8,19 @@
 //! written by hand: they must pass the rules of the format, and the tool signs nothing that does
 //! not.
 //!
-//! A source that cannot be read (the network, a body that is not what was expected, an item that
-//! breaks a rule) is reported on stderr and left out. News is decoration and must not stop the
-//! catalog of the apps from being built. A hand-written override that breaks a rule is a mistake
-//! in the source file and does stop the build.
+//! What is written by hand is checked first and strictly: every news source, every override and
+//! every hand-written item must pass the rules of the format, or the build stops, whatever the
+//! releases say. Only what comes from the releases is lenient. A source whose releases cannot be
+//! read (the network, a reply that is too large or not what was expected) keeps its item from the
+//! previous catalog, when there is one; a source whose release makes an item that breaks a rule is
+//! left out. Both are reported on stderr. News is decoration and must not stop the catalog of the
+//! apps from being built.
 
 use std::collections::HashSet;
 
-use hedgerow_catalog::{check_news_item, Localized, NewsItem, MAX_NEWS_ITEMS};
+use hedgerow_catalog::{
+    check_news_item, is_hidden_format, Illustration, Localized, NewsItem, MAX_NEWS_ITEMS,
+};
 use jiff::Timestamp;
 use semver::Version;
 use serde::Deserialize;
@@ -46,35 +51,52 @@ struct Release {
 }
 
 /// Everything the news sources make, together with the hand-written `manual` items: newest first
-/// and cut to [`MAX_NEWS_ITEMS`]. `app_ids` are the ids of the apps of the catalog.
+/// and cut to [`MAX_NEWS_ITEMS`]. `app_ids` are the ids of the apps of the catalog and `previous`
+/// are the news items of the previous catalog (kept for a source that cannot be read now).
 pub async fn build_news(
     fetcher: &Fetcher,
     sources: &[SourceNewsSource],
     overrides: &[SourceNewsOverride],
     manual: Vec<NewsItem>,
+    previous: &[NewsItem],
     now: Timestamp,
     app_ids: &HashSet<&str>,
 ) -> Result<Vec<NewsItem>, String> {
+    check_hand_written(sources, overrides, &manual, now, app_ids)?;
+    let mut taken: HashSet<String> = manual.iter().map(|i| i.id.clone()).collect();
     let mut items = manual;
-    let manual_ids: HashSet<String> = items.iter().map(|i| i.id.clone()).collect();
     for source in sources {
         let made = match news_for_source(fetcher, source, overrides, now, app_ids).await {
-            Ok(Some(item)) => item,
-            Ok(None) => continue,
-            Err(Problem::Skip(why)) => {
+            Outcome::Item(item) => *item,
+            Outcome::NoRelease => continue,
+            Outcome::Rejected(why) => {
                 eprintln!("warning: news source {}: {why}; it is left out", source.id);
                 continue;
             }
-            Err(Problem::Stop(why)) => return Err(format!("news override: {why}")),
+            Outcome::Unreadable(why) => {
+                match previous_item(previous, source.id.as_str(), now, app_ids) {
+                    Some(old) => {
+                        eprintln!(
+                            "warning: news source {}: {why}; the item {} of the previous catalog is kept",
+                            source.id, old.id
+                        );
+                        old
+                    }
+                    None => {
+                        eprintln!("warning: news source {}: {why}; it is left out", source.id);
+                        continue;
+                    }
+                }
+            }
         };
-        if manual_ids.contains(&made.id) {
+        if !taken.insert(made.id.clone()) {
             eprintln!(
-                "note: news source {}: the item {} is already written by hand; the hand-written one stays",
+                "note: news source {}: the item {} is already there; the first one stays",
                 source.id, made.id
             );
             continue;
         }
-        eprintln!("news {}: made from the release", made.id);
+        eprintln!("news {}: ready", made.id);
         items.push(made);
     }
     sort_and_cut(&mut items);
@@ -92,11 +114,118 @@ fn sort_and_cut(items: &mut Vec<NewsItem>) {
     items.truncate(MAX_NEWS_ITEMS);
 }
 
-enum Problem {
-    /// Leave this source out and go on.
-    Skip(String),
-    /// The source file is wrong; stop.
-    Stop(String),
+/// What is written by hand must be right whatever the releases say: the hand-written items (rules,
+/// unique ids, at most [`MAX_NEWS_ITEMS`]), and every source and every override, each tried as an
+/// item with placeholder text so that a mistake in `app_name`, `app_id`, `illustration` or `link`,
+/// or in the text of an override for a version that is not out yet, stops the build now.
+fn check_hand_written(
+    sources: &[SourceNewsSource],
+    overrides: &[SourceNewsOverride],
+    manual: &[NewsItem],
+    now: Timestamp,
+    app_ids: &HashSet<&str>,
+) -> Result<(), String> {
+    if manual.len() > MAX_NEWS_ITEMS {
+        return Err(format!(
+            "news has {} items, at most {MAX_NEWS_ITEMS} are allowed",
+            manual.len()
+        ));
+    }
+    let mut ids = HashSet::new();
+    for item in manual {
+        if !ids.insert(item.id.as_str()) {
+            return Err(format!("news {:?} is listed twice", item.id));
+        }
+        check_news_item(item, now, app_ids).map_err(|e| e.to_string())?;
+    }
+    let placeholder = || Localized {
+        en: "x".to_string(),
+        nb: "x".to_string(),
+    };
+    for source in sources {
+        let probe = make_item(
+            source,
+            &Version::new(0, 0, 0),
+            placeholder(),
+            placeholder(),
+            now,
+        );
+        check_news_item(&probe, now, app_ids)
+            .map_err(|e| format!("news_sources {}: {e}", source.id))?;
+    }
+    for o in overrides {
+        let Some(source) = sources.iter().find(|s| s.id == o.source) else {
+            continue;
+        };
+        let (title, text) = (localized(&o.title), localized(&o.text));
+        let probe = make_item(source, &o.version, title, text, now);
+        check_news_item(&probe, now, app_ids)
+            .map_err(|e| format!("news_overrides {} {}: {e}", o.source, o.version))?;
+    }
+    Ok(())
+}
+
+fn localized(l: &crate::source::SourceLocalized) -> Localized {
+    Localized {
+        en: l.en.clone(),
+        nb: l.nb.clone(),
+    }
+}
+
+/// The item of `source` for this release.
+fn make_item(
+    source: &SourceNewsSource,
+    version: &Version,
+    title: Localized,
+    text: Localized,
+    published_at: Timestamp,
+) -> NewsItem {
+    NewsItem {
+        id: item_id(source.id.as_str(), version),
+        app_name: source.app_name.clone(),
+        app_id: source.app_id.clone(),
+        title,
+        text,
+        published_at,
+        illustration: source.illustration.as_ref().map(|i| Illustration {
+            light: i.light.clone(),
+            dark: i.dark.clone(),
+        }),
+        link: source.link.clone(),
+    }
+}
+
+/// The newest item of the previous catalog that this source made: its id is the source id, a dash
+/// and then only digits and dashes (the version). It must still pass the rules, so a catalog that
+/// is not as it should be cannot bring an item in.
+fn previous_item(
+    previous: &[NewsItem],
+    source_id: &str,
+    now: Timestamp,
+    app_ids: &HashSet<&str>,
+) -> Option<NewsItem> {
+    let prefix = format!("{source_id}-");
+    previous
+        .iter()
+        .filter(|i| {
+            i.id.strip_prefix(&prefix).is_some_and(|rest| {
+                !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+            })
+        })
+        .filter(|i| check_news_item(i, now, app_ids).is_ok())
+        .max_by(|a, b| a.published_at.cmp(&b.published_at))
+        .cloned()
+}
+
+/// What a source came to.
+enum Outcome {
+    Item(Box<NewsItem>),
+    /// The repository has no release of the app (no tag with the prefix and a plain version).
+    NoRelease,
+    /// The releases could not be fetched or read.
+    Unreadable(String),
+    /// The release makes an item that breaks a rule of the catalog.
+    Rejected(String),
 }
 
 async fn news_for_source(
@@ -105,47 +234,32 @@ async fn news_for_source(
     overrides: &[SourceNewsOverride],
     now: Timestamp,
     app_ids: &HashSet<&str>,
-) -> Result<Option<NewsItem>, Problem> {
-    let bytes = fetcher
-        .releases_list(&source.repo)
-        .await
-        .map_err(|e| Problem::Skip(format!("the releases of {}: {e}", source.repo)))?;
-    let releases: Vec<Release> = serde_json::from_slice(&bytes).map_err(|e| {
-        Problem::Skip(format!(
-            "the releases of {} are not readable: {e}",
-            source.repo
-        ))
-    })?;
-    let Some((version, release)) = newest_release(&releases, &source.tag_prefix) else {
-        return Ok(None);
+) -> Outcome {
+    let bytes = match fetcher.releases_list(&source.repo).await {
+        Ok(bytes) => bytes,
+        Err(e) => return Outcome::Unreadable(format!("the releases of {}: {e}", source.repo)),
     };
-    let published_at: Timestamp = release
-        .published_at
-        .as_deref()
-        .and_then(|t| t.parse().ok())
-        .ok_or_else(|| {
-            Problem::Skip(format!(
-                "release {} has no readable published_at",
-                release.tag_name
+    let releases: Vec<Release> = match serde_json::from_slice(&bytes) {
+        Ok(releases) => releases,
+        Err(e) => {
+            return Outcome::Unreadable(format!(
+                "the releases of {} are not readable: {e}",
+                source.repo
             ))
-        })?;
+        }
+    };
+    let Some((version, published_at, release)) = newest_release(&releases, &source.tag_prefix)
+    else {
+        return Outcome::NoRelease;
+    };
     // A release cannot be from the future of the catalog.
     let published_at = published_at.min(now);
 
-    let hand_written = overrides
+    let (title, text) = match overrides
         .iter()
-        .find(|o| o.source == source.id && o.version == version);
-    let (title, text) = match hand_written {
-        Some(o) => (
-            Localized {
-                en: o.title.en.clone(),
-                nb: o.title.nb.clone(),
-            },
-            Localized {
-                en: o.text.en.clone(),
-                nb: o.text.nb.clone(),
-            },
-        ),
+        .find(|o| o.source == source.id && o.version == version)
+    {
+        Some(o) => (localized(&o.title), localized(&o.text)),
         None => {
             let title = format!("{} {version}", source.app_name);
             let text = release.body.as_deref().and_then(feature_text);
@@ -167,30 +281,12 @@ async fn news_for_source(
             )
         }
     };
-    let item = NewsItem {
-        id: item_id(source.id.as_str(), &version),
-        app_name: source.app_name.clone(),
-        app_id: source.app_id.clone(),
-        title,
-        text,
-        published_at,
-        illustration: source
-            .illustration
-            .as_ref()
-            .map(|i| hedgerow_catalog::Illustration {
-                light: i.light.clone(),
-                dark: i.dark.clone(),
-            }),
-        link: source.link.clone(),
-    };
+    let item = make_item(source, &version, title, text, published_at);
     match check_news_item(&item, now, app_ids) {
-        Ok(()) => Ok(Some(item)),
-        Err(e) if hand_written.is_some() => {
-            Err(Problem::Stop(format!("{} {version}: {e}", source.id)))
-        }
-        Err(e) => Err(Problem::Skip(format!(
+        Ok(()) => Outcome::Item(Box::new(item)),
+        Err(e) => Outcome::Rejected(format!(
             "the item for {version} breaks a rule of the catalog: {e}"
-        ))),
+        )),
     }
 }
 
@@ -213,7 +309,10 @@ fn plain_version(text: &str) -> Option<Version> {
 
 /// The newest release that is not a draft or a prerelease and whose tag is `prefix` followed by a
 /// plain version. Newest is by `published_at`, then by version.
-fn newest_release<'a>(releases: &'a [Release], prefix: &str) -> Option<(Version, &'a Release)> {
+fn newest_release<'a>(
+    releases: &'a [Release],
+    prefix: &str,
+) -> Option<(Version, Timestamp, &'a Release)> {
     releases
         .iter()
         .filter(|r| !r.draft && !r.prerelease)
@@ -223,7 +322,7 @@ fn newest_release<'a>(releases: &'a [Release], prefix: &str) -> Option<(Version,
             Some((when, version, r))
         })
         .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
-        .map(|(_, version, release)| (version, release))
+        .map(|(when, version, release)| (version, when, release))
 }
 
 /// `<source id>-<version with dashes>`, at most 40 characters: the source part is cut if needed.
@@ -235,11 +334,12 @@ fn item_id(source: &str, version: &Version) -> String {
 }
 
 /// The text of the first feature in the notes that a user of the app would care about, cleaned for
-/// the carousel; `None` when there is none.
+/// the carousel; `None` when there is none. Only bullets at the left edge count: a nested bullet
+/// belongs to the one above it.
 fn feature_text(body: &str) -> Option<String> {
     let mut in_features = false;
     for line in body.lines() {
-        let line = line.trim();
+        let line = line.trim_end();
         if line.starts_with('#') {
             in_features =
                 line.starts_with("###") && line.trim_start_matches('#').trim() == "Features";
@@ -275,26 +375,33 @@ fn split_scope(bullet: &str) -> (Option<&str>, &str) {
     (None, bullet)
 }
 
-/// A line of release notes as a short sentence: no reference links, no markdown, capital first
-/// letter and a full stop, at most [`TEXT_MAX_CHARS`] code points (cut at a word with `…`).
+/// A line of release notes as a short sentence of plain text: no reference links, markdown, HTML,
+/// addresses, emoji shortcodes or invisible characters; a capital first letter and a full stop; at
+/// most [`TEXT_MAX_CHARS`] code points (cut at a word with `…`). `None` when no letters are left.
 fn clean(line: &str) -> Option<String> {
-    let line = strip_references(line);
-    let line = links_to_labels(&line);
-    // White space of any kind becomes a space; other control characters, backticks and
-    // asterisks go.
-    let plain: String = line
+    // White space of any kind becomes a space. Control characters and the invisible format
+    // characters go, except the zero width joiner that emoji sequences need.
+    let line: String = line
         .chars()
         .filter_map(|c| {
             if c.is_whitespace() {
                 Some(' ')
-            } else if c.is_control() || matches!(c, '`' | '*') {
+            } else if c.is_control() || (c != ZWJ && is_hidden_format(c)) {
                 None
             } else {
                 Some(c)
             }
         })
         .collect();
-    let collapsed = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+    let line = strip_references(&line);
+    let line = strip_html(&line);
+    let line = links_to_labels(&line);
+    let line = unwrap_markdown(&line);
+    let words: Vec<&str> = line
+        .split_whitespace()
+        .filter(|w| !is_address(w) && !is_shortcode(w))
+        .collect();
+    let collapsed = words.join(" ");
     let collapsed = collapsed.trim_end_matches(['.', ' ']).to_string();
     if !collapsed.chars().any(char::is_alphanumeric) {
         return None;
@@ -302,10 +409,17 @@ fn clean(line: &str) -> Option<String> {
     let mut chars = collapsed.chars();
     let first = chars.next()?;
     let sentence: String = first.to_uppercase().chain(chars).collect();
-    if sentence.chars().count() < TEXT_MAX_CHARS {
-        return Some(format!("{sentence}."));
+    // A full stop, unless the text ends in a mark of its own.
+    let stop = if sentence.ends_with(['!', '?', '…']) {
+        ""
+    } else {
+        "."
+    };
+    if sentence.chars().count() + stop.len() <= TEXT_MAX_CHARS {
+        return Some(format!("{sentence}{stop}"));
     }
-    // Too long: cut at a word, so that the text and the ellipsis fit.
+    // Too long: cut at a word, so that the text and the ellipsis fit. Never inside an emoji
+    // sequence or between a letter and its accent.
     let all: Vec<char> = sentence.chars().collect();
     let mut end = TEXT_MAX_CHARS - 1;
     if all[end] != ' ' {
@@ -313,9 +427,23 @@ fn clean(line: &str) -> Option<String> {
             end = space;
         }
     }
+    while end > 0 && (continues_cluster(all[end]) || all[end - 1] == ZWJ) {
+        end -= 1;
+    }
     let cut: String = all[..end].iter().collect();
     let cut = cut.trim_end_matches([' ', ',', ';', ':', '.', '-']);
+    if !cut.chars().any(char::is_alphanumeric) {
+        return None;
+    }
     Some(format!("{cut}…"))
+}
+
+const ZWJ: char = '\u{200D}';
+
+/// A character that belongs to the one before it: a joiner, a variation selector, a combining
+/// accent or a skin tone.
+fn continues_cluster(c: char) -> bool {
+    matches!(c, '\u{200D}' | '\u{FE00}'..='\u{FE0F}' | '\u{0300}'..='\u{036F}' | '\u{1F3FB}'..='\u{1F3FF}')
 }
 
 /// Removes the groups that release-please puts after a line: `([#123](url))` for the pull
@@ -362,24 +490,56 @@ fn reference_group_len(after: &str) -> Option<usize> {
         .then_some(label_end + 2 + url_end + 2)
 }
 
-/// `[label](url)` becomes `label`.
+/// Removes HTML tags and autolinks (`<br>`, `<img src="x">`, `</details>`, `<https://x>`): a `<`
+/// followed by a letter, `/` or `!`, up to the next `>`. A `<` that is not the start of a tag, as in
+/// `a < b`, stays.
+fn strip_html(line: &str) -> String {
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some(start) = rest.find('<') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let is_tag = after
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '/' || c == '!');
+        match (is_tag, after.find('>')) {
+            (true, Some(end)) => rest = &after[end + 1..],
+            _ => {
+                out.push('<');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `[label](url)` becomes `label`, and `![alt](url)` (an image) goes. The address may hold
+/// parentheses in pairs.
 fn links_to_labels(line: &str) -> String {
     let mut out = String::new();
     let mut rest = line;
     while let Some(start) = rest.find('[') {
-        out.push_str(&rest[..start]);
+        let is_image = rest[..start].ends_with('!');
+        out.push_str(&rest[..start - usize::from(is_image)]);
         let after = &rest[start + 1..];
         let link = after.find(']').and_then(|end| {
             let tail = after[end + 1..].strip_prefix('(')?;
-            let close = tail.find(')')?;
+            let close = closing_paren(tail)?;
             Some((&after[..end], end + 1 + 1 + close + 1))
         });
         match link {
             Some((label, used)) => {
-                out.push_str(label);
+                if !is_image {
+                    out.push_str(label);
+                }
                 rest = &after[used..];
             }
             None => {
+                if is_image {
+                    out.push('!');
+                }
                 out.push('[');
                 rest = after;
             }
@@ -387,6 +547,75 @@ fn links_to_labels(line: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// The position of the `)` that closes an address (the text after the opening `(`), counting
+/// pairs of parentheses inside it.
+fn closing_paren(text: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, c) in text.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' if depth == 0 => return Some(i),
+            ')' => depth -= 1,
+            c if c.is_whitespace() => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Takes the markdown marks off: backticks and asterisks, `~~` and `__`, an underscore that
+/// opens or closes emphasis (one inside a word, as in `snake_case`, stays), and the backslash of
+/// an escape (the escaped mark stays).
+fn unwrap_markdown(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        match c {
+            '\\' if next.is_some_and(|n| n.is_ascii_punctuation()) => {
+                out.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            '`' | '*' => {}
+            '~' if next == Some('~') => i += 1,
+            '_' if next == Some('_') => i += 1,
+            '_' => {
+                let before = i.checked_sub(1).map(|j| chars[j]);
+                let inside_word = before.is_some_and(char::is_alphanumeric)
+                    && next.is_some_and(char::is_alphanumeric);
+                if inside_word {
+                    out.push('_');
+                }
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    out
+}
+
+/// A bare address, possibly with a bracket or quote in front of it.
+fn is_address(word: &str) -> bool {
+    let word = word.trim_start_matches(['(', '[', '"', '\'']);
+    word.starts_with("http://") || word.starts_with("https://")
+}
+
+/// `:sparkles:`, with a mark after it at most.
+fn is_shortcode(word: &str) -> bool {
+    let word = word.trim_end_matches(['.', ',', ';', '!', '?']);
+    word.strip_prefix(':')
+        .and_then(|w| w.strip_suffix(':'))
+        .is_some_and(|name| {
+            name.starts_with(|c: char| c.is_ascii_lowercase())
+                && name.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'+' | b'-')
+                })
+        })
 }
 
 #[cfg(test)]

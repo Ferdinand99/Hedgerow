@@ -864,6 +864,37 @@ async fn build_news(routes: Routes, tweak: impl FnOnce(&mut Value)) -> (Env, Out
     (env, out)
 }
 
+/// Like [`build_news`], with a previous catalog (a file) that has these news items.
+async fn build_news_after(
+    routes: Routes,
+    previous_news: Vec<Value>,
+    tweak: impl FnOnce(&mut Value),
+) -> (Env, Output) {
+    let mut all = release("0.3.0");
+    all.extend(routes);
+    let env = Env::start(all).await;
+    let source = env.source(tweak);
+    let previous = env.path("previous.json");
+    let text = serde_json::json!({ "schema": 1, "seq": 5, "news": previous_news });
+    std::fs::write(&previous, serde_json::to_vec(&text).unwrap()).unwrap();
+    let mut cmd = env.build(&source);
+    cmd.arg("--no-artifacts").arg("--previous").arg(&previous);
+    let out = run(cmd).await;
+    (env, out)
+}
+
+fn old_item(id: &str, published: &str) -> Value {
+    serde_json::json!({
+        "id": id, "app_name": "Vigilant Vole",
+        "title": { "en": "Vigilant Vole 0.18.1", "nb": "Vigilant Vole 0.18.1" },
+        "text": { "en": "Bug fixes and improvements.", "nb": "Feilrettinger og forbedringer." },
+        "published_at": published,
+    })
+}
+
+/// A change to a JSON value, for a table of cases.
+type Tweak = Box<dyn FnOnce(&mut Value)>;
+
 fn stderr_of(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
@@ -1092,17 +1123,201 @@ async fn build_leaves_out_a_source_that_cannot_be_read_and_goes_on() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn build_leaves_out_an_item_that_would_break_a_rule() {
+async fn build_stops_for_a_news_source_that_breaks_a_rule() {
+    // Written by hand, so a mistake stops the build even when the releases could not be read.
+    let changes: Vec<Tweak> = vec![
+        Box::new(|s: &mut Value| s["app_id"] = "no-such-app".into()),
+        Box::new(|s: &mut Value| s["app_name"] = "x".repeat(41).into()),
+        Box::new(|s: &mut Value| s["app_name"] = " padded ".into()),
+        Box::new(|s: &mut Value| s["link"] = "https://example.com/".into()),
+        Box::new(|s: &mut Value| s["illustration"]["dark"] = "https://example.com/d.png".into()),
+        Box::new(|s: &mut Value| {
+            s["app_id"] = "nimble-newt".into();
+            s["link"] = "https://hedgerow.tools/Nimble-Newt/".into();
+        }),
+    ];
+    for change in changes {
+        let (env, out) = build_news(HashMap::new(), |v| {
+            let mut source = source_entry("vigilant-vole", "Vigilant Vole", "Vigilant-Vole");
+            change(&mut source);
+            with_sources(v, vec![source]);
+        })
+        .await;
+        out.assert()
+            .failure()
+            .stderr(contains("news_sources vigilant-vole"));
+        assert!(!env.path("catalog.json").exists());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_stops_for_an_override_that_breaks_a_rule_even_for_a_version_not_out_yet() {
     let routes = HashMap::from([(releases_path("Vigilant-Vole"), vole_releases())]);
     let (env, out) = build_news(routes, |v| {
-        let mut source = source_entry("vigilant-vole", "Vigilant Vole", "Vigilant-Vole");
-        // The app does not exist in the catalog.
-        source["app_id"] = "no-such-app".into();
-        with_sources(v, vec![source]);
+        with_sources(
+            v,
+            vec![source_entry(
+                "vigilant-vole",
+                "Vigilant Vole",
+                "Vigilant-Vole",
+            )],
+        );
+        v["news_overrides"] = serde_json::json!([{
+            "source": "vigilant-vole", "version": "9.9.9",
+            "title": { "en": "ok", "nb": "x".repeat(61) },
+            "text": { "en": "ok", "nb": "ok" },
+        }]);
     })
     .await;
-    out.assert().success().stderr(contains("breaks a rule"));
+    out.assert()
+        .failure()
+        .stderr(contains("news_overrides vigilant-vole 9.9.9"))
+        .stderr(contains("news.title.nb"));
+    assert!(!env.path("catalog.json").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_stops_for_hand_written_news_that_breaks_a_rule() {
+    let item = |i: usize| {
+        serde_json::json!({
+            "id": format!("manual-{i:02}"), "app_name": "Someone",
+            "title": { "en": "t", "nb": "t" }, "text": { "en": "t", "nb": "t" },
+            "published_at": format!("2026-12-{:02}T00:00:00Z", i + 1),
+        })
+    };
+    let cases: Vec<(&str, Tweak)> = vec![
+        (
+            "13 items",
+            Box::new(move |v: &mut Value| v["news"] = Value::Array((0..13).map(item).collect())),
+        ),
+        (
+            "listed twice",
+            Box::new(move |v: &mut Value| v["news"] = Value::Array(vec![item(1), item(1)])),
+        ),
+        // The oldest item breaks a rule and would have been cut off if nothing checked it.
+        (
+            "news.title.en",
+            Box::new(move |v: &mut Value| {
+                let mut items: Vec<Value> = (1..12).map(item).collect();
+                let mut bad = item(0);
+                bad["title"]["en"] = "x".repeat(61).into();
+                items.push(bad);
+                v["news"] = Value::Array(items);
+            }),
+        ),
+    ];
+    for (needle, change) in cases {
+        let (env, out) = build_news(HashMap::new(), |v| {
+            with_sources(v, vec![]);
+            change(v);
+        })
+        .await;
+        out.assert().failure().stderr(contains(needle));
+        assert!(!env.path("catalog.json").exists(), "{needle}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_leaves_out_an_item_whose_text_comes_from_a_release_that_breaks_a_rule() {
+    // The app name is fine, but with the version the title is longer than 60 characters.
+    let name = "n".repeat(40);
+    let routes = HashMap::from([(releases_path("Vigilant-Vole"), vole_releases())]);
+    let (env, out) = build_news(routes, |v| {
+        with_sources(
+            v,
+            vec![source_entry("vigilant-vole", &name, "Vigilant-Vole")],
+        );
+    })
+    .await;
+    // "<40 characters> 0.19.0" is 47: fits. Use a version that does not.
+    out.assert().success();
+    assert_eq!(env.built().news.len(), 1);
+    let routes = HashMap::from([(
+        releases_path("Vigilant-Vole"),
+        releases_reply(vec![gh_release(
+            "v1000000000.1000000000.1000000000",
+            "2026-12-12T00:00:00Z",
+            "",
+            false,
+            false,
+        )]),
+    )]);
+    let (env, out) = build_news(routes, |v| {
+        with_sources(
+            v,
+            vec![source_entry("vigilant-vole", &name, "Vigilant-Vole")],
+        );
+    })
+    .await;
+    out.clone()
+        .assert()
+        .success()
+        .stderr(contains("breaks a rule"));
     assert!(env.built().news.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_skips_a_reply_over_the_size_limit() {
+    let too_big = Reply::Ok(vec![b' '; (4 << 20) + 1]);
+    let routes = HashMap::from([
+        (releases_path("Faithful-Ferret"), too_big),
+        (releases_path("Vigilant-Vole"), vole_releases()),
+    ]);
+    let (env, out) = build_news(routes, |v| {
+        with_sources(
+            v,
+            vec![
+                source_entry("faithful-ferret", "Faithful Ferret", "Faithful-Ferret"),
+                source_entry("vigilant-vole", "Vigilant Vole", "Vigilant-Vole"),
+            ],
+        );
+    })
+    .await;
+    out.assert()
+        .success()
+        .stderr(contains("news source faithful-ferret"));
+    let c = env.built();
+    assert_eq!(c.news.len(), 1);
+    assert_eq!(c.news[0].id, "vigilant-vole-0-19-0");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_keeps_the_item_of_the_previous_catalog_when_the_releases_cannot_be_read() {
+    // Ferret: 404 now, an item before. Kestrel: 404 now, an item before that breaks a rule.
+    // Wren: 404 now, nothing before. Vole: readable, so the old item is not used.
+    let mut bad_old = old_item("keen-kestrel-0-3-0", "2026-11-01T00:00:00Z");
+    bad_old["title"]["en"] = "x".repeat(61).into();
+    let previous = vec![
+        old_item("faithful-ferret-0-14-0", "2026-11-01T00:00:00Z"),
+        old_item("faithful-ferret-0-13-0", "2026-10-01T00:00:00Z"),
+        // Another source whose id only starts with this one's, and one that is not a version.
+        old_item("faithful-ferret-kit-0-1-0", "2026-11-20T00:00:00Z"),
+        bad_old,
+        old_item("vigilant-vole-0-18-1", "2026-11-19T19:08:24Z"),
+    ];
+    let routes = HashMap::from([(releases_path("Vigilant-Vole"), vole_releases())]);
+    let (env, out) = build_news_after(routes, previous, |v| {
+        with_sources(
+            v,
+            vec![
+                source_entry("faithful-ferret", "Faithful Ferret", "Faithful-Ferret"),
+                source_entry("keen-kestrel", "Keen Kestrel", "Keen-Kestrel"),
+                source_entry("wise-wren", "Wise Wren", "Wise-Wren"),
+                source_entry("vigilant-vole", "Vigilant Vole", "Vigilant-Vole"),
+            ],
+        );
+    })
+    .await;
+    out.clone().assert().success().stderr(contains(
+        "the item faithful-ferret-0-14-0 of the previous catalog is kept",
+    ));
+    let ids: Vec<String> = env.built().news.iter().map(|n| n.id.clone()).collect();
+    assert_eq!(
+        ids,
+        vec!["vigilant-vole-0-19-0", "faithful-ferret-0-14-0"],
+        "{}",
+        stderr_of(&out)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1184,7 +1399,7 @@ async fn build_news_mixes_hand_written_items_and_cuts_to_twelve() {
     out.assert().success();
     let c = env.built();
     assert_eq!(c.news.len(), 12);
-    // The release of 12 December 14:04 is newer than manual-10 (11 Dec) and older than nothing.
+    // The release of 12 December 14:04 is newer than every hand-written item, and manual-11 (12 Dec 00:00) comes next.
     assert_eq!(c.news[0].id, "vigilant-vole-0-19-0");
     assert_eq!(c.news[1].id, "manual-11");
     // The oldest hand-written item no longer fits.

@@ -154,11 +154,12 @@ fn only_plain_versions_with_the_prefix_count() {
         release("v0.19.0", false, false, Some("2026-12-12T14:04:32Z")),
         release("v0.18.1", false, false, Some("2026-11-19T19:08:24Z")),
     ];
-    let (version, release) = newest_release(&releases, "v").unwrap();
+    let (version, when, release) = newest_release(&releases, "v").unwrap();
+    assert_eq!(when.to_string(), "2026-12-12T14:04:32Z");
     assert_eq!(version, Version::new(0, 19, 0));
     assert_eq!(release.tag_name, "v0.19.0");
     // Another prefix finds the other stream.
-    let (version, _) = newest_release(&releases, "vole-kit-v").unwrap();
+    let (version, _, _) = newest_release(&releases, "vole-kit-v").unwrap();
     assert_eq!(version, Version::new(0, 11, 0));
     // An empty prefix takes bare versions only.
     assert!(newest_release(&releases, "").is_none());
@@ -174,7 +175,7 @@ fn the_newest_is_by_publication_time_then_version() {
         release("v0.8.0", false, false, Some("2026-11-01T00:00:00Z")),
         release("v0.11.0", false, false, None),
     ];
-    let (version, _) = newest_release(&releases, "v").unwrap();
+    let (version, _, _) = newest_release(&releases, "v").unwrap();
     assert_eq!(version, Version::new(0, 10, 0));
 }
 
@@ -233,4 +234,133 @@ fn items_are_sorted_newest_first_and_cut_to_twelve() {
     assert_eq!(items[1].id, "b-tie");
     assert_eq!(items[2].id, "n-14");
     assert_eq!(items[11].id, "n-05");
+}
+
+#[test]
+fn invisible_characters_are_removed_and_not_the_reason_to_drop_the_item() {
+    // A zero width space, a soft hyphen, a bidirectional override and a byte order mark, as can
+    // come with a title pasted from a web page.
+    let text = clean("add the\u{200b} new\u{ad} page\u{202e} now\u{feff}").unwrap();
+    assert_eq!(text, "Add the new page now.");
+    let local = Localized {
+        en: text.clone(),
+        nb: text,
+    };
+    let item = NewsItem {
+        id: "x-1-0-0".into(),
+        app_name: "X".into(),
+        app_id: None,
+        title: local.clone(),
+        text: local,
+        published_at: "2026-12-01T00:00:00Z".parse().unwrap(),
+        illustration: None,
+        link: None,
+    };
+    let now: Timestamp = "2026-12-13T00:00:00Z".parse().unwrap();
+    assert!(check_news_item(&item, now, &HashSet::new()).is_ok());
+    // The joiner of an emoji sequence stays.
+    assert_eq!(
+        clean("a \u{1f9d1}\u{200d}\u{1f4bb} b").as_deref(),
+        Some("A \u{1f9d1}\u{200d}\u{1f4bb} b.")
+    );
+}
+
+#[test]
+fn markdown_html_and_addresses_are_taken_out() {
+    // An image goes, a link keeps its label.
+    assert_eq!(
+        clean("show ![a chart](https://e/x.png) and [the docs](https://e/d)").as_deref(),
+        Some("Show and the docs.")
+    );
+    // HTML tags and autolinks.
+    assert_eq!(
+        clean("a<br>b <img src=\"x\" alt=\"y\"> c <https://e/x> d </details>").as_deref(),
+        Some("Ab c d.")
+    );
+    assert_eq!(
+        clean("1 < 2 and 3 > 2").as_deref(),
+        Some("1 < 2 and 3 > 2.")
+    );
+    // Bare addresses.
+    assert_eq!(
+        clean("see https://example.com/a?b=1 and (https://e/x) now").as_deref(),
+        Some("See and now.")
+    );
+    // Emphasis, deletion and escapes: the marks go, the words stay.
+    assert_eq!(
+        clean("an _emphasised_ and __strong__ and ~~old~~ word").as_deref(),
+        Some("An emphasised and strong and old word.")
+    );
+    assert_eq!(
+        clean("keep snake_case_names").as_deref(),
+        Some("Keep snake_case_names.")
+    );
+    assert_eq!(
+        clean("a literal \\_ and \\* mark").as_deref(),
+        Some("A literal _ and * mark.")
+    );
+    // Emoji shortcodes.
+    assert_eq!(
+        clean(":sparkles: shiny things :tada:").as_deref(),
+        Some("Shiny things.")
+    );
+    assert_eq!(
+        clean("at 10:30:45 sharp").as_deref(),
+        Some("At 10:30:45 sharp.")
+    );
+    // A link whose address holds a pair of parentheses leaves no stray one.
+    assert_eq!(
+        clean("read [the page](https://en.wikipedia.org/wiki/A_(b)) now").as_deref(),
+        Some("Read the page now.")
+    );
+    // A bracket that is not a link stays.
+    assert_eq!(
+        clean("array[0] and ![x]").as_deref(),
+        Some("Array[0] and ![x].")
+    );
+}
+
+#[test]
+fn a_full_stop_is_not_added_after_another_mark() {
+    assert_eq!(clean("faster!").as_deref(), Some("Faster!"));
+    assert_eq!(clean("why not?").as_deref(), Some("Why not?"));
+    assert_eq!(
+        clean("to be continued…").as_deref(),
+        Some("To be continued…")
+    );
+    assert_eq!(clean("wait...").as_deref(), Some("Wait."));
+}
+
+#[test]
+fn only_bullets_at_the_left_edge_count() {
+    let body = "### Features\n\n* **kit:** internal\n  * a nested point of the kit change\n    - another\n* the real feature\n";
+    assert_eq!(feature_text(body).as_deref(), Some("The real feature."));
+    let only_nested = "### Features\n\n* **kit:** internal\n  * nested\n";
+    assert_eq!(feature_text(only_nested), None);
+    // Windows line ends.
+    assert_eq!(
+        feature_text("### Features\r\n\r\n* a feature\r\n").as_deref(),
+        Some("A feature.")
+    );
+}
+
+#[test]
+fn a_cut_does_not_split_an_emoji_sequence_or_leave_nothing() {
+    let technologist = "\u{1f9d1}\u{200d}\u{1f4bb}";
+    for pad in 140..160 {
+        let text = clean(&format!(
+            "{}{technologist}{technologist} end",
+            "a".repeat(pad)
+        ))
+        .unwrap();
+        assert!(text.chars().count() <= TEXT_MAX_CHARS);
+        let before_ellipsis: Vec<char> = text.trim_end_matches('…').chars().collect();
+        assert_ne!(before_ellipsis.last(), Some(&'\u{200d}'), "{pad}: {text:?}");
+    }
+    // A line of nothing but marks and then a word is nothing: the caller goes on or falls back.
+    assert_eq!(clean(&format!("{}x", "-".repeat(200))), None);
+    assert_eq!(
+        feature_text(&format!("### Features\n\n* {}x\n", "-".repeat(200))),
+        None
+    );
 }

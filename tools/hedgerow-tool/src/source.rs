@@ -35,6 +35,11 @@ pub struct SourceFile {
     pub news_overrides: Vec<SourceNewsOverride>,
 }
 
+/// The longest id of a news source: the id of an item is the source id, a dash and the version
+/// with dashes (`1-2-3` to `999-999-999`), and must fit in 40 characters, so that two sources never
+/// make the same item id by being cut.
+pub const NEWS_SOURCE_ID_MAX: usize = 28;
+
 /// The only GitHub account that a news source may read releases from.
 pub const NEWS_SOURCE_OWNER: &str = "Ferdinand99";
 
@@ -240,6 +245,12 @@ fn check_news_sources(source: &SourceFile) -> Result<(), String> {
         if !ids.insert(s.id.as_str()) {
             return Err(format!("news_sources: {} is listed twice", s.id));
         }
+        if s.id.as_str().len() > NEWS_SOURCE_ID_MAX {
+            return Err(format!(
+                "news_sources {}: the id is at most {NEWS_SOURCE_ID_MAX} characters, so that the ids of its items fit in 40",
+                s.id
+            ));
+        }
         if !is_news_source_repo(&s.repo) {
             return Err(format!(
                 "news_sources {}: repo must be {NEWS_SOURCE_OWNER}/<repository>, not {:?}",
@@ -259,6 +270,12 @@ fn check_news_sources(source: &SourceFile) -> Result<(), String> {
             return Err(format!(
                 "news_overrides: there is no news source {}",
                 o.source
+            ));
+        }
+        if !o.version.pre.is_empty() || !o.version.build.is_empty() {
+            return Err(format!(
+                "news_overrides: the version {} of {} must be plain (major.minor.patch)",
+                o.version, o.source
             ));
         }
         if !seen.insert((o.source.as_str(), o.version.clone())) {
@@ -370,5 +387,24 @@ mod tests {
         let err = parse_source(&over("other", "0.19.0")).unwrap_err();
         assert!(err.contains("no news source other"), "{err}");
         assert!(parse_source(&over("vigilant-vole", "nope")).is_err());
+    }
+
+    #[test]
+    fn a_news_source_id_leaves_room_for_the_version() {
+        let id = |n: usize| SOURCE.replace("vigilant-vole", &"a".repeat(n));
+        assert!(parse_source(&with_source(&id(NEWS_SOURCE_ID_MAX))).is_ok());
+        let err = parse_source(&with_source(&id(NEWS_SOURCE_ID_MAX + 1))).unwrap_err();
+        assert!(err.contains("the id is at most 28"), "{err}");
+    }
+
+    #[test]
+    fn an_override_version_is_plain() {
+        for version in ["0.19.0+x", "0.19.0-rc.1"] {
+            let json = format!(
+                r#"{{"apps": [], "news_sources": [{SOURCE}], "news_overrides": [{{"source": "vigilant-vole", "version": "{version}", "title": {{"en": "a", "nb": "b"}}, "text": {{"en": "a", "nb": "b"}}}}]}}"#
+            );
+            let err = parse_source(json.as_bytes()).unwrap_err();
+            assert!(err.contains("must be plain"), "{version}: {err}");
+        }
     }
 }

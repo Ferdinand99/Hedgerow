@@ -560,7 +560,10 @@ fn has_hidden_characters(text: &str) -> bool {
     text.chars().any(|c| c.is_control() || is_hidden_format(c))
 }
 
-fn is_hidden_format(c: char) -> bool {
+/// Whether the character is one of the invisible "format" characters that the rules refuse in
+/// names and news texts (zero width characters, bidirectional controls, the soft hyphen, the byte
+/// order mark, tag characters). The tool uses it to take them out of text it makes itself.
+pub fn is_hidden_format(c: char) -> bool {
     matches!(
         u32::from(c),
         0x00AD
