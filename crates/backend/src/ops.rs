@@ -1,0 +1,407 @@
+//! The operations the window can ask for: install (which is also update), uninstall, open.
+//!
+//! The rules, in the order they are applied to an install:
+//!
+//! 1. One operation per app and one install at a time ([`OpErrorKind::Busy`]); the slot is freed
+//!    again however the operation ends.
+//! 2. The catalog must be fresh ([`OpErrorKind::CatalogOutdated`]), and the app must be one that
+//!    can be installed here and that the launcher looks after (the same rules as the buttons,
+//!    `hedgerow_core::app_view`).
+//! 3. `latest.json` is fetched and judged ([`hedgerow_core::check_offer`]): never below the
+//!    minimum of the catalog, never an older version than the installed one.
+//! 4. If the app runs, nothing is downloaded ([`OpErrorKind::AppRunning`]). Nothing is ever closed
+//!    by force.
+//! 5. The file is downloaded into a folder of its own below `downloads/`, under the file name
+//!    that the signature gives, within a time limit, and can be cancelled.
+//! 6. [`hedgerow_core::verify_artifact`], with the key of the app from the catalog, is the only
+//!    way to something the platform will install; the same catalog entry is then handed to the
+//!    platform.
+//! 7. Whatever was downloaded is deleted afterwards, whether the install worked or not.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use hedgerow_catalog::{AppId, Freshness};
+use hedgerow_core::{
+    app_view, check_offer, parse_latest, select_asset, signed_file_name_hint, verify_artifact,
+    AppStatus, ArtifactKind, Managed, Offer, Target, UnavailableReason, MAX_ARTIFACT_BYTES,
+    MAX_LATEST_BYTES,
+};
+use tokio::sync::watch;
+use url::Url;
+
+use crate::engine::Ctx;
+use crate::errors::{OpError, OpErrorKind};
+use crate::fsutil::ensure_private_dir;
+use crate::{Event, OpEvent};
+
+/// The longest a download may take in all, however slowly the bytes come.
+const DOWNLOAD_DEADLINE: Duration = Duration::from_secs(45 * 60);
+/// Hashing the file against its signature.
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// The installer of an app may take a while.
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+const UNINSTALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often a progress event is sent while a download goes on.
+const PROGRESS_EVERY: Duration = Duration::from_millis(100);
+
+/// Removes a folder when it is dropped.
+struct CleanupDir(PathBuf);
+
+impl Drop for CleanupDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn outdated(freshness: Freshness) -> OpError {
+    match freshness {
+        Freshness::ClockSuspect => OpError::new(
+            OpErrorKind::CatalogOutdated,
+            "the catalog is from the future of the clock of this computer: check the date and time",
+        ),
+        _ => OpError::new(
+            OpErrorKind::CatalogOutdated,
+            "the catalog has expired: connect to the internet, or check the date and time of this computer",
+        ),
+    }
+}
+
+/// Resolves when the operation or the whole backend is cancelled; never when the senders are
+/// gone.
+async fn cancelled(mut op: watch::Receiver<bool>, mut all: watch::Receiver<bool>) {
+    let op = async {
+        if op.wait_for(|v| *v).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    let all = async {
+        if all.wait_for(|v| *v).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! { () = op => {}, () = all => {} }
+}
+
+/// Whether `url` is an address that `OpenHomepage` may open: `https://hedgerow.tools/...`, on the
+/// default port, without a user name.
+pub fn is_homepage_url(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.host_str() == Some("hedgerow.tools")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+}
+
+/// Opens the address in the browser of the user with the program of the system, without a shell.
+fn open_in_browser(url: &Url) -> Result<(), OpError> {
+    #[cfg(windows)]
+    {
+        let explorer = std::env::var_os("SystemRoot")
+            .map(|root| Path::new(&root).join("explorer.exe"))
+            .unwrap_or_else(|| PathBuf::from("explorer.exe"));
+        let mut child = std::process::Command::new(explorer)
+            .arg(url.as_str())
+            .spawn()?;
+        // explorer.exe answers with 1 even when it opened the address: the code says nothing.
+        let _ = child.wait();
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("/usr/bin/open")
+            .arg(url.as_str())
+            .status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(OpError::other("the browser could not be opened"))
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = url;
+        Err(OpError::new(
+            OpErrorKind::NotAvailable,
+            "this system can not open a browser",
+        ))
+    }
+}
+
+impl Ctx {
+    /// Installs the newest release of the app, or updates it to that.
+    pub(crate) async fn install(self: &Arc<Self>, id: &AppId) -> Result<(), OpError> {
+        let (guard, cancel) = self.acquire(id, true)?;
+        let (app, freshness) = self.app_entry(id)?;
+        if freshness != Freshness::Fresh {
+            return Err(outdated(freshness));
+        }
+        let target = self.target.ok_or_else(|| {
+            OpError::new(OpErrorKind::NotAvailable, "this system is not supported")
+        })?;
+        let existing = self.detect_one(&app).await?;
+
+        // The rules of the buttons, so that a command that arrives some other way is refused the
+        // same way.
+        let view = app_view(
+            &app,
+            Some(target),
+            existing.as_ref(),
+            None,
+            freshness,
+            &self.launcher_version,
+        );
+        if let AppStatus::Unavailable(reason) = &view.status {
+            return Err(match reason {
+                UnavailableReason::Platform => OpError::new(
+                    OpErrorKind::NotAvailable,
+                    "there is no build of the app for this system",
+                ),
+                UnavailableReason::LauncherTooOld { required } => OpError::new(
+                    OpErrorKind::LauncherTooOld,
+                    format!("the app needs Hedgerow {required} or newer"),
+                ),
+                UnavailableReason::LicenseRequired => OpError::new(
+                    OpErrorKind::LicenseRequired,
+                    "the app needs a licence, which this version does not support yet",
+                ),
+            });
+        }
+        if let Some(inst) = &existing {
+            if inst.managed != Managed::ByLauncher {
+                return Err(OpError::new(
+                    OpErrorKind::ManagedElsewhere,
+                    "the app is installed in a way that updates itself, or that a store looks after",
+                ));
+            }
+            if self.is_running(inst).await {
+                return Err(app_running());
+            }
+        }
+
+        // What the release offers now, not what it offered when the catalog was loaded.
+        let latest_url = self.map_url(&app.latest_json_url);
+        let bytes = self
+            .net_releases
+            .get_small(&latest_url, MAX_LATEST_BYTES)
+            .await
+            .map_err(OpError::from_release_net)?;
+        let manifest = parse_latest(&bytes)?;
+        let installed_version = existing.as_ref().and_then(|i| i.version.as_ref());
+        let version = match check_offer(&manifest, &app.min_version, installed_version)? {
+            Offer::UpToDate => return Ok(()),
+            Offer::Available(version) => version,
+        };
+        let asset = select_asset(&manifest, target)?.clone();
+        let kind = match target {
+            Target::WindowsX64 => ArtifactKind::NsisSetup,
+            Target::MacUniversal => ArtifactKind::AppTarGz,
+        };
+
+        // The folder of this operation. The file in it carries the name the signature gives:
+        // the platform code runs an installer only when its name is the signed one.
+        let file_name = signed_file_name_hint(&asset.signature, kind).ok_or_else(|| {
+            OpError::new(
+                OpErrorKind::SignatureInvalid,
+                "the signature does not name a usable file",
+            )
+        })?;
+        let downloads = self.downloads_dir();
+        ensure_private_dir(&downloads)?;
+        let op_dir = downloads.join(format!("{id}-{version}"));
+        let _ = std::fs::remove_dir_all(&op_dir);
+        // Declared before anything is put in the folder, so it is removed last of all.
+        let cleanup = CleanupDir(op_dir.clone());
+        ensure_private_dir(&op_dir)?;
+        let path = op_dir.join(&file_name);
+
+        self.download(id, &asset.url, &path, cancel).await?;
+
+        self.send(Event::Progress {
+            id: id.clone(),
+            ev: OpEvent::Verifying,
+        });
+        let verified = {
+            let (path, signature, key, version) = (
+                path.clone(),
+                asset.signature.clone(),
+                app.update_pubkey.clone(),
+                version.clone(),
+            );
+            self.blocking(VERIFY_TIMEOUT, move || {
+                verify_artifact(&path, &signature, &key, &version, kind)
+            })
+            .await??
+        };
+        if verified.file_name() != file_name {
+            return Err(OpError::new(
+                OpErrorKind::SignatureInvalid,
+                "the signed file name is not the one the download was saved under",
+            ));
+        }
+
+        self.send(Event::Progress {
+            id: id.clone(),
+            ev: OpEvent::Installing,
+        });
+        // The last look at the process list before the installer starts. This is the only
+        // guard in some cases: the NSIS installer of a Tauri app closes the running app by force
+        // when it runs silently. A window of a few milliseconds is left between this check and
+        // the start of the installer; the platform code checks once more, and the race is
+        // accepted.
+        if let Some(inst) = &existing {
+            if self.is_running(inst).await {
+                return Err(app_running());
+            }
+        }
+        let platform = self.platform.clone();
+        let entry = app.clone();
+        let installed = self
+            .blocking(INSTALL_TIMEOUT, move || {
+                // Both are let go when the install is over, even if the wait for it was given up
+                // on: the slot of the app is not free while an installer runs, and the folder is
+                // removed after the file is closed (the artifact is consumed by the install).
+                let _guard = guard;
+                let _cleanup = cleanup;
+                platform.install(&entry, verified, existing.as_ref())
+            })
+            .await?
+            .map_err(OpError::from)?;
+        self.lock_shared()
+            .installs
+            .insert(app.id.clone(), Some(installed));
+        // What the system says now is what counts.
+        let _ = self.detect_one(&app).await;
+        Ok(())
+    }
+
+    /// Downloads `url` to `path`, with progress events, a time limit and the possibility to
+    /// cancel. Nothing is left under `path` unless the whole file arrived.
+    async fn download(
+        self: &Arc<Self>,
+        id: &AppId,
+        url: &Url,
+        path: &Path,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<(), OpError> {
+        let events = self.events.clone();
+        let progress_id = id.clone();
+        let mut last = Instant::now();
+        let mut sent_first = false;
+        let mut progress = move |received: u64, total: Option<u64>| {
+            if sent_first && last.elapsed() < PROGRESS_EVERY {
+                return;
+            }
+            sent_first = true;
+            last = Instant::now();
+            let _ = events.try_send(Event::Progress {
+                id: progress_id.clone(),
+                ev: OpEvent::Downloading { received, total },
+            });
+        };
+        let download = self
+            .net_releases
+            .download_to(url, path, MAX_ARTIFACT_BYTES, &mut progress);
+        let written = tokio::select! {
+            result = tokio::time::timeout(DOWNLOAD_DEADLINE, download) => match result {
+                Ok(Ok(written)) => written,
+                Ok(Err(e)) => return Err(OpError::from_release_net(e)),
+                Err(_) => {
+                    return Err(OpError::new(
+                        OpErrorKind::Offline,
+                        "the download took too long",
+                    ))
+                }
+            },
+            () = cancelled(cancel, self.shutdown.subscribe()) => {
+                return Err(OpError::other("the download was cancelled"));
+            }
+        };
+        // The last piece may have been left out above: the window should see the end.
+        self.send(Event::Progress {
+            id: id.clone(),
+            ev: OpEvent::Downloading {
+                received: written,
+                total: Some(written),
+            },
+        });
+        Ok(())
+    }
+
+    /// Removes the app with the uninstaller of the system. What the app keeps for the user stays.
+    pub(crate) async fn uninstall(self: &Arc<Self>, id: &AppId) -> Result<(), OpError> {
+        let (guard, _cancel) = self.acquire(id, false)?;
+        // An expired catalog is no reason to keep an app: only the entry is needed.
+        let (app, _) = self.app_entry(id)?;
+        let Some(inst) = self.detect_one(&app).await? else {
+            return Ok(());
+        };
+        if inst.managed != Managed::ByLauncher {
+            return Err(OpError::new(
+                OpErrorKind::ManagedElsewhere,
+                "the app is installed in a way that the launcher does not remove",
+            ));
+        }
+        if self.is_running(&inst).await {
+            return Err(app_running());
+        }
+        let platform = self.platform.clone();
+        let (entry, found) = (app.clone(), inst.clone());
+        self.blocking(UNINSTALL_TIMEOUT, move || {
+            let _guard = guard;
+            platform.uninstall(&entry, &found)
+        })
+        .await?
+        .map_err(OpError::from)?;
+        // The uninstaller said it worked: look, rather than believe it.
+        if let Some(still) = self.detect_one(&app).await? {
+            return Err(OpError::other(format!(
+                "the uninstaller finished, but the app is still on the disk at {}",
+                still.location.display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Starts the app.
+    pub(crate) async fn open(self: &Arc<Self>, id: &AppId) -> Result<(), OpError> {
+        let (guard, _cancel) = self.acquire(id, false)?;
+        let (app, _) = self.app_entry(id)?;
+        let Some(inst) = self.detect_one(&app).await? else {
+            return Err(OpError::new(
+                OpErrorKind::NotAvailable,
+                "the app is not installed",
+            ));
+        };
+        let platform = self.platform.clone();
+        self.blocking(OPEN_TIMEOUT, move || {
+            let _guard = guard;
+            platform.open(&app, &inst)
+        })
+        .await?
+        .map_err(OpError::from)
+    }
+
+    /// Opens the page of the app on `hedgerow.tools` in the browser.
+    pub(crate) async fn open_homepage(self: &Arc<Self>, id: &AppId) -> Result<(), OpError> {
+        let (app, _) = self.app_entry(id)?;
+        if !is_homepage_url(&app.homepage) {
+            return Err(OpError::new(
+                OpErrorKind::HostNotAllowed,
+                "only pages on hedgerow.tools are opened",
+            ));
+        }
+        let url = app.homepage;
+        self.blocking(OPEN_TIMEOUT, move || open_in_browser(&url))
+            .await?
+    }
+}
+
+fn app_running() -> OpError {
+    OpError::new(
+        OpErrorKind::AppRunning,
+        "the app is running: close it and try again",
+    )
+}

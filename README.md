@@ -35,7 +35,7 @@ Hedgerow is built with the Rust toolchain in `rust-toolchain.toml`.
 cargo build --release -p hedgerow
 ```
 
-The crates without a window (`hedgerow-ui-model` and, later, the catalog and core crates) test on any system:
+The crates without a window (`hedgerow-ui-model`, `hedgerow-catalog`, `hedgerow-core`, `hedgerow-platform` and `hedgerow-backend`) test on any system:
 
 ```sh
 cargo test --workspace --exclude hedgerow

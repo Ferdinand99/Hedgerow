@@ -1,43 +1,13 @@
 //! The words the launcher uses for what is installed, and the trait that each system fills in.
 
 use std::fmt;
-use std::path::PathBuf;
 
 use hedgerow_catalog::AppEntry;
 use hedgerow_core::{ArchiveError, VerifiedArtifact};
-use semver::Version;
 
-/// How an app is installed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InstallKind {
-    NsisUser,
-    NsisMachine,
-    Msi,
-    Msix,
-    MacApp,
-}
-
-/// Who updates and removes an installed app.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Managed {
-    /// The launcher installed it (or could have), so the launcher may update and remove it.
-    ByLauncher,
-    /// The app updates itself (a system-wide or MSI install): the launcher only opens it.
-    ByApp,
-    /// A store updates it.
-    ByStore,
-}
-
-/// An app that is installed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Installation {
-    pub kind: InstallKind,
-    pub managed: Managed,
-    /// The installed version, when it can be read.
-    pub version: Option<Version>,
-    /// Where it is: the bundle on macOS, the install folder on Windows.
-    pub location: PathBuf,
-}
+// What an installed app is (kind, who looks after it, where it is) is defined in `hedgerow-core`,
+// which decides what the window shows for it; the platform code fills it in.
+pub use hedgerow_core::{InstallKind, Installation, Managed};
 
 /// What the launcher needs from a system. Only [`install`](Platform::install) puts anything on
 /// the disk, and it takes only a [`VerifiedArtifact`].
@@ -57,6 +27,11 @@ pub trait Platform: Send + Sync {
     fn uninstall(&self, app: &AppEntry, inst: &Installation) -> Result<(), PlatformError>;
     /// Starts the app.
     fn open(&self, app: &AppEntry, inst: &Installation) -> Result<(), PlatformError>;
+    /// Cleans up after installs that did not finish (the program was closed, or the power went).
+    /// `apps` is the `(app name, bundle id)` of every app the launcher manages (see
+    /// `macos::sweep_leftovers`). Call it once at the start of the program, while no other
+    /// launcher runs. A system that leaves nothing behind has nothing to do.
+    fn sweep_leftovers(&self, _apps: &[(&str, &str)]) {}
 }
 
 /// Why something could not be done.

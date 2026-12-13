@@ -445,3 +445,52 @@ fn verified_file_cannot_be_rewritten_while_held() {
     drop(a);
     assert!(std::fs::remove_file(&c.path).is_ok());
 }
+
+// ---- the file name in the signature, before the file is checked -----------------------------
+
+#[test]
+fn the_signed_file_name_can_be_read_before_the_file_is_checked() {
+    use hedgerow_core::signed_file_name_hint;
+    let sig = sign_with(key(), b"x", &comment(SETUP_NAME, "1.2.3"));
+    assert_eq!(
+        signed_file_name_hint(&sig, ArtifactKind::NsisSetup).as_deref(),
+        Some(SETUP_NAME)
+    );
+    // The wrong kind of file.
+    assert_eq!(signed_file_name_hint(&sig, ArtifactKind::AppTarGz), None);
+    // Not a signature.
+    assert_eq!(
+        signed_file_name_hint("not base64!", ArtifactKind::NsisSetup),
+        None
+    );
+}
+
+#[test]
+fn a_signed_file_name_that_is_not_a_plain_name_gives_no_hint() {
+    use hedgerow_core::signed_file_name_hint;
+    for name in [
+        "../evil-setup.exe",
+        "a/b-setup.exe",
+        "a\\b-setup.exe",
+        "C:evil-setup.exe",
+        "bad?-setup.exe",
+        "bad*-setup.exe",
+        "bad\"-setup.exe",
+        "bad|-setup.exe",
+        "-setup.exe",
+    ] {
+        let sig = sign_with(key(), b"x", &comment(name, "1.2.3"));
+        assert_eq!(
+            signed_file_name_hint(&sig, ArtifactKind::NsisSetup),
+            None,
+            "{name}"
+        );
+    }
+    // Two names are no name.
+    let sig = sign_with(
+        key(),
+        b"x",
+        &format!("timestamp:1\tfile:{SETUP_NAME}\tfile:other-setup.exe\tversion:1.2.3"),
+    );
+    assert_eq!(signed_file_name_hint(&sig, ArtifactKind::NsisSetup), None);
+}

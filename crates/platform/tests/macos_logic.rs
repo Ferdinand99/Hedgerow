@@ -496,6 +496,38 @@ fn install_falls_back_to_the_user_folder_and_makes_it() {
 }
 
 #[test]
+fn install_goes_to_the_user_folder_when_the_system_folder_holds_another_app_of_that_name() {
+    let d = tmp();
+    let (p, sys, user) = platform(d.path());
+    // Another program with the same name (another bundle id) is in the system folder.
+    let other = make_bundle(&sys, NN_APP, "com.example.other", "9.9.9");
+    let (dl, _) = dirs(d.path());
+    let artifact = verified_app(&dl, NN_APP, NN_ID, "2.0.0");
+    let inst = p.install_impl(&nn_app(), artifact, None).unwrap();
+    assert_eq!(inst.location, user.join(NN_APP));
+    assert_eq!(
+        read_bundle_info(&other).unwrap().bundle_id,
+        "com.example.other"
+    );
+    assert_eq!(p.detect_impl(&nn_app()).unwrap(), Some(inst));
+}
+
+#[test]
+fn install_is_refused_when_both_folders_hold_another_app_of_that_name() {
+    let d = tmp();
+    let (p, sys, user) = platform(d.path());
+    make_bundle(&sys, NN_APP, "com.example.other", "9.9.9");
+    make_bundle(&user, NN_APP, "com.example.other", "9.9.9");
+    let (dl, _) = dirs(d.path());
+    let artifact = verified_app(&dl, NN_APP, NN_ID, "2.0.0");
+    let r = p.install_impl(&nn_app(), artifact, None);
+    assert!(
+        matches!(r, Err(PlatformError::IdentityMismatch { .. })),
+        "{r:?}"
+    );
+}
+
+#[test]
 fn install_updates_in_place_where_the_app_is() {
     let d = tmp();
     let (p, sys, user) = platform(d.path());

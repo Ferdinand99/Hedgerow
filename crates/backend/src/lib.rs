@@ -1,0 +1,136 @@
+//! Everything the launcher does besides drawing.
+//!
+//! The window sends [`Command`]s and gets [`Event`]s back; nothing else goes between them. The
+//! backend runs on a thread of its own with its own runtime ([`spawn_backend`]), so the window
+//! never waits for the network, the registry or an installer.
+//!
+//! - [`CatalogStore`]: the signed catalog on the disk, checked again at every start, and the
+//!   state that keeps an old catalog from coming back (`seen.json`).
+//! - [`state`]: the whole state of the launcher as plain values ([`LauncherState`]), made with the
+//!   rules of `hedgerow_core::app_view`.
+//! - [`ImageCache`]: icons and screenshots, fetched here and drawn from the file.
+//! - install, update, uninstall and open: one operation per app and one install at a time, only
+//!   from a fresh catalog, only with a file that [`hedgerow_core::verify_artifact`] has checked.
+//! - [`acquire_instance_lock`]: one launcher at a time.
+//!
+//! The launcher must hold the instance lock before it starts the backend: the backend cleans up
+//! downloads and unfinished installs when it starts, which is only right while no other launcher
+//! runs.
+
+// The test hooks (a way to send the catalog and the releases to a local server) must never be in
+// a program that is shipped.
+#[cfg(all(feature = "test-support", not(debug_assertions)))]
+compile_error!("test-support must never be in a release build");
+
+mod catalog_store;
+mod deps;
+mod engine;
+mod errors;
+mod fsutil;
+mod images;
+mod instance;
+mod ops;
+mod state;
+
+pub use catalog_store::CatalogStore;
+#[cfg(feature = "test-support")]
+pub use deps::UrlMap;
+pub use deps::{default_data_dir, AppDeps};
+pub use errors::{OpError, OpErrorKind};
+pub use images::{ImageCache, MAX_IMAGE_BYTES};
+pub use instance::{acquire_instance_lock, InstanceLock};
+pub use ops::is_homepage_url;
+pub use state::{AppCard, CatalogInfo, CatalogSource, LauncherState};
+
+use std::path::PathBuf;
+
+pub use hedgerow_catalog::AppId;
+use url::Url;
+
+/// What the window asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    /// Fetch the catalog again.
+    Refresh,
+    /// Install the app, or update it to the newest release.
+    Install(AppId),
+    Uninstall(AppId),
+    Open(AppId),
+    /// Open the page of the app on `hedgerow.tools` in the browser.
+    OpenHomepage(AppId),
+    /// Stop the download of the app that is running. Once the file is downloaded and being
+    /// checked or installed, it can no longer be stopped.
+    Cancel(AppId),
+}
+
+/// How far an install has come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpEvent {
+    Downloading { received: u64, total: Option<u64> },
+    Verifying,
+    Installing,
+}
+
+/// What the backend tells the window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// The whole state, whenever something in it changed.
+    State(LauncherState),
+    Progress {
+        id: AppId,
+        ev: OpEvent,
+    },
+    /// The install or uninstall of the app ended well. The state that goes with it was sent first.
+    Done {
+        id: AppId,
+    },
+    /// Something failed. `id` is `None` for what is not about one app (the catalog).
+    Failed {
+        id: Option<AppId>,
+        err: OpError,
+    },
+    /// A picture is in the cache and can be drawn from this file.
+    ImageReady {
+        url: Url,
+        path: PathBuf,
+    },
+}
+
+/// The two ends of the channels to the backend.
+pub struct BackendHandle {
+    pub commands: async_channel::Sender<Command>,
+    pub events: async_channel::Receiver<Event>,
+}
+
+/// Starts the backend on a thread of its own, with a runtime of its own. It runs until the
+/// `commands` sender (and all its clones) is dropped; running downloads then end.
+pub fn spawn_backend(deps: AppDeps) -> BackendHandle {
+    let (commands, command_rx) = async_channel::unbounded();
+    let (event_tx, events) = async_channel::unbounded();
+    let failed_tx = event_tx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("hedgerow-backend".into())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("hedgerow-backend-worker")
+                .enable_all()
+                .build();
+            match runtime {
+                Ok(runtime) => runtime.block_on(engine::run(deps, command_rx, event_tx)),
+                Err(e) => {
+                    let _ = event_tx.try_send(Event::Failed {
+                        id: None,
+                        err: OpError::other(format!("the backend could not start: {e}")),
+                    });
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        let _ = failed_tx.try_send(Event::Failed {
+            id: None,
+            err: OpError::other(format!("the backend could not start: {e}")),
+        });
+    }
+    BackendHandle { commands, events }
+}

@@ -242,6 +242,34 @@ fn plain_file_name(name: &str, suffix: &str) -> bool {
             .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':'))
 }
 
+/// The file name that a signature says it signed, read WITHOUT checking the signature.
+///
+/// Only for choosing the name under which a download is saved: the platform code runs an installer
+/// only when its file name is the signed one, and the name is in the signature, which can only be
+/// checked once the file is there. The name is accepted only when it is a plain name of the kind of
+/// file that is asked for (see [`ArtifactKind::file_suffix`]) and is not a name that Windows can
+/// not make a file with. [`verify_artifact`] reads the same field again after the signature has
+/// checked out, and that is the name that counts.
+pub fn signed_file_name_hint(sig_b64: &str, kind: ArtifactKind) -> Option<String> {
+    let text = decode_text(sig_b64, MAX_SIGNATURE_B64)?;
+    let signature = Signature::decode(&text).ok()?;
+    let mut found: Option<&str> = None;
+    for field in signature.trusted_comment().split('\t') {
+        if let Some(value) = field.strip_prefix("file:") {
+            if found.replace(value).is_some() {
+                return None;
+            }
+        }
+    }
+    let name = found?;
+    let usable = plain_file_name(name, kind.file_suffix())
+        && !name
+            .chars()
+            .any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
+        && !name.ends_with(['.', ' ']);
+    usable.then(|| name.to_string())
+}
+
 /// Checks `path` against the signature and the public key, and against the signed file name and
 /// version. `sig_b64` and `pubkey_b64` are in the form that Tauri uses (base64 of the minisign
 /// file); `expect` is the version that was offered and `kind` the kind of file that was asked for.
