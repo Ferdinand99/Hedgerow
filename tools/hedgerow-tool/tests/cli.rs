@@ -480,10 +480,10 @@ async fn the_github_token_does_not_follow_a_redirect_to_another_host() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_github_refusal_tells_about_the_token() {
-    for (path, status) in [(WIN_PATH, 403), (LATEST_PATH, 429)] {
+async fn a_refusal_of_the_api_host_tells_about_the_token() {
+    for status in [403, 429] {
         let mut routes = release("0.3.0");
-        routes.insert(path.to_string(), Reply::Status(status));
+        routes.insert(WIN_PATH.to_string(), Reply::Status(status));
         let env = Env::start(routes).await;
         let source = env.source(|_| {});
 
@@ -505,6 +505,67 @@ async fn a_github_refusal_tells_about_the_token() {
         assert!(!stderr.contains("Set GITHUB_TOKEN"), "{stderr}");
         assert!(!stderr.contains(TOKEN), "{stderr}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_of_github_dot_com_does_not_tell_to_set_the_token() {
+    // latest.json is at github.com, which never gets the token.
+    for status in [403, 429] {
+        let mut routes = release("0.3.0");
+        routes.insert(LATEST_PATH.to_string(), Reply::Status(status));
+        let env = Env::start(routes).await;
+        let source = env.source(|_| {});
+        for token in [None, Some(TOKEN)] {
+            let mut cmd = env.build(&source);
+            if let Some(token) = token {
+                cmd.env("GITHUB_TOKEN", token);
+            }
+            let out = run(cmd).await;
+            out.clone().assert().failure();
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(stderr.contains(&format!("status {status}")), "{stderr}");
+            assert!(stderr.contains("rate limit"), "{stderr}");
+            assert!(stderr.contains("only sent to api.github.com"), "{stderr}");
+            assert!(stderr.contains("try again later"), "{stderr}");
+            assert!(!stderr.contains("Set GITHUB_TOKEN"), "{stderr}");
+            assert!(!stderr.contains("GITHUB_TOKEN is set"), "{stderr}");
+            assert!(!stderr.contains(TOKEN), "{stderr}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_that_the_api_host_does_not_accept_is_called_wrong_or_expired() {
+    let mut routes = release("0.3.0");
+    routes.insert(WIN_PATH.to_string(), Reply::Status(401));
+    let env = Env::start(routes).await;
+    let source = env.source(|_| {});
+    let mut cmd = env.build(&source);
+    cmd.env("GITHUB_TOKEN", TOKEN);
+    let out = run(cmd).await;
+    out.clone().assert().failure();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(stderr.contains("status 401"), "{stderr}");
+    assert!(stderr.contains("wrong or has expired"), "{stderr}");
+    assert!(!stderr.contains(TOKEN), "{stderr}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_github_token_that_is_not_text_is_an_error() {
+    use std::os::unix::ffi::OsStrExt;
+    let env = Env::start(release("0.3.0")).await;
+    let source = env.source(|_| {});
+    let mut cmd = env.build(&source);
+    cmd.env("GITHUB_TOKEN", std::ffi::OsStr::from_bytes(b"abc\xffdef"));
+    let out = run(cmd).await;
+    out.clone().assert().failure();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        stderr.contains("GITHUB_TOKEN is set but is not valid text"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("abc"), "{stderr}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

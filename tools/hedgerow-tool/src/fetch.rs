@@ -88,12 +88,13 @@ impl Fetcher {
     }
 
     /// What to tell the user about this failure. GitHub refusing a request (403, or 429 for too
-    /// many) from a shared address is the rate limit, and the way out is a token.
+    /// many) from a shared address is the rate limit. The way out is a token, but only for
+    /// `api.github.com`, which is the only host that gets it.
     pub fn explain(&self, url: &Url, error: &NetError) -> String {
-        let github = matches!(url.host_str(), Some("github.com" | "api.github.com"));
-        match error {
-            NetError::Status(code @ (403 | 429)) if github => {
-                if self.releases_with_token.is_some() {
+        let token_set = self.releases_with_token.is_some();
+        match (url.host_str(), error) {
+            (Some(TOKEN_HOST), NetError::Status(code @ (403 | 429))) => {
+                if token_set {
                     format!(
                         "GitHub refused the request (status {code}). GITHUB_TOKEN is set, so \
                          check that the token is valid and that its own limit is not used up"
@@ -106,7 +107,17 @@ impl Fetcher {
                     )
                 }
             }
-            other => other.to_string(),
+            (Some(TOKEN_HOST), NetError::Status(401)) if token_set => {
+                "GitHub did not accept GITHUB_TOKEN (status 401): the token is wrong or has \
+                 expired"
+                    .to_string()
+            }
+            (Some("github.com"), NetError::Status(code @ (403 | 429))) => format!(
+                "GitHub refused the request (status {code}), probably its rate limit. GITHUB_TOKEN \
+                 is only sent to {TOKEN_HOST}, so it does not help for this address; try again \
+                 later"
+            ),
+            _ => error.to_string(),
         }
     }
 
@@ -157,8 +168,12 @@ impl Fetcher {
 
 /// `net` with `GITHUB_TOKEN` for `host`, or `None` when the variable is not set or is empty.
 fn with_token(net: &Net, host: &str) -> Result<Option<Net>, String> {
-    let Ok(token) = std::env::var("GITHUB_TOKEN") else {
-        return Ok(None);
+    let token = match std::env::var("GITHUB_TOKEN") {
+        Ok(token) => token,
+        Err(std::env::VarError::NotPresent) => return Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err("GITHUB_TOKEN is set but is not valid text".to_string());
+        }
     };
     let token = token.trim();
     if token.is_empty() {
