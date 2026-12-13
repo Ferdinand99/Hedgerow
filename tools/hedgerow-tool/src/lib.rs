@@ -14,6 +14,7 @@ mod catalog_build;
 mod fetch;
 mod files;
 mod keygen;
+mod news;
 mod secrets;
 mod source;
 
