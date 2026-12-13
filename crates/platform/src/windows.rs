@@ -25,9 +25,14 @@
 //!    after, or while the app runs (the process list is asked, nothing is closed by force).
 //! 2. The verified installer is started from the path of the file that was verified, while the
 //!    [`VerifiedArtifact`] is still held (on Windows its handle keeps anyone from writing to or
-//!    deleting the file), with `/S` and no shell. The installer of the apps is a per-user one: it
-//!    asks for no rights, and the program is started so that a request for them fails instead of
-//!    showing a prompt.
+//!    deleting the file), with `/S` and no shell. The file must be named as the signature says
+//!    (`<product>_<version>_x64-setup.exe`), so that the path that is run is the verified file and
+//!    nothing else. The installer of the apps is a per-user one: it asks for no rights. The program
+//!    is started with `RunAsInvoker`, so that a program whose manifest asks for administrator
+//!    rights runs without them (and fails) instead of showing a prompt; a program that starts
+//!    itself again with "run as" would still show one, and the setting is passed on to what the
+//!    installer starts. The result is checked afterwards in any case: what must be registered is
+//!    the install of the user, in the version that was signed.
 //! 3. The registry is read again, and the app that is registered must have the version that was
 //!    signed.
 //!
@@ -108,15 +113,16 @@ struct WinDir {
 /// An absolute folder path with plain names: a drive (`C:\...`, and on other systems than Windows
 /// also `/...`), no `..` or `.`, no empty names, no names that Windows reads differently from how
 /// they are written (a trailing dot or space), none of `< > : " | ? *` or a control character
-/// (a `:` only after the drive letter), no `%` (an unexpanded variable), no `\\server` or `\\?\`
-/// paths. One pair of quotes and one closing separator are allowed and removed. A drive root alone
-/// is not a folder of an app.
+/// (a `:` only after the drive letter), no `\\server` or `\\?\` paths. A `%` is an ordinary
+/// character (a user name may have one): the registry reader only passes on values of type
+/// `REG_SZ`, which nothing expands, and drops `REG_EXPAND_SZ` values. One pair of quotes and one
+/// closing separator are allowed and removed. A drive root alone is not a folder of an app.
 fn clean_dir(text: &str) -> Option<WinDir> {
     let text = match text.strip_prefix('"') {
         Some(inner) => inner.strip_suffix('"')?,
         None => text,
     };
-    if text.is_empty() || text.contains('"') || text.contains('%') {
+    if text.is_empty() || text.contains('"') {
         return None;
     }
     if text
@@ -210,16 +216,25 @@ pub struct Classified {
     pub entry: Option<UninstallEntry>,
 }
 
-/// The install folder of an NSIS entry: `InstallLocation` (the installer writes it in quotes),
-/// otherwise the folder of the uninstaller.
-fn nsis_location(e: &UninstallEntry) -> Option<WinDir> {
-    if let Some(dir) = e
-        .install_location
+/// The install folder an entry says in `InstallLocation` (the installer writes it in quotes).
+fn install_location_dir(e: &UninstallEntry) -> Option<WinDir> {
+    e.install_location
         .as_deref()
         .and_then(path_text)
         .filter(|t| !t.trim().is_empty())
+        .and_then(clean_dir)
+}
+
+/// The folder of an NSIS install for all users: `InstallLocation`, otherwise the folder of the
+/// uninstaller. (The install of the user is only ever located by `InstallLocation`, as removing
+/// it needs, so that finding and removing agree.)
+fn machine_location(e: &UninstallEntry) -> Option<WinDir> {
+    if e.install_location
+        .as_deref()
+        .and_then(path_text)
+        .is_some_and(|t| !t.trim().is_empty())
     {
-        return clean_dir(dir);
+        return install_location_dir(e);
     }
     parse_uninstall_string(e.uninstall_string.as_deref()?).map(|(dir, _)| dir)
 }
@@ -281,7 +296,7 @@ pub fn classify_with_entry(
                 kind: InstallKind::NsisMachine,
                 managed: Managed::ByApp,
                 version: version_of(e),
-                location: nsis_location(e)
+                location: machine_location(e)
                     .map(|d| PathBuf::from(d.text))
                     .unwrap_or_default(),
             },
@@ -291,7 +306,7 @@ pub fn classify_with_entry(
     // The user's own install: only when it says where it is, since it is the one that is
     // changed and removed.
     for e in found.iter().filter(|e| e.hive == Hive::CurrentUser) {
-        if let Some(dir) = nsis_location(e) {
+        if let Some(dir) = install_location_dir(e) {
             return Some(Classified {
                 installation: Installation {
                     kind: InstallKind::NsisUser,
@@ -452,6 +467,44 @@ pub fn exe_path(inst: &Installation, t: &WindowsTarget) -> Result<PathBuf, Platf
     Ok(exe)
 }
 
+/// Whether `path` is the installer that was verified, as a program to start: absolute, a file name
+/// that is the one the signature gave (compared without regard to case, as Windows does), ending
+/// in `.exe`, and starting with `<display name>_` as the installers of the apps are named
+/// (`Nimble Newt_0.5.0_x64-setup.exe`), so that the installer of another app is not run for this
+/// one. Windows would otherwise start `<path>.exe` for a path without that ending when such a
+/// file exists, and a script (`.bat`, `.cmd`) through the command interpreter.
+fn check_installer_path(
+    path: &Path,
+    signed_name: &str,
+    display_name: &str,
+) -> Result<(), PlatformError> {
+    if !path.is_absolute() {
+        return Err(PlatformError::Io(
+            "the installer has no absolute path".into(),
+        ));
+    }
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| PlatformError::Io("the name of the installer is not a plain name".into()))?;
+    if !name.eq_ignore_ascii_case(signed_name)
+        || !name.to_ascii_lowercase().ends_with(".exe")
+        || !signed_name.to_ascii_lowercase().ends_with(".exe")
+    {
+        return Err(PlatformError::IdentityMismatch {
+            expected: signed_name.to_string(),
+            found: name.to_string(),
+        });
+    }
+    if !signed_name.starts_with(&format!("{display_name}_")) {
+        return Err(PlatformError::IdentityMismatch {
+            expected: format!("{display_name}_..."),
+            found: signed_name.to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// Where the launcher puts what it downloads, below `%LOCALAPPDATA%`.
 pub fn downloads_dir_in(local_app_data: &Path) -> PathBuf {
     local_app_data
@@ -527,9 +580,28 @@ impl WindowsPlatform {
             .ok_or(PlatformError::NotSupported)
     }
 
-    /// What is installed now, read from the system.
-    fn current(&self, t: &WindowsTarget) -> Option<Classified> {
-        let entries = self.registry.uninstall_entries();
+    /// What is installed now, read from the system, with the keys of the user that point at a
+    /// folder that is gone (deleted by hand) set aside: a key like that is left over, not an
+    /// install, and a new install makes it right again. When several keys of the user have the
+    /// name of the app and their folders exist, the one whose folder holds the program is
+    /// preferred.
+    fn current_live(&self, t: &WindowsTarget) -> Option<Classified> {
+        let mut entries = self.registry.uninstall_entries();
+        let is_users = |e: &UninstallEntry| {
+            e.display_name == t.display_name && e.hive == Hive::CurrentUser && !e.windows_installer
+        };
+        let folder_of = |e: &UninstallEntry| install_location_dir(e).map(|d| PathBuf::from(d.text));
+        entries.retain(|e| {
+            !is_users(e) || folder_of(e).is_some_and(|dir| fs::symlink_metadata(dir).is_ok())
+        });
+        let holds_program = |e: &UninstallEntry| {
+            folder_of(e).is_some_and(|dir| fs::symlink_metadata(dir.join(&t.exe_name)).is_ok())
+        };
+        if entries.iter().filter(|e| is_users(e)).count() > 1
+            && entries.iter().any(|e| is_users(e) && holds_program(e))
+        {
+            entries.retain(|e| !is_users(e) || holds_program(e));
+        }
         let msix = t
             .msix_family
             .as_deref()
@@ -537,13 +609,13 @@ impl WindowsPlatform {
         classify_with_entry(&entries, t, msix)
     }
 
-    /// [`current`](Self::current), except that a registered install of the user whose folder is
-    /// gone (deleted by hand) is not an install: the key is left over, and a new install makes it
-    /// right again.
-    fn current_live(&self, t: &WindowsTarget) -> Option<Classified> {
-        self.current(t).filter(|found| {
-            found.installation.kind != InstallKind::NsisUser
-                || fs::symlink_metadata(&found.installation.location).is_ok()
+    /// Whether the registry still lists an install of the user in `location`.
+    fn user_install_registered(&self, t: &WindowsTarget, location: &Path) -> bool {
+        self.registry.uninstall_entries().iter().any(|e| {
+            e.display_name == t.display_name
+                && e.hive == Hive::CurrentUser
+                && !e.windows_installer
+                && install_location_dir(e).is_some_and(|d| same_dir(Path::new(&d.text), location))
         })
     }
 
@@ -614,6 +686,10 @@ impl WindowsPlatform {
         if artifact.kind() != ArtifactKind::NsisSetup {
             return Err(PlatformError::NotSupported);
         }
+        // What is started is the file that was verified and nothing else: the path must end in
+        // `.exe` (otherwise Windows could start `<path>.exe`, or a script, instead), carry the
+        // name that the signature gave it, and be the installer of this app (`<product>_...`).
+        check_installer_path(artifact.path(), artifact.file_name(), &t.display_name)?;
         let present = self.managed_now(t, existing)?;
         if let Some(found) = &present {
             let location = &found.installation.location;
@@ -621,11 +697,6 @@ impl WindowsPlatform {
             if !processes_under(location).is_empty() {
                 return Err(PlatformError::AppRunning);
             }
-        }
-        if !artifact.path().is_absolute() {
-            return Err(PlatformError::Io(
-                "the installer has no absolute path".into(),
-            ));
         }
 
         // The installer runs from the file that was verified, and the handle that verified it
@@ -640,7 +711,7 @@ impl WindowsPlatform {
 
         // What is there now must be the app, in the version that was signed.
         let now = self
-            .current(t)
+            .current_live(t)
             .ok_or_else(|| PlatformError::IdentityMismatch {
                 expected: version.to_string(),
                 found: "no installed app".into(),
@@ -699,21 +770,25 @@ impl WindowsPlatform {
         if code != 0 {
             return Err(PlatformError::InstallerFailed(code));
         }
-        // The uninstaller could not delete itself while it ran. Only that file, then the folder if
-        // it is empty (no recursion: whatever else is in there is not ours).
-        if check_plain_file(&uninstaller).is_ok() {
-            let _ = fs::remove_file(&uninstaller);
-        }
-        if check_plain_dir(location).is_ok() {
-            let _ = fs::remove_dir(location);
-        }
-        if self.current(t).is_some_and(|f| {
-            f.installation.kind == InstallKind::NsisUser
-                && same_dir(&f.installation.location, location)
-        }) {
+        // An uninstaller that ends well has taken the app out of the list. If it has not, nothing
+        // is deleted: the entry still points at the uninstaller, and the app can be removed
+        // again, by the launcher or by Windows.
+        if self.user_install_registered(t, location) {
             return Err(PlatformError::Io(
                 "the uninstaller ended but the app is still registered".into(),
             ));
+        }
+        // The uninstaller could not delete itself while it ran. Only that file, then the folder if
+        // it is empty (no recursion: whatever else is in there is not ours). Both only when the
+        // program is gone too; a program that is still there is left with its uninstaller.
+        let program_gone = fs::symlink_metadata(location.join(&t.exe_name)).is_err();
+        if program_gone {
+            if check_plain_file(&uninstaller).is_ok() {
+                let _ = fs::remove_file(&uninstaller);
+            }
+            if check_plain_dir(location).is_ok() {
+                let _ = fs::remove_dir(location);
+            }
         }
         Ok(())
     }
@@ -730,7 +805,7 @@ impl WindowsPlatform {
             return Err(PlatformError::NotSupported);
         }
         let now = self
-            .current(t)
+            .current_live(t)
             .ok_or_else(|| PlatformError::Io("the app is not installed".into()))?
             .installation;
         if now.kind != inst.kind || !same_dir(&now.location, &inst.location) {
@@ -769,16 +844,25 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 #[cfg(windows)]
 const PROGRAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20 * 60);
 
-/// Starts `program` (an absolute path, no shell) and waits for it. The program is started as the
-/// user, whatever its manifest asks for, so that an installer that wants administrator rights
-/// fails instead of asking.
+/// Starts `program` (an absolute path ending in `.exe`, no shell) and waits for it. It is started
+/// with `RunAsInvoker`, so a program whose manifest asks for administrator rights runs without
+/// them instead of showing a prompt (it then fails, or the result check refuses what it made). A
+/// program that starts itself again with "run as" would still show a prompt, and the setting is
+/// passed on to the programs it starts.
 #[cfg(windows)]
 fn run_and_wait(program: &Path, args: &[&str], tail: Option<&str>) -> Result<i32, PlatformError> {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
 
-    if !program.is_absolute() {
-        return Err(PlatformError::Io("the program has no absolute path".into()));
+    // A second line of defence: for a path with another ending, `Command` could start another
+    // file (`<path>.exe`) or a script.
+    let is_exe = program
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+    if !program.is_absolute() || !is_exe {
+        return Err(PlatformError::Io(
+            "the program has no absolute path ending in .exe".into(),
+        ));
     }
     let mut command = Command::new(program);
     command
@@ -809,7 +893,8 @@ fn run_and_wait(program: &Path, args: &[&str], tail: Option<&str>) -> Result<i32
     }
 }
 
-/// `ERROR_ELEVATION_REQUIRED` is "this program wants administrator rights".
+/// `ERROR_ELEVATION_REQUIRED` is "this program wants administrator rights". With `RunAsInvoker`
+/// set (the installers) it does not come; it can for a program started without it (`open`).
 #[cfg(windows)]
 fn map_spawn_error(e: std::io::Error) -> PlatformError {
     if e.raw_os_error() == Some(740) {

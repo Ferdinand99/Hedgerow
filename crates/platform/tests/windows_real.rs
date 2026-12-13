@@ -107,14 +107,16 @@ async fn real_nimble_newt_installs_updates_opens_and_uninstalls() {
     let manifest = parse_latest(&latest).unwrap();
     let asset = select_asset(&manifest, Target::WindowsX64).unwrap();
     let work = tempfile::tempdir().unwrap();
+    // The installer is kept under the name the signature gives it (`<product>_<version>_x64-setup.exe`),
+    // as the launcher saves what it downloads: the platform runs only a file with that name.
     let new_file = match env_path("HEDGEROW_REAL_NN_NEW_FILE") {
-        Some(path) => path,
+        Some(path) => saved_as(&path, &work.path().join("new"), &manifest.version),
         None => {
-            let file = work.path().join("new-setup.exe");
+            let file = work.path().join("download");
             net.download_to(&asset.url, &file, MAX_ARTIFACT_BYTES, &mut |_, _| {})
                 .await
                 .unwrap();
-            file
+            saved_as(&file, &work.path().join("new"), &manifest.version)
         }
     };
     let verify_new = || -> VerifiedArtifact {
@@ -139,7 +141,11 @@ async fn real_nimble_newt_installs_updates_opens_and_uninstalls() {
                 .unwrap()
                 .trim()
                 .to_string();
-            (file, sig, version)
+            (
+                saved_as(&file, &work.path().join("old"), &version),
+                sig,
+                version,
+            )
         });
     let verify_old = |file: &Path, sig: &str, version: &Version| -> VerifiedArtifact {
         verify_artifact(file, sig, NN_PUBKEY, version, ArtifactKind::NsisSetup)
@@ -312,4 +318,12 @@ fn store_lookup_answers_for_packages_that_are_there_or_not() {
     );
     let shell = RealMsix.installed_version("Microsoft.Windows.ShellExperienceHost_cw5n1h2txyewy");
     eprintln!("ShellExperienceHost: {shell:?}");
+}
+
+/// A copy of the installer in `dir`, named as the signature names it.
+fn saved_as(src: &Path, dir: &Path, version: &Version) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let dest = dir.join(format!("Nimble Newt_{version}_x64-setup.exe"));
+    std::fs::copy(src, &dest).unwrap();
+    dest
 }

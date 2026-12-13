@@ -161,17 +161,35 @@ fn similar_name_does_not_match() {
 }
 
 #[test]
-fn location_falls_back_to_the_folder_of_the_uninstaller() {
+fn the_install_of_the_user_is_located_by_install_location_only() {
+    // Finding and removing agree: without `InstallLocation` the launcher can not remove the
+    // install (the uninstaller must be in that folder), so it is not the launcher's either.
     let mut entry = hkcu("Nimble Newt", "0.5.0");
     entry.install_location = None;
-    let i = classify(&[entry.clone()], &t(), None).unwrap();
-    assert_eq!(i.location, PathBuf::from(USER_DIR));
-    // An empty InstallLocation is no location either.
+    assert!(classify(&[entry.clone()], &t(), None).is_none());
     entry.install_location = Some(PathBuf::from(" "));
-    assert_eq!(
-        classify(&[entry], &t(), None).unwrap().location,
-        PathBuf::from(USER_DIR)
-    );
+    assert!(classify(&[entry], &t(), None).is_none());
+    // An install for all users is only looked at and opened, so the folder of its uninstaller
+    // will do.
+    let mut machine = hklm_nsis("Nimble Newt");
+    machine.install_location = None;
+    let i = classify(&[machine], &t(), None).unwrap();
+    assert_eq!(i.kind, InstallKind::NsisMachine);
+    assert_eq!(i.location, PathBuf::from(r"C:\Program Files\Nimble Newt"));
+}
+
+#[test]
+fn a_percent_sign_is_an_ordinary_character_in_a_path() {
+    // A user name may have one (the registry reader only passes on REG_SZ values).
+    let dir = r"C:\Users\50%\AppData\Local\Nimble Newt";
+    let mut entry = hkcu("Nimble Newt", "0.5.0");
+    entry.install_location = Some(PathBuf::from(format!("\"{dir}\"")));
+    entry.uninstall_string = Some(format!("\"{dir}\\uninstall.exe\""));
+    let i = classify(&[entry.clone()], &t(), None).unwrap();
+    assert_eq!(i.kind, InstallKind::NsisUser);
+    assert_eq!(i.location, PathBuf::from(dir));
+    assert!(uninstaller_path(&entry).is_ok());
+    assert_eq!(uninstall_tail(Path::new(dir)).unwrap(), format!("_?={dir}"));
 }
 
 #[test]
@@ -262,7 +280,6 @@ fn install_folders_that_are_not_plain_are_refused() {
         r"C:\Users\u\AppData\Local\Nimble|Newt",
         r"C:\Users\u\AppData\Local\Nimble*Newt",
         r"C:\Users\u\AppData\Local\Nimble:Newt",
-        r"C:\Users\u\AppData\Local\%X%",
         r"C:\\Users\u\AppData\Local\Nimble Newt",
         r"C:\",
         r"C:",
@@ -494,7 +511,11 @@ fn runner(
             tail: tail.map(str::to_string),
         });
         if effect {
-            let name = program.file_name().unwrap().to_string_lossy().into_owned();
+            let name = program
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_lowercase();
             if name.ends_with("setup.exe") {
                 make_install(&registry, &location, &version);
             } else if name == "uninstall.exe" {
@@ -1121,14 +1142,43 @@ fn an_uninstaller_that_leaves_the_app_registered_is_an_error() {
     make_install(&reg, &loc, "1.0.0");
     let p = platform(&reg);
     let inst = p.detect_impl(&windows_only_app()).unwrap().unwrap();
-    let calls = new_calls();
     // Ends well but removes nothing from the registry.
     let run = move |_: &Path, _: &[&str], _: Option<&str>| Ok(0);
     assert!(matches!(
         p.uninstall_impl(&windows_only_app(), &inst, &run),
         Err(PlatformError::Io(_))
     ));
-    assert!(calls.lock().unwrap().is_empty());
+    // Nothing is deleted: the entry still points at the uninstaller, and the app can be removed
+    // again.
+    assert!(loc.join("uninstall.exe").exists());
+    assert!(loc.join("nimble-newt.exe").exists());
+    assert_eq!(
+        p.detect_impl(&windows_only_app()).unwrap(),
+        Some(inst.clone())
+    );
+    let calls = new_calls();
+    let run = runner(&reg, &loc, "1.0.0", 0, true, &calls);
+    p.uninstall_impl(&windows_only_app(), &inst, &run).unwrap();
+    assert!(!loc.exists());
+}
+
+#[test]
+fn an_uninstaller_that_leaves_the_program_keeps_its_own_file() {
+    // The entry is gone but the program is still there: the uninstaller is left with it.
+    let d = tmp();
+    let reg = new_registry();
+    let loc = d.path().join("Local").join("Nimble Newt");
+    make_install(&reg, &loc, "1.0.0");
+    let p = platform(&reg);
+    let inst = p.detect_impl(&windows_only_app()).unwrap().unwrap();
+    let reg2 = reg.clone();
+    let run = move |_: &Path, _: &[&str], _: Option<&str>| {
+        reg2.lock().unwrap().clear();
+        Ok(0)
+    };
+    p.uninstall_impl(&windows_only_app(), &inst, &run).unwrap();
+    assert!(loc.join("uninstall.exe").exists());
+    assert!(loc.join("nimble-newt.exe").exists());
 }
 
 // ---- opening ----------------------------------------------------------------------------------
@@ -1280,4 +1330,150 @@ fn a_junction_as_install_folder_is_refused() {
     assert!(real.join("uninstall.exe").exists());
     // And the same for a program that is a junction... a file cannot be one, but a folder in
     // its place is not a program either.
+}
+
+// ---- what is started is the file that was verified --------------------------------------------
+
+#[test]
+fn only_a_verified_installer_with_its_signed_name_is_started() {
+    let d = tmp();
+    let reg = new_registry();
+    let loc = d.path().join("Local").join("Nimble Newt");
+    let calls = new_calls();
+    let run = runner(&reg, &loc, "2.0.0", 0, true, &calls);
+    let signed = "Nimble Newt_2.0.0_x64-setup.exe";
+    let dir = d.path().join("dl");
+    std::fs::create_dir_all(&dir).unwrap();
+    // A file that is another file than the signature names, or not a program: the name that it
+    // is saved under matters, since the system starts `<path>.exe` for a path without an ending
+    // (when there is one) and runs `.bat` and `.cmd` files through the command interpreter.
+    for (stored, signed_name) in [
+        ("Nimble Newt_2.0.0_x64-setup.bat", signed),
+        ("Nimble Newt_2.0.0_x64-setup.cmd", signed),
+        ("Nimble Newt_2.0.0_x64-setup", signed),
+        ("Nimble Newt_2.0.0_x64-setup.exe.download", signed),
+        ("download.exe", signed),
+        (
+            "Nimble Newt_2.0.0_x64-setup.exe",
+            "Nimble Newt_2.0.1_x64-setup.exe",
+        ),
+        // The signed name is another app's installer.
+        (
+            "Other App_2.0.0_x64-setup.exe",
+            "Other App_2.0.0_x64-setup.exe",
+        ),
+        (
+            "Nimble Newt Beta_2.0.0_x64-setup.exe",
+            "Nimble Newt Beta_2.0.0_x64-setup.exe",
+        ),
+    ] {
+        // A file `<path>.exe` that was never verified, next to the verified one.
+        std::fs::write(dir.join(format!("{stored}.exe")), b"not verified").unwrap();
+        let artifact = verified_at(
+            &dir.join(stored),
+            signed_name,
+            "2.0.0",
+            b"an installer",
+            ArtifactKind::NsisSetup,
+        );
+        let r = platform(&reg).install_impl(&windows_only_app(), artifact, None, &run);
+        assert!(
+            matches!(r, Err(PlatformError::IdentityMismatch { .. })),
+            "{stored} / {signed_name}: {r:?}"
+        );
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "{stored}: nothing is started"
+        );
+    }
+    // The name is compared as Windows does, without regard to case.
+    let artifact = verified_at(
+        &dir.join("NIMBLE NEWT_2.0.0_X64-SETUP.EXE"),
+        signed,
+        "2.0.0",
+        b"an installer",
+        ArtifactKind::NsisSetup,
+    );
+    platform(&reg)
+        .install_impl(&windows_only_app(), artifact, None, &run)
+        .unwrap();
+    assert_eq!(calls.lock().unwrap().len(), 1);
+}
+
+// ---- several keys with the name of the app ----------------------------------------------------
+
+#[test]
+fn a_stale_key_does_not_hide_the_install() {
+    let d = tmp();
+    let reg = new_registry();
+    let real = d.path().join("Local").join("Nimble Newt");
+    make_install(&reg, &real, "1.0.0");
+    let mut real_entry = reg.lock().unwrap()[0].clone();
+    real_entry.key_name = "ZZZ real".into();
+    // Another key of the user with the same name that is sorted first, for a folder that is gone.
+    let stale = UninstallEntry {
+        key_name: "AAA stale".into(),
+        ..user_entry(&d.path().join("Gone").join("Nimble Newt"), "0.9.0")
+    };
+    *reg.lock().unwrap() = vec![stale, real_entry];
+    let p = platform(&reg);
+    assert_eq!(
+        p.detect_impl(&windows_only_app()).unwrap(),
+        Some(installation(&real, "1.0.0"))
+    );
+    // And an install goes on from there: update, with the stale key left as it was.
+    let calls = new_calls();
+    let run = runner(&reg, &real, "2.0.0", 0, true, &calls);
+    let inst = p
+        .install_impl(
+            &windows_only_app(),
+            setup(&d.path().join("dl"), "2.0.0"),
+            None,
+            &run,
+        )
+        .unwrap();
+    assert_eq!(inst.location, real);
+    assert_eq!(inst.version, Some(ver("2.0.0")));
+}
+
+#[test]
+fn of_two_keys_the_one_that_holds_the_program_wins() {
+    let d = tmp();
+    let reg = new_registry();
+    let with_program = d.path().join("A").join("Nimble Newt");
+    make_install(&reg, &with_program, "1.0.0");
+    let good = UninstallEntry {
+        key_name: "ZZZ".into(),
+        ..reg.lock().unwrap()[0].clone()
+    };
+    // A folder that exists but holds no program of the app.
+    let empty = d.path().join("B").join("Nimble Newt");
+    std::fs::create_dir_all(&empty).unwrap();
+    let other = UninstallEntry {
+        key_name: "AAA".into(),
+        ..user_entry(&empty, "0.9.0")
+    };
+    *reg.lock().unwrap() = vec![other, good];
+    assert_eq!(
+        platform(&reg).detect_impl(&windows_only_app()).unwrap(),
+        Some(installation(&with_program, "1.0.0"))
+    );
+}
+
+#[test]
+fn an_entry_without_install_location_is_neither_found_nor_removed() {
+    let d = tmp();
+    let reg = new_registry();
+    let loc = d.path().join("Local").join("Nimble Newt");
+    make_install(&reg, &loc, "1.0.0");
+    reg.lock().unwrap()[0].install_location = None;
+    let p = platform(&reg);
+    assert_eq!(p.detect_impl(&windows_only_app()).unwrap(), None);
+    let calls = new_calls();
+    let run = runner(&reg, &loc, "1.0.0", 0, true, &calls);
+    assert_eq!(
+        p.uninstall_impl(&windows_only_app(), &installation(&loc, "1.0.0"), &run),
+        Err(PlatformError::NotManagedByLauncher)
+    );
+    assert!(calls.lock().unwrap().is_empty());
 }

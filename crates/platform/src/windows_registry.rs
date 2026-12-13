@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use semver::Version;
-use windows_registry::{Key, CURRENT_USER, LOCAL_MACHINE};
+use windows_registry::{Key, Type, CURRENT_USER, LOCAL_MACHINE};
 
 use crate::types::PlatformError;
 use crate::windows::{Hive, RegistrySource, UninstallEntry};
@@ -50,6 +50,16 @@ impl RegistrySource for RealRegistry {
     }
 }
 
+/// A value that is plain text (`REG_SZ`). A `REG_EXPAND_SZ` value holds names such as
+/// `%LOCALAPPDATA%` that something else has to expand; the launcher does not, so it does not use
+/// such a value for a place (the entry is then not an install it can look after).
+fn plain_string(key: &Key, name: &str) -> Option<String> {
+    match key.get_type(name) {
+        Ok(Type::String) => key.get_string(name).ok(),
+        _ => None,
+    }
+}
+
 /// One key as an entry; a key without a name is not a program.
 fn read_entry(hive: Hive, key_name: String, key: &Key) -> Option<UninstallEntry> {
     let display_name = key.get_string("DisplayName").ok()?;
@@ -58,12 +68,10 @@ fn read_entry(hive: Hive, key_name: String, key: &Key) -> Option<UninstallEntry>
         key_name,
         display_name,
         display_version: key.get_string("DisplayVersion").ok(),
-        install_location: key
-            .get_string("InstallLocation")
-            .ok()
+        install_location: plain_string(key, "InstallLocation")
             .filter(|v| !v.trim().is_empty())
             .map(PathBuf::from),
-        uninstall_string: key.get_string("UninstallString").ok(),
+        uninstall_string: plain_string(key, "UninstallString"),
         windows_installer: key.get_u32("WindowsInstaller").is_ok_and(|v| v == 1),
     })
 }
