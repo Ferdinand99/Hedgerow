@@ -28,6 +28,8 @@ const MAX_KEY_TEXT: usize = 1024;
 /// the BLAKE2b hash of the file).
 const KEY_ALGORITHM: &[u8; 2] = b"Ed";
 const SIGNATURE_ALGORITHM_PREHASHED: &[u8; 2] = b"ED";
+/// The `file:` field of the trusted comment of a catalog signature, when it has one.
+const SIGNED_FILE_FIELD: &str = "file:catalog.json";
 /// The text that stands in the key files in this repository until the real keys exist.
 const PLACEHOLDER_PREFIX: &str = "REPLACE_WITH_";
 
@@ -36,6 +38,8 @@ const PLACEHOLDER_PREFIX: &str = "REPLACE_WITH_";
 pub(crate) struct ParsedKey {
     key: PublicKey,
     id: KeyId,
+    /// Whether a catalog signed with this key may revoke other keys (the reserve key).
+    may_revoke: bool,
 }
 
 /// The one-line form of a minisign public key (`RWQ...`): 42 bytes, `Ed`, the key id, the key.
@@ -47,7 +51,11 @@ fn parse_key_line(line: &str) -> Option<ParsedKey> {
     }
     let id = KeyId::from_file_bytes(&bytes[2..10])?;
     let key = PublicKey::from_base64(line).ok()?;
-    Some(ParsedKey { key, id })
+    Some(ParsedKey {
+        key,
+        id,
+        may_revoke: false,
+    })
 }
 
 /// The text of a `.pub` file: a comment line and the key line.
@@ -102,13 +110,27 @@ impl TrustedKeys {
     /// Reads keys from texts (the text of a `.pub` file, its base64 as `tauri.conf.json` has it,
     /// or the bare key line). A text that is not a key, such as the placeholder that stands in
     /// the key files until the real keys exist, is skipped, so a missing key means less trust
-    /// and never more. A key that is listed twice counts once.
+    /// and never more. A key that is listed twice counts once. None of these keys may revoke
+    /// another key (see [`TrustedKeys::from_roles`]).
     pub fn from_pub_texts(texts: &[&str]) -> TrustedKeys {
+        TrustedKeys::from_roles(texts, &[])
+    }
+
+    /// Like [`TrustedKeys::from_pub_texts`], with the keys in `reserve` also allowed to revoke
+    /// other keys. Only the reserve key (the secret half of which is kept offline) may revoke:
+    /// the active key lives in the build pipeline, and whoever holds it must not be able to
+    /// remove the key that recovers from its loss. A key in both lists is a reserve key.
+    pub fn from_roles(active: &[&str], reserve: &[&str]) -> TrustedKeys {
         let mut keys: Vec<ParsedKey> = Vec::new();
-        for text in texts {
-            if let Some(parsed) = parse_any_key(text) {
-                if !keys.iter().any(|k| k.id == parsed.id) {
-                    keys.push(parsed);
+        for (list, may_revoke) in [(active, false), (reserve, true)] {
+            for text in list {
+                let Some(mut parsed) = parse_any_key(text) else {
+                    continue;
+                };
+                parsed.may_revoke = may_revoke;
+                match keys.iter_mut().find(|k| k.id == parsed.id) {
+                    Some(existing) => existing.may_revoke |= may_revoke,
+                    None => keys.push(parsed),
                 }
             }
         }
@@ -126,9 +148,10 @@ impl TrustedKeys {
 }
 
 /// The two catalog keys built into the program: the active one and the reserve (whose secret
-/// half is kept offline). A key file that still holds its placeholder gives no key.
+/// half is kept offline, and which is the only one that may revoke keys). A key file that still
+/// holds its placeholder gives no key.
 pub fn embedded_keys() -> TrustedKeys {
-    TrustedKeys::from_pub_texts(&EMBEDDED_KEY_TEXTS)
+    TrustedKeys::from_roles(&EMBEDDED_KEY_TEXTS[..1], &EMBEDDED_KEY_TEXTS[1..])
 }
 
 const EMBEDDED_KEY_TEXTS: [&str; 2] = [
@@ -167,6 +190,16 @@ pub fn verify_signature(
     keys: &TrustedKeys,
     revoked: &[String],
 ) -> Result<KeyId, CatalogError> {
+    verify_signature_with_role(bytes, sig_b64, keys, revoked).map(|(id, _)| id)
+}
+
+/// [`verify_signature`], also telling whether the key that signed may revoke other keys.
+fn verify_signature_with_role(
+    bytes: &[u8],
+    sig_b64: &str,
+    keys: &TrustedKeys,
+    revoked: &[String],
+) -> Result<(KeyId, bool), CatalogError> {
     if keys.is_empty() {
         return Err(CatalogError::NoTrustedKeys);
     }
@@ -190,7 +223,17 @@ pub fn verify_signature(
             minisign_verify::Error::InvalidSignature => CatalogError::SignatureMismatch,
             _ => CatalogError::BadSignatureEncoding,
         })?;
-    Ok(id)
+    // The trusted comment is covered by the signature, so it is only read after the check. A
+    // signature that says it is for another file (a release file signed with the same key, say)
+    // is not a signature of the catalog. A signature without a `file:` field is fine.
+    let comment = signature.trusted_comment();
+    if comment
+        .split('\t')
+        .any(|field| field.starts_with("file:") && field != SIGNED_FILE_FIELD)
+    {
+        return Err(CatalogError::SignatureMismatch);
+    }
+    Ok((id, key.may_revoke))
 }
 
 /// What the launcher keeps between runs to refuse a replayed old catalog and a revoked key.
@@ -206,13 +249,26 @@ pub struct SeenState {
 }
 
 impl SeenState {
-    /// Takes in a catalog that [`load_verified`] accepted: the sequence number goes up (never
-    /// down) and the keys it revokes are added. A catalog can not revoke the key that signed it:
-    /// that would lock out the very key that is in use, and a key that is compromised is revoked
-    /// by the other one.
+    /// Takes in a catalog that [`load_verified`] accepted.
+    ///
+    /// - The sequence number goes up (never down), and only for a catalog that is
+    ///   [`Freshness::Fresh`]: a catalog from the future of the clock, or an expired one, must not
+    ///   be able to push the number so high that the catalogs that follow look like rollbacks.
+    ///   (`validate` also keeps `seq` close to the generation time, so the number can not run
+    ///   away even for a fresh catalog.)
+    /// - The keys the catalog revokes are added, but only when the catalog was signed with the
+    ///   reserve key: the active key lives in the build pipeline and must not be able to remove
+    ///   the key that recovers from its loss. A catalog can not revoke the key that signed it
+    ///   either: that would lock out the very key in use. A compromised active key is revoked by
+    ///   the reserve key.
     pub fn observe(&mut self, loaded: &VerifiedCatalog) {
-        let seq = loaded.catalog.seq;
-        self.highest_seq = Some(self.highest_seq.map_or(seq, |seen| seen.max(seq)));
+        if loaded.freshness == Freshness::Fresh {
+            let seq = loaded.catalog.seq;
+            self.highest_seq = Some(self.highest_seq.map_or(seq, |seen| seen.max(seq)));
+        }
+        if !loaded.key_may_revoke {
+            return;
+        }
         for text in &loaded.catalog.revoked_key_ids {
             let Some(id) = KeyId::from_hex(text) else {
                 continue;
@@ -232,12 +288,39 @@ impl SeenState {
 }
 
 /// A catalog whose signature and rules were checked.
+///
+/// Only [`load_verified`] makes one: the fields are private, so holding a `VerifiedCatalog` means
+/// that the checks were done.
 #[derive(Debug, Clone)]
 pub struct VerifiedCatalog {
-    pub catalog: Catalog,
-    pub freshness: Freshness,
+    catalog: Catalog,
+    freshness: Freshness,
+    key_id: KeyId,
+    key_may_revoke: bool,
+}
+
+impl VerifiedCatalog {
+    pub fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
+    pub fn into_catalog(self) -> Catalog {
+        self.catalog
+    }
+
+    pub fn freshness(&self) -> Freshness {
+        self.freshness
+    }
+
     /// The key that signed it.
-    pub key_id: KeyId,
+    pub fn key_id(&self) -> KeyId {
+        self.key_id
+    }
+
+    /// Whether the key that signed it is a reserve key, which may revoke other keys.
+    pub fn signed_by_reserve_key(&self) -> bool {
+        self.key_may_revoke
+    }
 }
 
 /// The whole check of a downloaded or cached catalog: size, signature, format, rollback, and
@@ -252,7 +335,8 @@ pub fn load_verified(
     if bytes.len() > MAX_CATALOG_BYTES {
         return Err(CatalogError::TooLarge);
     }
-    let key_id = verify_signature(bytes, sig_b64, keys, &seen.revoked_key_ids)?;
+    let (key_id, key_may_revoke) =
+        verify_signature_with_role(bytes, sig_b64, keys, &seen.revoked_key_ids)?;
     let catalog = parse_and_validate(bytes)?;
     if let Some(highest) = seen.highest_seq {
         if catalog.seq < highest {
@@ -267,6 +351,7 @@ pub fn load_verified(
         catalog,
         freshness,
         key_id,
+        key_may_revoke,
     })
 }
 

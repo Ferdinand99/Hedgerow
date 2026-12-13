@@ -15,6 +15,27 @@
 //! 5. freshness, which is reported and not an error, so an expired catalog still lets the
 //!    installed apps be opened.
 //!
+//! # Key roles
+//!
+//! The launcher embeds two catalog keys, and they have different jobs:
+//!
+//! - The **active** key signs the daily catalogs. Its secret half is a secret of the build
+//!   pipeline, so it is the key that could be lost.
+//! - The **reserve** key is generated offline and its secret half never goes into the pipeline.
+//!   It signs a catalog only to recover from the loss of the active key: it takes the place of the
+//!   active key, and it is the only key whose catalog can revoke a key (`revoked_key_ids`). A
+//!   catalog signed with the active key can list revoked keys, and the launcher ignores the list
+//!   (see [`SeenState::observe`]), so whoever holds the active key can never remove the reserve
+//!   key. Neither key can revoke itself.
+//!
+//! Two more rules keep one bad catalog from ending updates for good: `seq` may not be far above
+//! the time the catalog was generated, and only a [`Freshness::Fresh`] catalog raises the stored
+//! `seq`. So a catalog from the future of the clock can not make the catalogs after it look like
+//! rollbacks, and the reserve key can always take over.
+//!
+//! A catalog signature may carry a `file:` field in its trusted comment; it must then be
+//! `file:catalog.json`, so a signature of another file made with the same key is not accepted.
+//!
 //! Signatures are minisign signatures in the Tauri encoding (base64 of the signature file, made
 //! of the pre-hashed file), verified by the `minisign-verify` crate. Signing is behind the `sign`
 //! feature and is only for the catalog tool and the tests; the launcher does not link it.

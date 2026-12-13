@@ -88,7 +88,7 @@ exit "$rc"'
 
 git archive --format=tar "$tree" \
   | docker run --rm -i \
-      --label owner=hedgerow --label "dev.run=$dev_run" "${title_args[@]}" \
+      --label owner=hedgerow --label "dev.run=$dev_run" ${title_args[@]+"${title_args[@]}"} \
       --name "hedgerow-$dev_run-$$" \
       --cpus 4 --memory 8g \
       --tmpfs /tmp:exec,size=2g \

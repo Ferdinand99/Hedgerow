@@ -40,9 +40,9 @@ pub fn other() -> &'static TestKey {
     KEY.get_or_init(generate)
 }
 
-/// The trusted keys of the tests: primary and reserve.
+/// The trusted keys of the tests: primary (active) and reserve, which may revoke.
 pub fn keys() -> TrustedKeys {
-    TrustedKeys::from_pub_texts(&[&primary().public, &reserve().public])
+    TrustedKeys::from_roles(&[&primary().public], &[&reserve().public])
 }
 
 /// The key id (hex) of a test key.

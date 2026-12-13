@@ -82,7 +82,7 @@ fn load_verified_reports_expired_and_still_loads() {
     let sig = sign_with(primary(), &ok);
     let late: Timestamp = "2027-02-01T00:00:00Z".parse().unwrap();
     let v = load_verified(&ok, &sig, &keys(), late, &d()).unwrap();
-    assert_eq!(v.freshness, Freshness::Expired);
+    assert_eq!(v.freshness(), Freshness::Expired);
 }
 
 #[test]
@@ -91,7 +91,7 @@ fn load_verified_reports_clock_suspect_and_still_loads() {
     let sig = sign_with(primary(), &ok);
     let early: Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
     let v = load_verified(&ok, &sig, &keys(), early, &d()).unwrap();
-    assert_eq!(v.freshness, Freshness::ClockSuspect);
+    assert_eq!(v.freshness(), Freshness::ClockSuspect);
 }
 
 fn with_seq(seq: u64) -> (Vec<u8>, String) {

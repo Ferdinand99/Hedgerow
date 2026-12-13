@@ -236,6 +236,8 @@ fn latest_json_outside_github_account_is_invalid() {
         "https://github.com/Ferdinand99/../Evil/Repo/releases/latest/download/latest.json",
         "https://github.com/Ferdinand99/%2e%2e/Evil/Repo/latest.json",
         "https://github.com/Ferdinand99/%2E%2E/Evil/Repo/latest.json",
+        "https://github.com/Ferdinand99/%252e%252e/Evil/Repo/latest.json",
+        "https://github.com/Ferdinand99/a%20b/latest.json",
         "https://github.com//Ferdinand99/x/latest.json",
         "https://github.com/",
         "https://raw.githubusercontent.com/Ferdinand99/Nimble-Newt/main/latest.json",
@@ -452,4 +454,89 @@ fn catalog_round_trips_through_json() {
     let again = serde_json::to_vec(&c).unwrap();
     let c2 = parse(&again).unwrap();
     assert_eq!(c, c2);
+}
+
+#[test]
+fn any_percent_escape_in_a_path_is_invalid() {
+    for url in [
+        "https://hedgerow.tools/i%20x.png",
+        "https://hedgerow.tools/%252e%252e/i.png",
+        "https://hedgerow.tools/a%41.png",
+    ] {
+        invalid("icon_url", |v| app(v)["icon_url"] = json!(url));
+    }
+}
+
+#[test]
+fn seq_may_follow_the_generation_time_but_not_run_ahead() {
+    let generated: jiff::Timestamp = "2026-12-13T00:00:00Z".parse().unwrap();
+    let base = generated.as_second() as u64;
+    let week = 7 * 24 * 3600;
+    assert!(parse(&with(|v| v["seq"] = base.into())).is_ok());
+    assert!(parse(&with(|v| v["seq"] = (base + week).into())).is_ok());
+    invalid("seq", |v| v["seq"] = (base + week + 1).into());
+    invalid("seq", |v| v["seq"] = u64::MAX.into());
+    assert!(parse(&with(|v| v["seq"] = 0.into())).is_ok());
+}
+
+#[test]
+fn feature_ids_are_checked_and_unique() {
+    for id in ["", "../x", "A", "a b", "a\u{0}x", &"a".repeat(41)] {
+        invalid("features.id", |v| app(v)["features"][0]["id"] = json!(id));
+    }
+    invalid("features.id", |v| {
+        app(v)["features"] = json!([
+            { "id": "sync", "license": "free" },
+            { "id": "sync", "license": "required" }
+        ])
+    });
+    assert!(parse(&with(|v| {
+        app(v)["features"] = json!([
+            { "id": "sync", "license": "free" },
+            { "id": "export-2", "license": "required" }
+        ])
+    }))
+    .is_ok());
+}
+
+#[test]
+fn names_with_hidden_characters_or_device_names_are_invalid() {
+    for name in [
+        "CON.exe",
+        "nul.exe",
+        "Com1.exe",
+        "LPT9.exe",
+        "app .exe",
+        " app.exe",
+        ".app.exe",
+        "a\u{202e}fdp.exe",
+        "a\u{200b}b.exe",
+    ] {
+        invalid("exe_name", |v| {
+            app(v)["platforms"]["windows_x86_64"]["exe_name"] = json!(name)
+        });
+    }
+    for name in ["CON.app", "app .app", "a\u{202e}b.app", "a\u{200d}b.app"] {
+        invalid("app_name", |v| {
+            app(v)["platforms"]["darwin_universal"]["app_name"] = json!(name)
+        });
+    }
+    for name in ["A\nB", "A\u{200b}B", " A", "A ", "A\u{202e}B"] {
+        invalid("display_name", |v| {
+            app(v)["platforms"]["windows_x86_64"]["display_name"] = json!(name)
+        });
+    }
+}
+
+#[test]
+fn bundle_ids_follow_reverse_dns_parts() {
+    for id in ["-a", "net.-a", "net..opland", ".net", "net."] {
+        invalid("bundle_id", |v| {
+            app(v)["platforms"]["darwin_universal"]["bundle_id"] = json!(id)
+        });
+    }
+    assert!(parse(&with(|v| {
+        app(v)["platforms"]["darwin_universal"]["bundle_id"] = json!("net.opland.nimble-newt")
+    }))
+    .is_ok());
 }

@@ -12,10 +12,12 @@ use url::Url;
 
 use crate::verify::parse_tauri_pubkey;
 use crate::{
-    AppEntry, Catalog, CatalogError, KeyId, Localized, MacTarget, WindowsTarget, MAX_CATALOG_BYTES,
-    MAX_LIFETIME, SCHEMA_VERSION,
+    AppEntry, AppId, Catalog, CatalogError, KeyId, Localized, MacTarget, WindowsTarget,
+    MAX_CATALOG_BYTES, MAX_LIFETIME, SCHEMA_VERSION,
 };
 
+/// How far `seq` may be above the generation time in seconds (7 days).
+const MAX_SEQ_AHEAD_SECONDS: u64 = 7 * 24 * 3600;
 /// The only host that icons, screenshots and homepages may be on.
 const ASSET_HOST: &str = "hedgerow.tools";
 /// The only host that `latest.json` may be on, and the only account on it.
@@ -63,6 +65,18 @@ fn validate(c: &Catalog) -> Result<(), CatalogError> {
         return Err(invalid(
             "expires_at",
             "more than 30 days after generated_at",
+        ));
+    }
+    // A catalog is generated from the clock of the build, and its `seq` follows that clock (at
+    // least once a second). A `seq` far above the generation time would, once seen, make every
+    // catalog after it look like a rollback, and the reserve key could not undo that.
+    let ceiling = u64::try_from(c.generated_at.as_second())
+        .unwrap_or(0)
+        .saturating_add(MAX_SEQ_AHEAD_SECONDS);
+    if c.seq > ceiling {
+        return Err(invalid(
+            "seq",
+            "is far above the time the catalog was generated",
         ));
     }
     for id in &c.revoked_key_ids {
@@ -117,6 +131,19 @@ fn validate_app(app: &AppEntry) -> Result<(), CatalogError> {
         return Err(app_invalid("min_version", "is above latest_version"));
     }
 
+    let mut feature_ids = HashSet::new();
+    for feature in &app.features {
+        if AppId::new(feature.id.as_str()).is_err() {
+            return Err(app_invalid(
+                "features.id",
+                "a feature id is 1 to 40 characters of a-z, 0-9 and -",
+            ));
+        }
+        if !feature_ids.insert(feature.id.as_str()) {
+            return Err(app_invalid("features.id", "is listed twice"));
+        }
+    }
+
     let p = &app.platforms;
     if p.windows_x86_64.is_none() && p.darwin_universal.is_none() {
         return Err(app_invalid("platforms", "needs at least one platform"));
@@ -158,21 +185,26 @@ fn check_url(field: &str, url: &Url, host: &str, id: &str) -> Result<(), Catalog
     if url.host_str() != Some(host) {
         return Err(bad(&format!("must be on {host}")));
     }
-    // The parser already resolves `..` segments; an encoded dot, slash or backslash in the path
-    // is refused as well, so no later step can decode one into a traversal.
-    let path = url.path().to_ascii_lowercase();
-    if path.contains("%2e") || path.contains("%2f") || path.contains("%5c") || path.contains("..") {
-        return Err(bad("must not contain encoded or relative path parts"));
+    // The parser already resolves `..` segments. No address in a catalog needs a percent
+    // escape, and refusing every one means that no step later on can decode (or decode twice)
+    // into a traversal.
+    let path = url.path();
+    if path.contains('%') || path.contains("..") {
+        return Err(bad("must not contain escapes or relative path parts"));
     }
     Ok(())
 }
 
 fn validate_windows(w: &WindowsTarget, id: &str) -> Result<(), CatalogError> {
     let bad = |field: &str, reason: &str| invalid(field, format!("app {id}: {reason}"));
-    if w.display_name.trim().is_empty() || w.display_name.contains('\\') {
+    if w.display_name.trim().is_empty()
+        || w.display_name.contains('\\')
+        || w.display_name.trim() != w.display_name
+        || has_hidden_characters(&w.display_name)
+    {
         return Err(bad(
             "display_name",
-            "must not be empty or contain a backslash",
+            "must not be empty, padded with spaces, or contain a backslash or invisible characters",
         ));
     }
     if !is_plain_file_name(&w.exe_name, ".exe") {
@@ -193,15 +225,10 @@ fn validate_windows(w: &WindowsTarget, id: &str) -> Result<(), CatalogError> {
 
 fn validate_mac(m: &MacTarget, id: &str) -> Result<(), CatalogError> {
     let bad = |field: &str, reason: &str| invalid(field, format!("app {id}: {reason}"));
-    let bundle_ok = !m.bundle_id.is_empty()
-        && m.bundle_id.len() <= 255
-        && m.bundle_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
-    if !bundle_ok {
+    if !is_bundle_id(&m.bundle_id) {
         return Err(bad(
             "bundle_id",
-            "may only contain letters, digits, dots and dashes",
+            "must be dot-separated parts of letters, digits and dashes, none empty or starting with a dash",
         ));
     }
     if !is_plain_file_name(&m.app_name, ".app") {
@@ -213,9 +240,24 @@ fn validate_mac(m: &MacTarget, id: &str) -> Result<(), CatalogError> {
     Ok(())
 }
 
+/// A reverse-DNS name: parts separated by dots, each of letters, digits and dashes, none empty
+/// and none starting with a dash (so it can never be read as an option by a command that gets it
+/// as an argument).
+fn is_bundle_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 255
+        && id.split('.').all(|part| {
+            !part.is_empty()
+                && !part.starts_with('-')
+                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
 /// A name that stays inside the folder it is joined to: ends in `ext` (any case) with something
-/// before it, and has no separators, no drive or stream colon, no `..`, no characters that
-/// Windows refuses and no control characters.
+/// before it; has no separators, no drive or stream colon, no `..`, no characters that Windows
+/// refuses, no control or invisible characters (a right-to-left override can make `exe.fdp`
+/// read as `pdf.exe`), does not start or end its stem with a space or a dot, and is not a
+/// Windows device name (`CON`, `NUL`, `COM1`, ... with or without an extension).
 fn is_plain_file_name(name: &str, ext: &str) -> bool {
     if name.is_empty() || name.len() > 255 || name.len() <= ext.len() {
         return false;
@@ -224,20 +266,95 @@ fn is_plain_file_name(name: &str, ext: &str) -> bool {
     let Some(tail) = name.get(tail_start..) else {
         return false;
     };
-    if !tail.eq_ignore_ascii_case(ext) {
+    if !tail.eq_ignore_ascii_case(ext) || name.contains("..") {
         return false;
     }
-    if name.contains("..") {
+    if has_hidden_characters(name)
+        || name
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+    {
         return false;
     }
-    !name.chars().any(|c| {
-        c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
-    })
+    let stem = &name[..tail_start];
+    if stem.starts_with([' ', '.']) || stem.ends_with([' ', '.']) {
+        return false;
+    }
+    !is_device_name(stem)
+}
+
+/// The names Windows reserves for devices. They are reserved with any extension and in any case
+/// (`con.txt`, `Nul.exe`), and trailing spaces do not help.
+fn is_device_name(stem: &str) -> bool {
+    let base = stem.split('.').next().unwrap_or("").trim_end_matches(' ');
+    let upper = base.to_uppercase();
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    for prefix in ["COM", "LPT"] {
+        if let Some(number) = upper.strip_prefix(prefix) {
+            // The digits 1 to 9, and the superscript digits Windows also treats as numbers.
+            if matches!(
+                number,
+                "1" | "2"
+                    | "3"
+                    | "4"
+                    | "5"
+                    | "6"
+                    | "7"
+                    | "8"
+                    | "9"
+                    | "\u{b9}"
+                    | "\u{b2}"
+                    | "\u{b3}"
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Control characters, line and paragraph separators, and the Unicode "format" characters
+/// (category Cf: zero-width characters, bidirectional overrides and isolates, the soft hyphen,
+/// byte order mark, tag characters). They are invisible, so a name with one looks like another.
+fn has_hidden_characters(text: &str) -> bool {
+    text.chars().any(|c| c.is_control() || is_hidden_format(c))
+}
+
+fn is_hidden_format(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x00AD
+            | 0x0600..=0x0605
+            | 0x061C
+            | 0x06DD
+            | 0x070F
+            | 0x0890..=0x0891
+            | 0x08E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x2028..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::is_plain_file_name;
+    use super::{is_bundle_id, is_plain_file_name};
 
     #[test]
     fn plain_file_names() {
@@ -247,5 +364,75 @@ mod tests {
         assert!(!is_plain_file_name(".exe", ".exe"));
         assert!(!is_plain_file_name("é", ".exe"));
         assert!(!is_plain_file_name("aé", ".exe"));
+    }
+
+    #[test]
+    fn device_names_are_refused_in_any_form() {
+        for name in [
+            "CON.exe",
+            "con.exe",
+            "Nul.exe",
+            "AUX.exe",
+            "PRN.exe",
+            "COM1.exe",
+            "com9.exe",
+            "LPT1.exe",
+            "lpt9.exe",
+            "COM\u{b9}.exe",
+            "CON .exe",
+            "con.txt.exe",
+            "CONIN$.exe",
+        ] {
+            assert!(!is_plain_file_name(name, ".exe"), "{name}");
+        }
+        for name in [
+            "COM0.exe",
+            "COM10.exe",
+            "console.exe",
+            "icon.exe",
+            "LPT.exe",
+            "nul-x.exe",
+        ] {
+            assert!(is_plain_file_name(name, ".exe"), "{name}");
+        }
+    }
+
+    #[test]
+    fn spaces_dots_and_invisible_characters_are_refused() {
+        for name in [
+            "app .exe",
+            " app.exe",
+            ".app.exe",
+            "app..exe",
+            "a\u{202e}fdp.exe",
+            "a\u{200b}b.exe",
+            "a\u{feff}b.exe",
+            "a\u{ad}b.exe",
+            "a\u{2028}b.exe",
+            "a\u{e0041}b.exe",
+        ] {
+            assert!(!is_plain_file_name(name, ".exe"), "{name:?}");
+        }
+        assert!(is_plain_file_name("a.b.exe", ".exe"));
+    }
+
+    #[test]
+    fn bundle_ids() {
+        assert!(is_bundle_id("net.opland.nimblenewt"));
+        assert!(is_bundle_id("net.opland.nimble-newt"));
+        assert!(is_bundle_id("a"));
+        for id in [
+            "",
+            "-a",
+            "net.-a",
+            "net..opland",
+            ".net",
+            "net.",
+            "a b",
+            "é.a",
+            "-b",
+        ] {
+            assert!(!is_bundle_id(id), "{id:?}");
+        }
     }
 }

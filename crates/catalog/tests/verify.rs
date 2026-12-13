@@ -6,6 +6,7 @@ use hedgerow_catalog::{
     generate_keypair, load_verified, sign, verify_signature, CatalogError, Freshness, SeenState,
     TrustedKeys, MAX_CATALOG_BYTES,
 };
+use jiff::Timestamp;
 use support::*;
 
 fn d() -> SeenState {
@@ -17,9 +18,9 @@ fn valid_catalog_verifies_with_primary() {
     let ok = fixture_bytes();
     let sig = sign_with(primary(), &ok);
     let v = load_verified(&ok, &sig, &keys(), now(), &d()).unwrap();
-    assert_eq!(v.freshness, Freshness::Fresh);
-    assert_eq!(v.key_id.to_string(), id_of(primary()));
-    assert_eq!(v.catalog.apps.len(), 2);
+    assert_eq!(v.freshness(), Freshness::Fresh);
+    assert_eq!(v.key_id().to_string(), id_of(primary()));
+    assert_eq!(v.catalog().apps.len(), 2);
 }
 
 #[test]
@@ -27,7 +28,7 @@ fn valid_catalog_verifies_with_reserve() {
     let ok = fixture_bytes();
     let sig = sign_with(reserve(), &ok);
     let v = load_verified(&ok, &sig, &keys(), now(), &d()).unwrap();
-    assert_eq!(v.key_id.to_string(), id_of(reserve()));
+    assert_eq!(v.key_id().to_string(), id_of(reserve()));
     assert_ne!(id_of(primary()), id_of(reserve()));
 }
 
@@ -113,8 +114,28 @@ fn garbage_signature_is_rejected() {
 }
 
 #[test]
-fn huge_signature_text_is_rejected_without_decoding() {
+fn overlong_signature_text_is_rejected_even_when_it_would_verify() {
+    // The untrusted comment is not signed, so a long one gives a signature that is valid and
+    // merely too long. Only the length limit refuses it.
     let ok = fixture_bytes();
+    let text = sig_text(&sign_with(primary(), &ok));
+    let first = text.lines().next().unwrap().to_string();
+    let long = text.replacen(
+        &first,
+        &format!("untrusted comment: {}", "x".repeat(4000)),
+        1,
+    );
+    let shorter = text.replacen(
+        &first,
+        &format!("untrusted comment: {}", "x".repeat(200)),
+        1,
+    );
+    assert!(sig_b64(&long).len() > 4096);
+    assert!(load_verified(&ok, &sig_b64(&shorter), &keys(), now(), &d()).is_ok());
+    assert!(matches!(
+        load_verified(&ok, &sig_b64(&long), &keys(), now(), &d()),
+        Err(CatalogError::BadSignatureEncoding)
+    ));
     let huge = "A".repeat(1 << 20);
     assert!(matches!(
         load_verified(&ok, &huge, &keys(), now(), &d()),
@@ -390,7 +411,7 @@ fn sign_errors_do_not_contain_the_secret_or_the_password() {
 fn observing_a_catalog_raises_seq_and_records_revoked_keys() {
     let revoked = id_of(other());
     let bytes = with(|v| v["revoked_key_ids"] = serde_json::json!([revoked]));
-    let sig = sign_with(primary(), &bytes);
+    let sig = sign_with(reserve(), &bytes);
     let loaded = load_verified(&bytes, &sig, &keys(), now(), &d()).unwrap();
     let mut seen = d();
     seen.observe(&loaded);
@@ -416,9 +437,9 @@ fn observing_never_lowers_seq() {
 
 #[test]
 fn a_catalog_cannot_revoke_the_key_that_signed_it() {
-    let own = id_of(primary());
+    let own = id_of(reserve());
     let bytes = with(|v| v["revoked_key_ids"] = serde_json::json!([own]));
-    let sig = sign_with(primary(), &bytes);
+    let sig = sign_with(reserve(), &bytes);
     let loaded = load_verified(&bytes, &sig, &keys(), now(), &d()).unwrap();
     let mut seen = d();
     seen.observe(&loaded);
@@ -442,4 +463,150 @@ fn a_key_revoked_by_the_other_key_stays_revoked() {
         load_verified(&ok, &sig, &keys(), now(), &seen),
         Err(CatalogError::RevokedKey)
     ));
+}
+
+// Key roles: only the reserve key revokes.
+
+#[test]
+fn the_active_key_can_not_revoke_the_reserve_key() {
+    let reserve_id = id_of(reserve());
+    let bytes = with(|v| v["revoked_key_ids"] = serde_json::json!([reserve_id]));
+    let sig = sign_with(primary(), &bytes);
+    let loaded = load_verified(&bytes, &sig, &keys(), now(), &d()).unwrap();
+    assert!(!loaded.signed_by_reserve_key());
+    let mut seen = d();
+    seen.observe(&loaded);
+    assert!(seen.revoked_key_ids.is_empty());
+    // The reserve key still works afterwards.
+    let ok = fixture_bytes();
+    let sig = sign_with(reserve(), &ok);
+    let after = load_verified(&ok, &sig, &keys(), now(), &seen).unwrap();
+    assert!(after.signed_by_reserve_key());
+}
+
+#[test]
+fn keys_without_a_role_can_not_revoke() {
+    let plain = TrustedKeys::from_pub_texts(&[&primary().public, &reserve().public]);
+    let bytes = with(|v| v["revoked_key_ids"] = serde_json::json!([id_of(primary())]));
+    let sig = sign_with(reserve(), &bytes);
+    let loaded = load_verified(&bytes, &sig, &plain, now(), &d()).unwrap();
+    let mut seen = d();
+    seen.observe(&loaded);
+    assert!(seen.revoked_key_ids.is_empty());
+}
+
+#[test]
+fn a_key_listed_as_active_and_reserve_is_a_reserve_key() {
+    let both = TrustedKeys::from_roles(&[&reserve().public], &[&reserve().public]);
+    assert_eq!(both.ids().len(), 1);
+    let ok = fixture_bytes();
+    let sig = sign_with(reserve(), &ok);
+    assert!(load_verified(&ok, &sig, &both, now(), &d())
+        .unwrap()
+        .signed_by_reserve_key());
+}
+
+#[test]
+fn the_reserve_key_replaces_a_revoked_active_key() {
+    // The active key is lost: the reserve key revokes it, and keeps signing.
+    let bytes = with(|v| v["revoked_key_ids"] = serde_json::json!([id_of(primary())]));
+    let sig = sign_with(reserve(), &bytes);
+    let loaded = load_verified(&bytes, &sig, &keys(), now(), &d()).unwrap();
+    let mut seen = d();
+    seen.observe(&loaded);
+    assert_eq!(seen.revoked_key_ids, vec![id_of(primary())]);
+    let next = with(|v| v["seq"] = 1001.into());
+    let sig = sign_with(reserve(), &next);
+    assert!(load_verified(&next, &sig, &keys(), now(), &seen).is_ok());
+}
+
+// What one bad catalog can do to the state that is kept.
+
+#[test]
+fn a_far_future_catalog_does_not_poison_the_seen_state() {
+    // Generated in 2099, so with a seq that is allowed for 2099. Seen at the clock of 2026 it is
+    // suspect, and the number is not stored: the catalogs after it are not rollbacks.
+    let future = with(|v| {
+        v["generated_at"] = "2099-01-01T00:00:00Z".into();
+        v["expires_at"] = "2099-01-31T00:00:00Z".into();
+        v["seq"] = 4_000_000_000u64.into();
+    });
+    let sig = sign_with(primary(), &future);
+    let loaded = load_verified(&future, &sig, &keys(), now(), &d()).unwrap();
+    assert_eq!(loaded.freshness(), Freshness::ClockSuspect);
+    let mut seen = d();
+    seen.observe(&loaded);
+    assert_eq!(seen.highest_seq, None);
+
+    // The reserve key's recovery catalog is accepted afterwards.
+    let ok = fixture_bytes();
+    let sig = sign_with(reserve(), &ok);
+    let v = load_verified(&ok, &sig, &keys(), now(), &seen).unwrap();
+    seen.observe(&v);
+    assert_eq!(seen.highest_seq, Some(1000));
+}
+
+#[test]
+fn an_expired_catalog_does_not_raise_the_seen_seq() {
+    let ok = fixture_bytes();
+    let sig = sign_with(primary(), &ok);
+    let late: Timestamp = "2027-02-01T00:00:00Z".parse().unwrap();
+    let loaded = load_verified(&ok, &sig, &keys(), late, &d()).unwrap();
+    assert_eq!(loaded.freshness(), Freshness::Expired);
+    let mut seen = d();
+    seen.observe(&loaded);
+    assert_eq!(seen.highest_seq, None);
+}
+
+#[test]
+fn a_seq_far_above_the_generation_time_is_refused() {
+    for seq in [u64::MAX, u64::MAX - 1, 1u64 << 40] {
+        let bytes = with(|v| v["seq"] = seq.into());
+        let sig = sign_with(primary(), &bytes);
+        assert!(
+            matches!(
+                load_verified(&bytes, &sig, &keys(), now(), &d()),
+                Err(CatalogError::Invalid { field, .. }) if field == "seq"
+            ),
+            "{seq}"
+        );
+    }
+}
+
+// The trusted comment.
+
+#[test]
+fn a_signature_for_another_file_is_not_a_catalog_signature() {
+    let ok = fixture_bytes();
+    for comment in [
+        "timestamp:1\tfile:launcher.zip",
+        "file:catalog.json.bak",
+        "timestamp:1\tfile:Catalog.json",
+    ] {
+        let sig = sign(&ok, &primary().secret, PASSWORD, comment).unwrap();
+        assert!(
+            matches!(
+                load_verified(&ok, &sig, &keys(), now(), &d()),
+                Err(CatalogError::SignatureMismatch)
+            ),
+            "{comment}"
+        );
+    }
+}
+
+#[test]
+fn trusted_comments_for_the_catalog_file_or_without_a_file_are_accepted() {
+    let ok = fixture_bytes();
+    for comment in [
+        "timestamp:1\tfile:catalog.json\tseq:1000",
+        "file:catalog.json",
+        "timestamp:1",
+        "",
+    ] {
+        let sig = sign(&ok, &primary().secret, PASSWORD, comment).unwrap();
+        assert!(
+            load_verified(&ok, &sig, &keys(), now(), &d()).is_ok(),
+            "{comment:?}"
+        );
+    }
 }
