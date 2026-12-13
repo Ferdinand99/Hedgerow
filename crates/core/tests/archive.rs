@@ -693,3 +693,83 @@ fn the_name_of_the_bundle_must_be_a_plain_name() {
         assert!(matches!(r, Err(ArchiveError::Io(_))), "{name:?}: {r:?}");
     }
 }
+
+// ---- refusals that come from the tar library --------------------------------------------------
+//
+// These archives are refused by the library before our own checks see the entry, so the error is
+// `Io` and not the variant one would expect. What matters, and what these tests hold on to, is
+// that they are refused and nothing is left, so that a change in the library can not turn one of
+// them into an accepted archive without a test failing.
+
+fn gz_of(b: tar::Builder<Vec<u8>>) -> Vec<u8> {
+    let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+    gz.write_all(&b.into_inner().unwrap()).unwrap();
+    gz.finish().unwrap()
+}
+
+fn only_bundle_dir(b: &mut tar::Builder<Vec<u8>>) {
+    b.append(
+        &header("Fake.app/", EntryType::Directory, 0, 0o755, None),
+        &[][..],
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_sparse_file_is_refused() {
+    let mut b = tar::Builder::new(Vec::new());
+    only_bundle_dir(&mut b);
+    b.append(
+        &header("Fake.app/sparse", EntryType::GNUSparse, 10, 0o644, None),
+        &[0u8; 10][..],
+    )
+    .unwrap();
+    let r = run_bytes(&gz_of(b), lim());
+    assert!(r.result.is_err(), "{:?}", r.result);
+    assert!(!r.staging.join(APP).exists());
+}
+
+#[test]
+fn a_size_that_overflows_is_refused() {
+    // A size in the base-256 form of GNU tar that does not fit in 64 bits.
+    let mut h = header("Fake.app/big", EntryType::Regular, 0, 0o644, None);
+    {
+        let size = &mut h.as_old_mut().size;
+        size.fill(0xff);
+        size[0] = 0x80;
+    }
+    h.set_cksum();
+    let mut b = tar::Builder::new(Vec::new());
+    only_bundle_dir(&mut b);
+    b.append(&h, &[][..]).unwrap();
+    let r = run_bytes(&gz_of(b), lim());
+    assert!(r.result.is_err(), "{:?}", r.result);
+    assert!(!r.staging.join(APP).exists());
+}
+
+#[test]
+fn two_extended_headers_in_a_row_are_refused() {
+    let mut b = tar::Builder::new(Vec::new());
+    for _ in 0..2 {
+        let record = b"20 path=Fake.app/x\n";
+        b.append(
+            &header(
+                "PaxHeader",
+                EntryType::XHeader,
+                record.len() as u64,
+                0o644,
+                None,
+            ),
+            &record[..],
+        )
+        .unwrap();
+    }
+    b.append(
+        &header("Fake.app/x", EntryType::Regular, 1, 0o644, None),
+        &b"x"[..],
+    )
+    .unwrap();
+    let r = run_bytes(&gz_of(b), lim());
+    assert!(r.result.is_err(), "{:?}", r.result);
+    assert!(!r.staging.join(APP).exists());
+}

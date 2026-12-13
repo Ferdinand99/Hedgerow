@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use hedgerow_core::ArtifactKind;
 use hedgerow_platform::macos::{
     choose_install_dir, find_bundle, install_bundle, read_bundle_info, replace_bundle_atomically,
-    MacPlatform,
+    sweep_leftovers, MacPlatform, SweepReport,
 };
 use hedgerow_platform::{InstallKind, Installation, Managed, PlatformError};
 use support::*;
@@ -724,4 +724,256 @@ fn a_failing_removal_is_reported() {
     let inst = p.detect_impl(&nn_app()).unwrap().unwrap();
     let r = p.uninstall_impl(&nn_app(), &inst, |_| Err("the Trash is full".into()));
     assert_eq!(r, Err(PlatformError::Io("the Trash is full".into())));
+}
+
+// ---- what is on the disk, not what the caller says -------------------------------------------
+
+#[test]
+fn install_does_not_replace_an_undetected_store_copy() {
+    // `existing: None`, as when the detect result was never asked for or is old.
+    let d = tmp();
+    let (p, sys, _) = platform(d.path());
+    let app = make_bundle(&sys, NN_APP, NN_ID, "1.0.0");
+    std::fs::create_dir_all(app.join("Contents/_MASReceipt")).unwrap();
+    let (dl, _) = dirs(d.path());
+    let artifact = verified_app(&dl, NN_APP, NN_ID, "2.0.0");
+    assert_eq!(
+        p.install_impl(&nn_app(), artifact, None),
+        Err(PlatformError::NotManagedByLauncher)
+    );
+    assert_eq!(read_bundle_info(&app).unwrap().version, ver("1.0.0"));
+    assert!(app.join("Contents/_MASReceipt").exists());
+    no_leftovers(&sys, &[NN_APP]);
+}
+
+#[test]
+fn install_over_a_bundle_that_gained_a_receipt_is_refused() {
+    // Detected as the launcher's, then the store took over.
+    let d = tmp();
+    let (p, sys, _) = platform(d.path());
+    let app = make_bundle(&sys, NN_APP, NN_ID, "1.0.0");
+    let existing = p.detect_impl(&nn_app()).unwrap().unwrap();
+    assert_eq!(existing.managed, Managed::ByLauncher);
+    std::fs::create_dir_all(app.join("Contents/_MASReceipt")).unwrap();
+    let (dl, _) = dirs(d.path());
+    let artifact = verified_app(&dl, NN_APP, NN_ID, "2.0.0");
+    assert_eq!(
+        p.install_impl(&nn_app(), artifact, Some(&existing)),
+        Err(PlatformError::NotManagedByLauncher)
+    );
+    // And the lower level refuses it as well.
+    let artifact = verified_app(&dl, NN_APP, NN_ID, "2.0.0");
+    assert_eq!(
+        install_bundle(artifact, &app, NN_ID).map(|_| ()),
+        Err(PlatformError::NotManagedByLauncher)
+    );
+    assert_eq!(read_bundle_info(&app).unwrap().version, ver("1.0.0"));
+}
+
+#[test]
+fn install_without_existing_updates_the_copy_that_is_on_the_disk() {
+    // The app is in the user's folder, the system folder is writable, and the caller did not
+    // say where the app is: the update goes where the app is, no second copy is made.
+    let d = tmp();
+    let (p, sys, user) = platform(d.path());
+    make_bundle(&user, NN_APP, NN_ID, "1.0.0");
+    let (dl, _) = dirs(d.path());
+    let artifact = verified_app(&dl, NN_APP, NN_ID, "2.0.0");
+    let inst = p.install_impl(&nn_app(), artifact, None).unwrap();
+    assert_eq!(inst.location, user.join(NN_APP));
+    assert_eq!(
+        read_bundle_info(&user.join(NN_APP)).unwrap().version,
+        ver("2.0.0")
+    );
+    assert!(names(&sys).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn install_without_existing_is_refused_while_the_app_runs() {
+    let d = tmp();
+    let (p, sys, _) = platform(d.path());
+    let app = make_bundle(&sys, NN_APP, NN_ID, "1.0.0");
+    let _running = start_app(&app);
+    let (dl, _) = dirs(d.path());
+    let artifact = verified_app(&dl, NN_APP, NN_ID, "2.0.0");
+    assert_eq!(
+        p.install_impl(&nn_app(), artifact, None),
+        Err(PlatformError::AppRunning)
+    );
+    assert_eq!(read_bundle_info(&app).unwrap().version, ver("1.0.0"));
+}
+
+#[test]
+fn uninstall_outside_the_search_folders_is_refused() {
+    // The same app under another name on the desktop is not the launcher's to remove.
+    let d = tmp();
+    let (p, _, _) = platform(d.path());
+    let desktop = d.path().join("Desktop");
+    let app = make_bundle(&desktop, "Renamed.app", NN_ID, "1.0.0");
+    let inst = Installation {
+        kind: InstallKind::MacApp,
+        managed: Managed::ByLauncher,
+        version: None,
+        location: app.clone(),
+    };
+    let r = p.uninstall_impl(&nn_app(), &inst, |_| panic!("must not remove"));
+    assert_eq!(r, Err(PlatformError::NotManagedByLauncher));
+    // Nor the same name in a folder that is not searched.
+    let app = make_bundle(&desktop, NN_APP, NN_ID, "1.0.0");
+    let inst = Installation {
+        location: app.clone(),
+        ..inst
+    };
+    let r = p.uninstall_impl(&nn_app(), &inst, |_| panic!("must not remove"));
+    assert_eq!(r, Err(PlatformError::NotManagedByLauncher));
+    assert!(app.exists());
+}
+
+#[test]
+fn uninstall_of_a_bundle_that_gained_a_receipt_is_refused() {
+    let d = tmp();
+    let (p, sys, _) = platform(d.path());
+    let app = make_bundle(&sys, NN_APP, NN_ID, "1.0.0");
+    let inst = p.detect_impl(&nn_app()).unwrap().unwrap();
+    assert_eq!(inst.managed, Managed::ByLauncher);
+    std::fs::create_dir_all(app.join("Contents/_MASReceipt")).unwrap();
+    let r = p.uninstall_impl(&nn_app(), &inst, |_| panic!("must not remove"));
+    assert_eq!(r, Err(PlatformError::NotManagedByLauncher));
+    assert!(app.exists());
+}
+
+// ---- Info.plist that is not a plain file -----------------------------------------------------
+
+#[cfg(unix)]
+#[test]
+fn info_plist_that_is_a_pipe_does_not_hang() {
+    let d = tmp();
+    let app = make_bundle(d.path(), NN_APP, NN_ID, "1.0.0");
+    let plist = app.join("Contents/Info.plist");
+    std::fs::remove_file(&plist).unwrap();
+    let ok = std::process::Command::new("mkfifo")
+        .arg(&plist)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "mkfifo");
+    // Opening a pipe for reading waits for a writer for ever: the test would not end.
+    assert!(read_bundle_info(&app).is_err());
+    assert!(find_bundle(&[d.path().to_path_buf()], &nn_target()).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn info_plist_that_is_a_link_is_refused() {
+    let d = tmp();
+    let app = make_bundle(d.path(), NN_APP, NN_ID, "1.0.0");
+    let real = d.path().join("elsewhere.plist");
+    std::fs::write(&real, info_plist(NN_ID, "1.0.0")).unwrap();
+    let plist = app.join("Contents/Info.plist");
+    std::fs::remove_file(&plist).unwrap();
+    std::os::unix::fs::symlink(&real, &plist).unwrap();
+    assert!(read_bundle_info(&app).is_err());
+}
+
+// ---- leftovers of installs that did not finish -----------------------------------------------
+
+#[test]
+fn sweep_removes_stale_staging_folders_and_nothing_else() {
+    let d = tmp();
+    let apps = d.path();
+    make_bundle(apps, NN_APP, NN_ID, "1.0.0");
+    let stale = apps.join(".hedgerow-staging-com.ferdinand99.nimblenewt-AbC123");
+    make_bundle(&stale, NN_APP, NN_ID, "2.0.0");
+    std::fs::create_dir_all(apps.join(".hidden-by-someone-else")).unwrap();
+    std::fs::write(apps.join(".DS_Store"), b"x").unwrap();
+    std::fs::write(apps.join(".hedgerow-staging-a-file"), b"x").unwrap();
+    let report = sweep_leftovers(apps);
+    assert_eq!(
+        report,
+        SweepReport {
+            staging_removed: 1,
+            restored: vec![],
+            old_removed: 0
+        }
+    );
+    assert_eq!(
+        names(apps),
+        [
+            ".DS_Store",
+            ".hedgerow-staging-a-file",
+            ".hidden-by-someone-else",
+            NN_APP
+        ]
+    );
+}
+
+#[test]
+fn sweep_puts_back_an_app_that_was_set_aside_when_the_install_was_cut_off() {
+    let d = tmp();
+    let apps = d.path();
+    // The old app is only in the holder: the first move happened, the second did not.
+    let holder = apps.join(format!(".{NN_APP}.old-Xy12Zz"));
+    let parked = make_bundle(&holder, "bundle", NN_ID, "1.0.0");
+    assert!(parked.is_dir());
+    let report = sweep_leftovers(apps);
+    assert_eq!(report.restored, [apps.join(NN_APP)]);
+    assert_eq!(
+        read_bundle_info(&apps.join(NN_APP)).unwrap().version,
+        ver("1.0.0")
+    );
+    no_leftovers(apps, &[NN_APP]);
+}
+
+#[test]
+fn sweep_removes_the_old_app_of_an_update_that_finished() {
+    let d = tmp();
+    let apps = d.path();
+    make_bundle(apps, NN_APP, NN_ID, "2.0.0");
+    make_bundle(
+        &apps.join(format!(".{NN_APP}.old-Xy12Zz")),
+        "bundle",
+        NN_ID,
+        "1.0.0",
+    );
+    let report = sweep_leftovers(apps);
+    assert_eq!(report.old_removed, 1);
+    assert!(report.restored.is_empty());
+    assert_eq!(
+        read_bundle_info(&apps.join(NN_APP)).unwrap().version,
+        ver("2.0.0")
+    );
+    no_leftovers(apps, &[NN_APP]);
+}
+
+#[test]
+fn sweep_leaves_odd_holders_and_links_alone() {
+    let d = tmp();
+    let apps = d.path();
+    // Not holders of an app: no `.app` name, no random part, a file.
+    for name in [".x.old-1", ".Foo.old-1", ".Foo.app.old-", "Foo.app.old-1"] {
+        std::fs::create_dir_all(apps.join(name).join("bundle")).unwrap();
+    }
+    std::fs::write(apps.join(".Bar.app.old-1"), b"a file").unwrap();
+    let before = names(apps);
+    assert_eq!(sweep_leftovers(apps), SweepReport::default());
+    assert_eq!(names(apps), before);
+    // A link with the name of a staging folder is not followed.
+    #[cfg(unix)]
+    {
+        let precious = d.path().join("precious");
+        std::fs::create_dir_all(&precious).unwrap();
+        std::fs::write(precious.join("keep"), b"x").unwrap();
+        let inner = d.path().join("apps");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::os::unix::fs::symlink(&precious, inner.join(".hedgerow-staging-link")).unwrap();
+        assert_eq!(sweep_leftovers(&inner), SweepReport::default());
+        assert!(precious.join("keep").exists());
+    }
+}
+
+#[test]
+fn sweep_of_a_missing_folder_does_nothing() {
+    let d = tmp();
+    assert_eq!(sweep_leftovers(&missing(d.path())), SweepReport::default());
 }

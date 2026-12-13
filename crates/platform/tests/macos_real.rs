@@ -92,24 +92,25 @@ async fn real_nimble_newt_installs_is_found_and_goes_to_the_trash() {
     // detect gives the version of latest.json.
     assert_eq!(platform.detect(&app).unwrap().as_ref(), Some(&installed));
 
-    // What the unpacking must keep for the system to accept the app: when the app is signed,
-    // the signature holds for the folder as it is on the disk (links, modes and all).
+    // What the unpacking must keep for the system to accept the app. The releases of Nimble Newt
+    // are signed and notarized, so the signature must be there and must hold for the folder as it
+    // is on the disk (links, modes and all), and Gatekeeper must accept the app.
     let bundle = installed.location.as_path();
-    if bundle.join("Contents/_CodeSignature").exists() {
-        let (ok, text) = run_tool(
-            "/usr/bin/codesign",
-            &[
-                Path::new("--verify"),
-                Path::new("--deep"),
-                Path::new("--strict"),
-                bundle,
-            ],
-        );
-        assert!(ok, "codesign --verify: {text}");
-    }
-    // For the log only: what Gatekeeper says about the installed app (it has no quarantine
-    // attribute, since the launcher sets none).
-    let (_, text) = run_tool(
+    assert!(
+        bundle.join("Contents/_CodeSignature").exists(),
+        "the unpacked app has lost its code signature"
+    );
+    let (ok, text) = run_tool(
+        "/usr/bin/codesign",
+        &[
+            Path::new("--verify"),
+            Path::new("--deep"),
+            Path::new("--strict"),
+            bundle,
+        ],
+    );
+    assert!(ok, "codesign --verify: {text}");
+    let (ok, text) = run_tool(
         "/usr/sbin/spctl",
         &[
             Path::new("--assess"),
@@ -120,6 +121,7 @@ async fn real_nimble_newt_installs_is_found_and_goes_to_the_trash() {
         ],
     );
     eprintln!("spctl: {text}");
+    assert!(ok && text.contains("accepted"), "spctl --assess: {text}");
 
     // An update over the installed app, in place.
     let again = platform.install(&app, verify(), Some(&installed)).unwrap();

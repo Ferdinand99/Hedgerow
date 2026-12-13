@@ -50,6 +50,20 @@ pub struct BundleInfo {
 /// fewer than three numbers (`1.2`) is read as `1.2.0`.
 pub fn read_bundle_info(app: &Path) -> Result<BundleInfo, PlatformError> {
     let path = app.join("Contents").join("Info.plist");
+    // A plain file only: opening a pipe would wait for ever, and a link is not what an app has.
+    let meta = fs::symlink_metadata(&path)?;
+    if !meta.is_file() {
+        return Err(PlatformError::Io(format!(
+            "{} is not a plain file",
+            path.display()
+        )));
+    }
+    if meta.len() > MAX_PLIST_BYTES {
+        return Err(PlatformError::Io(format!(
+            "{} is too large",
+            path.display()
+        )));
+    }
     let mut bytes = Vec::new();
     fs::File::open(&path)?
         .take(MAX_PLIST_BYTES + 1)
@@ -203,12 +217,26 @@ fn safe_name_part(id: &str) -> String {
         .collect()
 }
 
+/// Whether the bundle comes from the App Store (the store updates it, not the launcher).
+fn has_store_receipt(app: &Path) -> bool {
+    fs::symlink_metadata(app.join("Contents").join("_MASReceipt")).is_ok()
+}
+
+/// Whether a program of the bundle runs now.
+fn bundle_running(app: &Path) -> bool {
+    !processes_under(&app.join("Contents").join("MacOS")).is_empty()
+}
+
 /// Nothing is installed over something that is not this app.
 fn check_place(target: &Path, expected_id: &str) -> Result<(), PlatformError> {
     match fs::symlink_metadata(target) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e.into()),
         Ok(_) => match read_bundle_info(target) {
+            // Whatever the caller believes, an App Store copy is the store's to update.
+            Ok(info) if info.bundle_id == expected_id && has_store_receipt(target) => {
+                Err(PlatformError::NotManagedByLauncher)
+            }
             Ok(info) if info.bundle_id == expected_id => Ok(()),
             Ok(info) => Err(PlatformError::IdentityMismatch {
                 expected: expected_id.to_string(),
@@ -282,6 +310,82 @@ pub fn install_bundle(
     Ok(info)
 }
 
+/// What [`sweep_leftovers`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SweepReport {
+    /// Staging folders of installs that did not finish, removed.
+    pub staging_removed: usize,
+    /// Apps that were put back in their place: an install that was cut off between moving the old
+    /// app aside and moving the new one in.
+    pub restored: Vec<PathBuf>,
+    /// Folders of old apps that were set aside by an install that finished, removed.
+    pub old_removed: usize,
+}
+
+/// Cleans up after installs that did not finish (the program was closed, or the power went).
+/// Call it at the start of the program, before any install and while no other launcher runs:
+///
+/// - `.hedgerow-staging-*` folders in `dir` are removed (an unpacked app that never got to its
+///   place, up to the size limit of an archive).
+/// - `.<name>.app.old-*` folders hold the old app of an update. If `<name>.app` is not in `dir`
+///   (the install was cut off between its two moves) the old app is moved back, so the user
+///   still has it. If it is there, the update finished and the old app is removed.
+///
+/// Only folders with these names are looked at, links are left alone, and nothing else in `dir`
+/// is touched. A folder that can not be dealt with is skipped. A `dir` that is not there is
+/// not an error.
+pub fn sweep_leftovers(dir: &Path) -> SweepReport {
+    let mut report = SweepReport::default();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return report;
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    names.sort();
+    for name in names {
+        let path = dir.join(&name);
+        // A real folder only (a link is never followed).
+        if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        if name.starts_with(".hedgerow-staging-") {
+            if fs::remove_dir_all(&path).is_ok() {
+                report.staging_removed += 1;
+            }
+        } else if let Some(app) = old_holder_app(&name) {
+            let parked = path.join("bundle");
+            let target = dir.join(app);
+            let target_missing = fs::symlink_metadata(&target)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+            let parked_is_app = fs::symlink_metadata(&parked).is_ok_and(|m| m.is_dir());
+            if target_missing && parked_is_app {
+                if fs::rename(&parked, &target).is_ok() {
+                    report.restored.push(target);
+                    let _ = fs::remove_dir_all(&path);
+                }
+                // Not moved back: the holder stays, with the old app in it.
+            } else if fs::remove_dir_all(&path).is_ok() {
+                report.old_removed += 1;
+            }
+        }
+    }
+    report
+}
+
+/// `Name.app` of a holder folder `.Name.app.old-<random>`.
+fn old_holder_app(folder: &str) -> Option<&str> {
+    let rest = folder.strip_prefix('.')?;
+    let (app, random) = rest.rsplit_once(".old-")?;
+    let plain = app.len() > ".app".len()
+        && app.ends_with(".app")
+        && !random.is_empty()
+        && !app.contains(['/', '\\'])
+        && app != "..";
+    plain.then_some(app)
+}
+
 /// The apps in `/Applications` and `~/Applications`.
 #[derive(Debug, Clone)]
 pub struct MacPlatform {
@@ -338,23 +442,23 @@ impl MacPlatform {
         if artifact.kind() != ArtifactKind::AppTarGz {
             return Err(PlatformError::NotSupported);
         }
-        let folder = match existing {
-            Some(inst) => {
-                if inst.kind != InstallKind::MacApp {
-                    return Err(PlatformError::NotSupported);
-                }
-                if inst.managed != Managed::ByLauncher {
-                    return Err(PlatformError::NotManagedByLauncher);
-                }
-                if self.is_running_impl(inst) {
-                    return Err(PlatformError::AppRunning);
-                }
-                let folder = inst
-                    .location
-                    .parent()
-                    .ok_or_else(|| PlatformError::Io("the app has no folder".into()))?;
-                // An update goes where the app is. Putting a second copy somewhere else would
-                // leave the old one to be found first.
+        if let Some(inst) = existing {
+            if inst.kind != InstallKind::MacApp {
+                return Err(PlatformError::NotSupported);
+            }
+            if inst.managed != Managed::ByLauncher {
+                return Err(PlatformError::NotManagedByLauncher);
+            }
+        }
+        // Where the app is now, looked up on the disk when the caller has not (or has an old
+        // answer): an update goes where the app is, and a second copy somewhere else would
+        // leave the old one to be found first.
+        let present = match existing {
+            Some(inst) => Some(inst.location.clone()),
+            None => find_bundle(&self.search_dirs, mac).map(|(path, _)| path),
+        };
+        let folder = match present.as_deref().and_then(Path::parent) {
+            Some(folder) => {
                 if !is_writable_dir(folder) {
                     return Err(PlatformError::PermissionDenied(format!(
                         "{} can not be written to",
@@ -373,6 +477,13 @@ impl MacPlatform {
             }
         };
         let location = folder.join(&mac.app_name);
+        // What is at the place now, not what the caller was told earlier.
+        if has_store_receipt(&location) {
+            return Err(PlatformError::NotManagedByLauncher);
+        }
+        if bundle_running(&location) {
+            return Err(PlatformError::AppRunning);
+        }
         let info = install_bundle(artifact, &location, &mac.bundle_id)?;
         Ok(Installation {
             kind: InstallKind::MacApp,
@@ -394,10 +505,24 @@ impl MacPlatform {
         if inst.managed != Managed::ByLauncher {
             return Err(PlatformError::NotManagedByLauncher);
         }
-        if self.is_running_impl(inst) {
+        // Only the place where the launcher installs and looks: a bundle of the same id
+        // somewhere else (a renamed copy on the desktop, say) is not the launcher's to remove,
+        // whatever the caller says.
+        let in_a_search_dir = self
+            .search_dirs
+            .iter()
+            .any(|dir| inst.location == dir.join(&mac.app_name));
+        if !in_a_search_dir {
+            return Err(PlatformError::NotManagedByLauncher);
+        }
+        // What is there now, not what was found a while ago.
+        if has_store_receipt(&inst.location) {
+            return Err(PlatformError::NotManagedByLauncher);
+        }
+        if bundle_running(&inst.location) {
             return Err(PlatformError::AppRunning);
         }
-        // What is there now is still the app (it was found a while ago).
+        // And it is still this app.
         let info = read_bundle_info(&inst.location)?;
         if info.bundle_id != mac.bundle_id {
             return Err(PlatformError::IdentityMismatch {
