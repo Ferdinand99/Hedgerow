@@ -600,9 +600,20 @@ fn start_app(app: &Path) -> Running {
         .expect("a sleep program");
     std::fs::copy(sleep, &exe).unwrap();
     let child = std::process::Command::new(&exe).arg("60").spawn().unwrap();
-    // The process shows up in the list a moment after it starts.
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    Running(child)
+    let running = Running(child);
+    // The process shows up in the list a moment after it starts (longer on a busy runner).
+    let dir = app.join("Contents/MacOS");
+    for _ in 0..100 {
+        if !hedgerow_platform::running::processes_under(&dir).is_empty() {
+            return running;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let proc_exe = std::fs::read_link(format!("/proc/{}/exe", running.0.id()));
+    panic!(
+        "the stand-in for the running app is not found under {}: its executable is {proc_exe:?}",
+        dir.display()
+    );
 }
 
 #[cfg(unix)]
