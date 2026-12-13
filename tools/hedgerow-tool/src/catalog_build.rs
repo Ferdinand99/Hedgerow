@@ -25,6 +25,7 @@ use serde::Deserialize;
 use url::Url;
 
 use crate::fetch::Fetcher;
+use crate::news;
 use crate::source::{parse_source, SourceApp};
 
 pub struct BuildOptions {
@@ -76,6 +77,19 @@ pub async fn build(options: BuildOptions) -> Result<(), String> {
         apps.push(entry);
     }
 
+    // The news: what is written by hand and what the news sources make of the releases.
+    let app_ids: std::collections::HashSet<&str> = apps.iter().map(|a| a.id.as_str()).collect();
+    let manual_news = source.news.into_iter().map(Into::into).collect();
+    let news = news::build_news(
+        &fetcher,
+        &source.news_sources,
+        &source.news_overrides,
+        manual_news,
+        now,
+        &app_ids,
+    )
+    .await?;
+
     let catalog = Catalog {
         schema: SCHEMA_VERSION,
         seq,
@@ -83,7 +97,7 @@ pub async fn build(options: BuildOptions) -> Result<(), String> {
         expires_at,
         revoked_key_ids: source.revoked_key_ids,
         apps,
-        news: source.news.into_iter().map(Into::into).collect(),
+        news,
     };
     let mut bytes = serde_json::to_vec_pretty(&catalog).map_err(|e| e.to_string())?;
     bytes.push(b'\n');

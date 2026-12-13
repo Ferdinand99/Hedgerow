@@ -27,6 +27,73 @@ pub struct SourceFile {
     /// News items for the launcher's carousel, copied into the catalog as they are.
     #[serde(default)]
     pub news: Vec<SourceNewsItem>,
+    /// Apps whose latest GitHub release becomes a news item (see `news.rs`).
+    #[serde(default)]
+    pub news_sources: Vec<SourceNewsSource>,
+    /// Hand-written text that replaces the automatic text of one version of a source.
+    #[serde(default)]
+    pub news_overrides: Vec<SourceNewsOverride>,
+}
+
+/// The only GitHub account that a news source may read releases from.
+pub const NEWS_SOURCE_OWNER: &str = "Ferdinand99";
+
+/// An app whose latest release becomes a news item. The item is made by the tool when the catalog
+/// is built, from the releases of `repo`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceNewsSource {
+    /// `a-z`, `0-9` and `-`; names the source and starts the id of its items.
+    pub id: AppId,
+    /// The display name, as `app_name` of a news item.
+    pub app_name: String,
+    /// `Ferdinand99/<repository>`.
+    pub repo: String,
+    /// Only a tag that is this text followed by `major.minor.patch` counts as a release of the
+    /// app (`v`, so that `vole-kit-v0.8.1` is not one). May be empty.
+    pub tag_prefix: String,
+    #[serde(default)]
+    pub app_id: Option<AppId>,
+    #[serde(default)]
+    pub illustration: Option<SourceIllustration>,
+    #[serde(default)]
+    pub link: Option<Url>,
+}
+
+/// A hand-written title and text for one version of a news source.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceNewsOverride {
+    pub source: AppId,
+    pub version: Version,
+    pub title: SourceLocalized,
+    pub text: SourceLocalized,
+}
+
+/// Whether the text is a repository of the account that publishes the apps: `Ferdinand99/<name>`,
+/// the name made of letters, digits, `.`, `_` and `-`, and not `.` or `..`.
+pub fn is_news_source_repo(repo: &str) -> bool {
+    let Some(name) = repo
+        .strip_prefix(NEWS_SOURCE_OWNER)
+        .and_then(|rest| rest.strip_prefix('/'))
+    else {
+        return false;
+    };
+    !name.is_empty()
+        && name.len() <= 100
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Whether the text can be the start of a tag: letters, digits, `.`, `_` and `-`, at most 40.
+fn is_tag_prefix(prefix: &str) -> bool {
+    prefix.len() <= 40
+        && prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 /// An app of the source: an [`AppEntry`] without `latest_version`, which is read from the release.
@@ -160,7 +227,48 @@ pub fn parse_source(bytes: &[u8]) -> Result<SourceFile, String> {
             }
         }
     }
-    serde_json::from_slice(bytes).map_err(|e| format!("the source is not valid: {e}"))
+    let source: SourceFile =
+        serde_json::from_slice(bytes).map_err(|e| format!("the source is not valid: {e}"))?;
+    check_news_sources(&source)?;
+    Ok(source)
+}
+
+/// The rules of the news sources and overrides that a type cannot say.
+fn check_news_sources(source: &SourceFile) -> Result<(), String> {
+    let mut ids = std::collections::HashSet::new();
+    for s in &source.news_sources {
+        if !ids.insert(s.id.as_str()) {
+            return Err(format!("news_sources: {} is listed twice", s.id));
+        }
+        if !is_news_source_repo(&s.repo) {
+            return Err(format!(
+                "news_sources {}: repo must be {NEWS_SOURCE_OWNER}/<repository>, not {:?}",
+                s.id, s.repo
+            ));
+        }
+        if !is_tag_prefix(&s.tag_prefix) {
+            return Err(format!(
+                "news_sources {}: tag_prefix is at most 40 characters of letters, digits, . _ and -",
+                s.id
+            ));
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    for o in &source.news_overrides {
+        if !ids.contains(o.source.as_str()) {
+            return Err(format!(
+                "news_overrides: there is no news source {}",
+                o.source
+            ));
+        }
+        if !seen.insert((o.source.as_str(), o.version.clone())) {
+            return Err(format!(
+                "news_overrides: {} {} is listed twice",
+                o.source, o.version
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -184,5 +292,83 @@ mod tests {
     fn an_unknown_top_level_field_is_refused() {
         let err = parse_source(br#"{"apps": [], "seq": 5}"#).unwrap_err();
         assert!(err.contains("seq"), "{err}");
+    }
+
+    const SOURCE: &str = r#"{"id": "vigilant-vole", "app_name": "Vigilant Vole", "repo": "Ferdinand99/Vigilant-Vole", "tag_prefix": "v", "app_id": null, "link": null}"#;
+
+    fn with_source(source: &str) -> Vec<u8> {
+        format!(r#"{{"apps": [], "news_sources": [{source}]}}"#).into_bytes()
+    }
+
+    #[test]
+    fn a_news_source_is_readable() {
+        let s = parse_source(&with_source(SOURCE)).unwrap();
+        assert_eq!(s.news_sources.len(), 1);
+        assert!(s.news_sources[0].app_id.is_none() && s.news_sources[0].link.is_none());
+    }
+
+    #[test]
+    fn a_news_source_is_read_strictly() {
+        let err =
+            parse_source(&with_source(&SOURCE.replace("tag_prefix", "tagprefix"))).unwrap_err();
+        assert!(err.contains("tagprefix"), "{err}");
+        let err = parse_source(&with_source(
+            &SOURCE.replace("\"v\"", "\"v\", \"branch\": \"x\""),
+        ))
+        .unwrap_err();
+        assert!(err.contains("branch"), "{err}");
+    }
+
+    #[test]
+    fn a_news_source_must_read_a_repository_of_the_account_of_the_apps() {
+        for repo in [
+            "Someone/Vigilant-Vole",
+            "ferdinand99/Vigilant-Vole",
+            "Ferdinand99",
+            "Ferdinand99/",
+            "Ferdinand99/..",
+            "Ferdinand99/a/b",
+            "Ferdinand99/a?b",
+            "Ferdinand99/a b",
+            "Ferdinand99x/a",
+            "evil/Ferdinand99/a",
+        ] {
+            let err = parse_source(&with_source(
+                &SOURCE.replace("Ferdinand99/Vigilant-Vole", repo),
+            ))
+            .unwrap_err();
+            assert!(err.contains("repo must be"), "{repo}: {err}");
+        }
+        assert!(is_news_source_repo("Ferdinand99/Nimble-Newt"));
+        assert!(is_news_source_repo("Ferdinand99/a.b_c-d"));
+    }
+
+    #[test]
+    fn a_tag_prefix_is_plain_text() {
+        for prefix in ["v/", "v ", "v\\d+", &"v".repeat(41)] {
+            let err = parse_source(&with_source(
+                &SOURCE.replace("\"v\"", &serde_json::to_string(prefix).unwrap()),
+            ))
+            .unwrap_err();
+            assert!(err.contains("tag_prefix"), "{prefix}: {err}");
+        }
+        assert!(parse_source(&with_source(&SOURCE.replace("\"v\"", "\"\""))).is_ok());
+    }
+
+    #[test]
+    fn news_sources_have_unique_ids_and_overrides_name_one() {
+        let two = format!("{SOURCE}, {SOURCE}");
+        let err = parse_source(&with_source(&two)).unwrap_err();
+        assert!(err.contains("listed twice"), "{err}");
+        let over = |source: &str, version: &str| {
+            format!(
+                r#"{{"apps": [], "news_sources": [{SOURCE}], "news_overrides": [{{"source": "{source}", "version": "{version}", "title": {{"en": "a", "nb": "b"}}, "text": {{"en": "a", "nb": "b"}}}}]}}"#
+            )
+            .into_bytes()
+        };
+        assert!(parse_source(&over("vigilant-vole", "0.19.0")).is_ok());
+        let err = parse_source(&over("other", "0.19.0")).unwrap_err();
+        assert!(err.contains("no news source other"), "{err}");
+        assert!(parse_source(&over("vigilant-vole", "nope")).is_err());
     }
 }

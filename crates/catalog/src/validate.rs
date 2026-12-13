@@ -294,6 +294,18 @@ fn validate_news_list(c: &Catalog, app_ids: &HashSet<&str>) -> Result<(), Catalo
     Ok(())
 }
 
+/// Checks one news item against the rules of the format, as [`parse_and_validate`] would: the
+/// tool uses it on the items it makes from releases, to leave out one that cannot be signed.
+/// `app_ids` are the ids of the apps of the catalog it is going into, and `generated_at` is the
+/// time of that catalog.
+pub fn check_news_item(
+    item: &NewsItem,
+    generated_at: Timestamp,
+    app_ids: &HashSet<&str>,
+) -> Result<(), CatalogError> {
+    validate_news_item(item, generated_at, app_ids)
+}
+
 fn validate_news_item(
     item: &NewsItem,
     generated_at: Timestamp,

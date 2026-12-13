@@ -132,12 +132,83 @@ after the rules above have been checked on the bytes it writes. A `published_at`
 the time of the build stops the build. The source file has the same top-level `news` list as the
 catalog.
 
+### News from releases
+
+Most news does not need to be written by hand. The source file can list `news_sources`, apps whose
+latest GitHub release becomes a news item, made by `hedgerow-tool catalog build` every time the
+catalog is built (so the daily job picks up a new release without any change to the source).
+
+```json
+"news_sources": [
+  {
+    "id": "vigilant-vole",
+    "app_name": "Vigilant Vole",
+    "repo": "Ferdinand99/Vigilant-Vole",
+    "tag_prefix": "v",
+    "app_id": null,
+    "illustration": {
+      "light": "https://hedgerow.tools/assets/apps/vigilant-vole-illustration-light.png",
+      "dark": "https://hedgerow.tools/assets/apps/vigilant-vole-illustration-light.png"
+    },
+    "link": null
+  }
+],
+"news_overrides": [
+  {
+    "source": "vigilant-vole",
+    "version": "0.19.0",
+    "title": { "en": "A new menu", "nb": "En ny meny" },
+    "text": { "en": "Find your way faster.", "nb": "Finn fram raskere." }
+  }
+]
+```
+
+| Field of a source | Meaning and rule |
+|---|---|
+| `id` | `a-z`, `0-9` and `-`, 1 to 40 characters; unique among the sources. Starts the id of the item. |
+| `app_name` | The `app_name` of the item. |
+| `repo` | `Ferdinand99/<repository>`; any other account is refused when the source is read. The tool reads only `https://api.github.com/repos/<repo>/releases?per_page=30`, with the same network rules and `GITHUB_TOKEN` handling as for `latest.json`. |
+| `tag_prefix` | Text before the version in the tag of a release of the app, such as `v`; may be empty. Letters, digits, `.`, `_` and `-`. |
+| `app_id`, `illustration`, `link` | Copied to the item, with the rules of the item. Optional. |
+
+A source makes at most one item. The tool picks the newest release (by `published_at`) that is not
+a draft and not a prerelease and whose tag is exactly the prefix followed by `major.minor.patch`.
+With the prefix `v`, `v0.19.0` counts and `vole-kit-v0.11.0`, `extension-v0.4.0` and `v0.20.0-rc.1`
+do not. A source with no such release makes no item, silently.
+
+The item is:
+
+- `id`: the source id and the version with dashes, such as `vigilant-vole-0-19-0` (the source part
+  is cut if the id would be longer than 40 characters).
+- `published_at`: the `published_at` of the release, and no later than `generated_at`.
+- `title`: `<app_name> <version>` in both languages.
+- `text`: made from the release notes that release-please writes. The tool takes the first bullet
+  under `### Features` whose scope (`**scope:**`) is not `deps`, `ci`, `kit`, `build`, `chore`,
+  `test`, `docs` or `release`, and cleans it: the scope, the `([#123](...))` and `([abc1234](...))`
+  groups and the markdown are removed, the first letter is a capital, and it ends with a full stop.
+  Text longer than 160 code points is cut at a word and ends with `…`. The English text is used
+  in both languages. A release with no such feature gets "Bug fixes and improvements." and
+  "Feilrettinger og forbedringer.".
+
+An entry of `news_overrides` with the same `source` and `version` replaces the title and the text of
+that release with its own (both languages); for any other version it does nothing, so an override
+does not outlive its release. Its source must exist.
+
+The generated items and the hand-written `news` items are put together, sorted newest first and cut
+to 12. A hand-written item with the same id as a generated one wins. The tool is strict: every
+item must pass the rules of the format, or the catalog is not written. That is true for a
+hand-written item and an override. A generated item that breaks a rule, a source whose releases
+cannot be fetched or read (rate limit, a 404, JSON that is not a list of releases) and a release
+with no readable `published_at` are different: the tool prints a warning on stderr, leaves that
+source out and goes on, because news must not stop the catalog of the apps from being built.
+
 ## The source file
 
 The source file is the catalog without what the tool fills in: no `schema`, `seq`, `generated_at`,
-`expires_at` and no `latest_version`. The tool reads it strictly: a field it does not know (a typo,
-say) is an error, also inside `illustration` and the items of `news`, and so is a `latest_version`
-in the source, because the version comes from the release and from nowhere else.
+`expires_at` and no `latest_version`; it also has `news_sources` and `news_overrides`. The tool
+reads it strictly: a field it does not know (a typo, say) is an error, also inside `illustration`,
+the items of `news`, the sources and the overrides, and so is a `latest_version` in the source,
+because the version comes from the release and from nowhere else.
 
 ```json
 {

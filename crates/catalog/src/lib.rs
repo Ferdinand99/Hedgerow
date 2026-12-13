@@ -57,7 +57,8 @@ pub use model::{
     MacTarget, NewsItem, Platforms, Screenshot, Theme, WindowsTarget, MAX_NEWS_ITEMS,
 };
 pub use validate::{
-    parse_and_validate, parse_and_validate_for_launcher, APP_RELEASE_ACCOUNT, APP_RELEASE_REPOS,
+    check_news_item, parse_and_validate, parse_and_validate_for_launcher, APP_RELEASE_ACCOUNT,
+    APP_RELEASE_REPOS,
 };
 pub use verify::{
     embedded_keys, load_verified, verify_signature, SeenState, TrustedKeys, VerifiedCatalog,
