@@ -517,7 +517,10 @@ fn install_updates_in_place_where_the_app_is() {
 #[test]
 fn install_over_an_app_in_a_folder_that_can_not_be_written_is_refused() {
     let d = tmp();
-    let (p, sys, _) = platform(d.path());
+    let (_, sys, _) = platform(d.path());
+    let p = MacPlatform {
+        search_dirs: vec![missing(d.path()), sys.clone()],
+    };
     let (dl, _) = dirs(d.path());
     // The folder of the installation is gone, as a stand-in for one that can not be written to:
     // the app is not installed a second time somewhere else.
@@ -876,36 +879,104 @@ fn info_plist_that_is_a_link_is_refused() {
     assert!(read_bundle_info(&app).is_err());
 }
 
+#[test]
+fn install_over_an_app_outside_the_search_folders_is_refused() {
+    // The caller says the app is somewhere the launcher does not install: the same rule as for
+    // uninstall.
+    let d = tmp();
+    let (p, sys, _) = platform(d.path());
+    let (dl, _) = dirs(d.path());
+    let desktop = d.path().join("Desktop");
+    let app = make_bundle(&desktop, NN_APP, NN_ID, "1.0.0");
+    let existing = Installation {
+        kind: InstallKind::MacApp,
+        managed: Managed::ByLauncher,
+        version: Some(ver("1.0.0")),
+        location: app.clone(),
+    };
+    let artifact = verified_app(&dl, NN_APP, NN_ID, "2.0.0");
+    assert_eq!(
+        p.install_impl(&nn_app(), artifact, Some(&existing)),
+        Err(PlatformError::NotManagedByLauncher)
+    );
+    assert_eq!(read_bundle_info(&app).unwrap().version, ver("1.0.0"));
+    assert!(names(&sys).is_empty());
+}
+
 // ---- leftovers of installs that did not finish -----------------------------------------------
 
+const APPS: &[(&str, &str)] = &[(NN_APP, NN_ID)];
+
+/// The name of a holder, as `replace_bundle_atomically` makes it.
+fn holder_name(app: &str) -> String {
+    format!(".{app}.old-Xy12Zz")
+}
+
+/// The name of a staging folder, as `install_bundle` makes it.
+fn staging_name() -> String {
+    format!(".hedgerow-staging-{NN_ID}-AbC123")
+}
+
+/// Everything in a folder, with the files in the folders, to see that nothing changed.
+fn tree(dir: &Path) -> Vec<String> {
+    fn walk(dir: &Path, base: &Path, out: &mut Vec<String>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            out.push(p.strip_prefix(base).unwrap().display().to_string());
+            if std::fs::symlink_metadata(&p).unwrap().is_dir() {
+                walk(&p, base, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
+}
+
 #[test]
-fn sweep_removes_stale_staging_folders_and_nothing_else() {
+fn sweep_removes_stale_staging_folders() {
     let d = tmp();
     let apps = d.path();
     make_bundle(apps, NN_APP, NN_ID, "1.0.0");
-    let stale = apps.join(".hedgerow-staging-com.ferdinand99.nimblenewt-AbC123");
-    make_bundle(&stale, NN_APP, NN_ID, "2.0.0");
-    std::fs::create_dir_all(apps.join(".hidden-by-someone-else")).unwrap();
-    std::fs::write(apps.join(".DS_Store"), b"x").unwrap();
-    std::fs::write(apps.join(".hedgerow-staging-a-file"), b"x").unwrap();
-    let report = sweep_leftovers(apps);
+    // An unpacked app that never got to its place, and an empty one.
+    make_bundle(&apps.join(staging_name()), NN_APP, NN_ID, "2.0.0");
+    std::fs::create_dir_all(apps.join(format!(".hedgerow-staging-{NN_ID}-ZzZzZz"))).unwrap();
+    let report = sweep_leftovers(apps, APPS);
     assert_eq!(
         report,
         SweepReport {
-            staging_removed: 1,
+            staging_removed: 2,
             restored: vec![],
             old_removed: 0
         }
     );
-    assert_eq!(
-        names(apps),
-        [
-            ".DS_Store",
-            ".hedgerow-staging-a-file",
-            ".hidden-by-someone-else",
-            NN_APP
-        ]
-    );
+    no_leftovers(apps, &[NN_APP]);
+}
+
+#[test]
+fn sweep_leaves_staging_look_alikes_alone() {
+    let d = tmp();
+    let apps = d.path();
+    // Another bundle id, a suffix of the wrong shape, other contents, a file, a user's folder.
+    std::fs::create_dir_all(apps.join(".hedgerow-staging-com.other.app-AbC123")).unwrap();
+    std::fs::create_dir_all(apps.join(format!(".hedgerow-staging-{NN_ID}-backup-1"))).unwrap();
+    std::fs::create_dir_all(apps.join(format!(".hedgerow-staging-{NN_ID}-AbC12"))).unwrap();
+    std::fs::create_dir_all(apps.join(".hedgerow-staging-")).unwrap();
+    let mine = apps.join(format!(".hedgerow-staging-{NN_ID}-QqQqQq"));
+    std::fs::create_dir_all(&mine).unwrap();
+    std::fs::write(mine.join("notes.txt"), b"mine").unwrap();
+    let other = apps.join(format!(".hedgerow-staging-{NN_ID}-RrRrRr"));
+    std::fs::create_dir_all(other.join(NN_APP)).unwrap();
+    std::fs::create_dir_all(other.join("Other.app")).unwrap();
+    std::fs::write(
+        apps.join(format!(".hedgerow-staging-{NN_ID}-FfFfFf")),
+        b"file",
+    )
+    .unwrap();
+    let before = tree(apps);
+    assert_eq!(sweep_leftovers(apps, APPS), SweepReport::default());
+    assert_eq!(tree(apps), before);
 }
 
 #[test]
@@ -913,10 +984,8 @@ fn sweep_puts_back_an_app_that_was_set_aside_when_the_install_was_cut_off() {
     let d = tmp();
     let apps = d.path();
     // The old app is only in the holder: the first move happened, the second did not.
-    let holder = apps.join(format!(".{NN_APP}.old-Xy12Zz"));
-    let parked = make_bundle(&holder, "bundle", NN_ID, "1.0.0");
-    assert!(parked.is_dir());
-    let report = sweep_leftovers(apps);
+    make_bundle(&apps.join(holder_name(NN_APP)), "bundle", NN_ID, "1.0.0");
+    let report = sweep_leftovers(apps, APPS);
     assert_eq!(report.restored, [apps.join(NN_APP)]);
     assert_eq!(
         read_bundle_info(&apps.join(NN_APP)).unwrap().version,
@@ -930,13 +999,8 @@ fn sweep_removes_the_old_app_of_an_update_that_finished() {
     let d = tmp();
     let apps = d.path();
     make_bundle(apps, NN_APP, NN_ID, "2.0.0");
-    make_bundle(
-        &apps.join(format!(".{NN_APP}.old-Xy12Zz")),
-        "bundle",
-        NN_ID,
-        "1.0.0",
-    );
-    let report = sweep_leftovers(apps);
+    make_bundle(&apps.join(holder_name(NN_APP)), "bundle", NN_ID, "1.0.0");
+    let report = sweep_leftovers(apps, APPS);
     assert_eq!(report.old_removed, 1);
     assert!(report.restored.is_empty());
     assert_eq!(
@@ -947,33 +1011,143 @@ fn sweep_removes_the_old_app_of_an_update_that_finished() {
 }
 
 #[test]
-fn sweep_leaves_odd_holders_and_links_alone() {
+fn sweep_does_not_touch_a_users_folder_with_the_name_of_a_holder() {
+    // s1: the app is there, and the user keeps a folder with a name like a holder.
     let d = tmp();
     let apps = d.path();
-    // Not holders of an app: no `.app` name, no random part, a file.
-    for name in [".x.old-1", ".Foo.old-1", ".Foo.app.old-", "Foo.app.old-1"] {
-        std::fs::create_dir_all(apps.join(name).join("bundle")).unwrap();
-    }
-    std::fs::write(apps.join(".Bar.app.old-1"), b"a file").unwrap();
-    let before = names(apps);
-    assert_eq!(sweep_leftovers(apps), SweepReport::default());
-    assert_eq!(names(apps), before);
-    // A link with the name of a staging folder is not followed.
-    #[cfg(unix)]
-    {
-        let precious = d.path().join("precious");
-        std::fs::create_dir_all(&precious).unwrap();
-        std::fs::write(precious.join("keep"), b"x").unwrap();
-        let inner = d.path().join("apps");
-        std::fs::create_dir_all(&inner).unwrap();
-        std::os::unix::fs::symlink(&precious, inner.join(".hedgerow-staging-link")).unwrap();
-        assert_eq!(sweep_leftovers(&inner), SweepReport::default());
-        assert!(precious.join("keep").exists());
-    }
+    make_bundle(apps, NN_APP, NN_ID, "1.0.0");
+    let mine = apps.join(format!(".{NN_APP}.old-backup"));
+    std::fs::create_dir_all(&mine).unwrap();
+    std::fs::write(mine.join("notes.txt"), b"mine").unwrap();
+    // The right shape of name, but with the user's files in it.
+    let mine2 = apps.join(holder_name(NN_APP));
+    std::fs::create_dir_all(&mine2).unwrap();
+    std::fs::write(mine2.join("notes.txt"), b"mine").unwrap();
+    let before = tree(apps);
+    assert_eq!(sweep_leftovers(apps, APPS), SweepReport::default());
+    assert_eq!(tree(apps), before);
+}
+
+#[test]
+fn sweep_does_not_remove_an_empty_holder_or_move_a_thing_that_is_not_an_app() {
+    // s2: the app is missing and the holder has no `bundle`. s3: `bundle` is not an app, and
+    // there is another file next to it.
+    let d = tmp();
+    let apps = d.path();
+    std::fs::create_dir_all(apps.join(holder_name(NN_APP))).unwrap();
+    let before = tree(apps);
+    assert_eq!(sweep_leftovers(apps, APPS), SweepReport::default());
+    assert_eq!(tree(apps), before);
+
+    std::fs::remove_dir_all(apps.join(holder_name(NN_APP))).unwrap();
+    let holder = apps.join(holder_name(NN_APP));
+    std::fs::create_dir_all(holder.join("bundle")).unwrap();
+    std::fs::write(holder.join("bundle").join("data.txt"), b"x").unwrap();
+    std::fs::write(holder.join("other.txt"), b"x").unwrap();
+    let before = tree(apps);
+    assert_eq!(sweep_leftovers(apps, APPS), SweepReport::default());
+    assert_eq!(tree(apps), before);
+    assert!(!apps.join(NN_APP).exists());
+
+    // A lone `bundle` that is not an app is not restored either.
+    std::fs::remove_file(holder.join("other.txt")).unwrap();
+    let before = tree(apps);
+    assert_eq!(sweep_leftovers(apps, APPS), SweepReport::default());
+    assert_eq!(tree(apps), before);
+}
+
+#[test]
+fn sweep_leaves_a_holder_of_another_app_or_an_unknown_app_alone() {
+    let d = tmp();
+    let apps = d.path();
+    // The app in the holder has another bundle id than the catalog says for that name.
+    make_bundle(
+        &apps.join(holder_name(NN_APP)),
+        "bundle",
+        "com.someone.else",
+        "1.0.0",
+    );
+    // An app that is not in the catalog.
+    make_bundle(
+        &apps.join(holder_name("Foo.app")),
+        "bundle",
+        "com.foo",
+        "1.0.0",
+    );
+    let before = tree(apps);
+    assert_eq!(sweep_leftovers(apps, APPS), SweepReport::default());
+    assert_eq!(tree(apps), before);
+}
+
+#[test]
+fn sweep_keeps_the_holder_when_the_app_in_place_is_not_the_same_app() {
+    let d = tmp();
+    let apps = d.path();
+    make_bundle(apps, NN_APP, "com.someone.else", "9.0.0");
+    make_bundle(&apps.join(holder_name(NN_APP)), "bundle", NN_ID, "1.0.0");
+    let before = tree(apps);
+    assert_eq!(sweep_leftovers(apps, APPS), SweepReport::default());
+    assert_eq!(tree(apps), before);
+    // Nor a file of that name.
+    std::fs::remove_dir_all(apps.join(NN_APP)).unwrap();
+    std::fs::write(apps.join(NN_APP), b"x").unwrap();
+    let before = tree(apps);
+    assert_eq!(sweep_leftovers(apps, APPS), SweepReport::default());
+    assert_eq!(tree(apps), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn sweep_does_not_follow_links() {
+    let d = tmp();
+    let precious = d.path().join("precious");
+    make_bundle(&precious, "bundle", NN_ID, "1.0.0");
+    std::fs::write(precious.join("keep"), b"x").unwrap();
+    let apps = d.path().join("apps");
+    std::fs::create_dir_all(&apps).unwrap();
+    std::os::unix::fs::symlink(&precious, apps.join(staging_name())).unwrap();
+    std::os::unix::fs::symlink(&precious, apps.join(holder_name(NN_APP))).unwrap();
+    // A real holder with a link as `bundle`.
+    let holder = apps.join(".Other.app.old-AbC123");
+    std::fs::create_dir_all(&holder).unwrap();
+    std::os::unix::fs::symlink(precious.join("bundle"), holder.join("bundle")).unwrap();
+    let before = tree(d.path());
+    let report = sweep_leftovers(&apps, &[(NN_APP, NN_ID), ("Other.app", NN_ID)]);
+    assert_eq!(report, SweepReport::default());
+    assert_eq!(tree(d.path()), before);
 }
 
 #[test]
 fn sweep_of_a_missing_folder_does_nothing() {
     let d = tmp();
-    assert_eq!(sweep_leftovers(&missing(d.path())), SweepReport::default());
+    assert_eq!(
+        sweep_leftovers(&missing(d.path()), APPS),
+        SweepReport::default()
+    );
+}
+
+#[test]
+fn sweep_cleans_up_what_the_installer_really_leaves() {
+    // A real cut-off, made by the installer's own pieces: the old app moved into its holder as
+    // `replace_bundle_atomically` does, and the install stopped there.
+    let d = tmp();
+    let apps = d.path();
+    let target = make_bundle(apps, NN_APP, NN_ID, "1.0.0");
+    let holder = tempfile::Builder::new()
+        .prefix(&format!(".{NN_APP}.old-"))
+        .tempdir_in(apps)
+        .unwrap()
+        .keep();
+    std::fs::rename(&target, holder.join("bundle")).unwrap();
+    let staging = tempfile::Builder::new()
+        .prefix(&format!(".hedgerow-staging-{NN_ID}-"))
+        .tempdir_in(apps)
+        .unwrap()
+        .keep();
+    make_bundle(&staging, NN_APP, NN_ID, "2.0.0");
+    let report = sweep_leftovers(apps, APPS);
+    assert_eq!(report.restored, std::slice::from_ref(&target));
+    assert_eq!(report.staging_removed, 1);
+    assert_eq!(read_bundle_info(&target).unwrap().version, ver("1.0.0"));
+    no_leftovers(apps, &[NN_APP]);
 }

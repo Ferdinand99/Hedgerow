@@ -323,18 +323,24 @@ pub struct SweepReport {
 }
 
 /// Cleans up after installs that did not finish (the program was closed, or the power went).
-/// Call it at the start of the program, before any install and while no other launcher runs:
+/// Call it at the start of the program, before any install and while no other launcher runs.
+/// `apps` is the `(app_name, bundle_id)` of every app the launcher manages, such as
+/// `("Nimble Newt.app", "com.ferdinand99.nimblenewt")`.
 ///
-/// - `.hedgerow-staging-*` folders in `dir` are removed (an unpacked app that never got to its
-///   place, up to the size limit of an archive).
-/// - `.<name>.app.old-*` folders hold the old app of an update. If `<name>.app` is not in `dir`
-///   (the install was cut off between its two moves) the old app is moved back, so the user
-///   still has it. If it is there, the update finished and the old app is removed.
+/// It only touches folders that look exactly like what the installer makes, and leaves any other
+/// folder alone, whatever its name (a user may well have a `.Nimble Newt.app.old-backup`):
 ///
-/// Only folders with these names are looked at, links are left alone, and nothing else in `dir`
-/// is touched. A folder that can not be dealt with is skipped. A `dir` that is not there is
-/// not an error.
-pub fn sweep_leftovers(dir: &Path) -> SweepReport {
+/// - A staging folder is `.hedgerow-staging-<bundle id>-<6 letters or digits>` and holds nothing,
+///   or the one folder `<app_name>` of a known app. It is removed.
+/// - A holder of an old app is `.<app_name>.old-<6 letters or digits>` and holds exactly one entry,
+///   `bundle`, a real folder that is an app with the bundle id of that app. If `<app_name>` is not
+///   in `dir` (the install was cut off between its two moves) the old app is moved back and the
+///   holder removed; if `<app_name>` is there as an app of the same bundle id, the update
+///   finished and the holder is removed. In any other case the holder is left as it is.
+///
+/// Links are never followed, and nothing else in `dir` is touched. A folder that can not be dealt
+/// with is skipped. A `dir` that is not there is not an error.
+pub fn sweep_leftovers(dir: &Path, apps: &[(&str, &str)]) -> SweepReport {
     let mut report = SweepReport::default();
     let Ok(entries) = fs::read_dir(dir) else {
         return report;
@@ -350,40 +356,87 @@ pub fn sweep_leftovers(dir: &Path) -> SweepReport {
         if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
             continue;
         }
-        if name.starts_with(".hedgerow-staging-") {
+        if apps.iter().any(|(app_name, id)| {
+            is_staging_name(&name, id) && staging_holds_at_most(&path, app_name)
+        }) {
             if fs::remove_dir_all(&path).is_ok() {
                 report.staging_removed += 1;
             }
-        } else if let Some(app) = old_holder_app(&name) {
-            let parked = path.join("bundle");
-            let target = dir.join(app);
-            let target_missing = fs::symlink_metadata(&target)
-                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-            let parked_is_app = fs::symlink_metadata(&parked).is_ok_and(|m| m.is_dir());
-            if target_missing && parked_is_app {
+            continue;
+        }
+        let Some((app_name, bundle_id)) = apps
+            .iter()
+            .find(|(app_name, _)| is_holder_name(&name, app_name))
+        else {
+            continue;
+        };
+        // Exactly the one entry `bundle`, a real folder, and the app that it should be.
+        let parked = path.join("bundle");
+        let only_bundle = fs::read_dir(&path).is_ok_and(|rd| {
+            let found: Vec<_> = rd.filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
+            found.len() == 1 && found[0] == "bundle"
+        });
+        let parked_ok = only_bundle
+            && fs::symlink_metadata(&parked).is_ok_and(|m| m.is_dir())
+            && read_bundle_info(&parked).is_ok_and(|info| info.bundle_id == *bundle_id);
+        if !parked_ok {
+            continue;
+        }
+        let target = dir.join(app_name);
+        match fs::symlink_metadata(&target) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if fs::rename(&parked, &target).is_ok() {
                     report.restored.push(target);
                     let _ = fs::remove_dir_all(&path);
                 }
-                // Not moved back: the holder stays, with the old app in it.
-            } else if fs::remove_dir_all(&path).is_ok() {
-                report.old_removed += 1;
             }
+            Ok(_) => {
+                if read_bundle_info(&target).is_ok_and(|info| info.bundle_id == *bundle_id)
+                    && fs::remove_dir_all(&path).is_ok()
+                {
+                    report.old_removed += 1;
+                }
+            }
+            Err(_) => {}
         }
     }
     report
 }
 
-/// `Name.app` of a holder folder `.Name.app.old-<random>`.
-fn old_holder_app(folder: &str) -> Option<&str> {
-    let rest = folder.strip_prefix('.')?;
-    let (app, random) = rest.rsplit_once(".old-")?;
-    let plain = app.len() > ".app".len()
-        && app.ends_with(".app")
-        && !random.is_empty()
-        && !app.contains(['/', '\\'])
-        && app != "..";
-    plain.then_some(app)
+/// The random part that `tempfile` puts at the end of a name: 6 letters or digits.
+fn has_random_suffix(text: &str) -> bool {
+    text.len() == 6 && text.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// `.hedgerow-staging-<bundle id>-<random>`, as `install_bundle` makes it.
+fn is_staging_name(folder: &str, bundle_id: &str) -> bool {
+    folder
+        .strip_prefix(".hedgerow-staging-")
+        .and_then(|rest| rest.strip_prefix(safe_name_part(bundle_id).as_str()))
+        .and_then(|rest| rest.strip_prefix('-'))
+        .is_some_and(has_random_suffix)
+}
+
+/// A staging folder holds nothing, or the one folder `app_name`.
+fn staging_holds_at_most(folder: &Path, app_name: &str) -> bool {
+    let Ok(rd) = fs::read_dir(folder) else {
+        return false;
+    };
+    let found: Vec<_> = rd.filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
+    match found.as_slice() {
+        [] => true,
+        [one] => one == app_name,
+        _ => false,
+    }
+}
+
+/// `.<app_name>.old-<random>`, as `replace_bundle_atomically` makes it.
+fn is_holder_name(folder: &str, app_name: &str) -> bool {
+    folder
+        .strip_prefix('.')
+        .and_then(|rest| rest.strip_prefix(app_name))
+        .and_then(|rest| rest.strip_prefix(".old-"))
+        .is_some_and(has_random_suffix)
 }
 
 /// The apps in `/Applications` and `~/Applications`.
@@ -428,6 +481,14 @@ impl MacPlatform {
         )
     }
 
+    /// Whether `location` is `<search folder>/<app name>`: the only places the launcher installs
+    /// in and removes from.
+    fn is_search_place(&self, location: &Path, mac: &MacTarget) -> bool {
+        self.search_dirs
+            .iter()
+            .any(|dir| location == dir.join(&mac.app_name))
+    }
+
     pub fn is_running_impl(&self, inst: &Installation) -> bool {
         !processes_under(&inst.location.join("Contents").join("MacOS")).is_empty()
     }
@@ -454,7 +515,13 @@ impl MacPlatform {
         // answer): an update goes where the app is, and a second copy somewhere else would
         // leave the old one to be found first.
         let present = match existing {
-            Some(inst) => Some(inst.location.clone()),
+            Some(inst) => {
+                // The same rule as for uninstall: only the places the launcher installs in.
+                if !self.is_search_place(&inst.location, mac) {
+                    return Err(PlatformError::NotManagedByLauncher);
+                }
+                Some(inst.location.clone())
+            }
             None => find_bundle(&self.search_dirs, mac).map(|(path, _)| path),
         };
         let folder = match present.as_deref().and_then(Path::parent) {
@@ -508,11 +575,7 @@ impl MacPlatform {
         // Only the place where the launcher installs and looks: a bundle of the same id
         // somewhere else (a renamed copy on the desktop, say) is not the launcher's to remove,
         // whatever the caller says.
-        let in_a_search_dir = self
-            .search_dirs
-            .iter()
-            .any(|dir| inst.location == dir.join(&mac.app_name));
-        if !in_a_search_dir {
+        if !self.is_search_place(&inst.location, mac) {
             return Err(PlatformError::NotManagedByLauncher);
         }
         // What is there now, not what was found a while ago.
