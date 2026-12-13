@@ -7,8 +7,10 @@
 //! before it is written.
 
 use hedgerow_catalog::{
-    AppEntry, AppId, Feature, License, Localized, Platforms, Screenshot, MAX_CATALOG_BYTES,
+    AppEntry, AppId, Feature, Illustration, License, Localized, NewsItem, Platforms, Screenshot,
+    MAX_CATALOG_BYTES,
 };
+use jiff::Timestamp;
 use semver::Version;
 use serde::Deserialize;
 use url::Url;
@@ -22,6 +24,9 @@ pub struct SourceFile {
     #[serde(default)]
     pub revoked_key_ids: Vec<String>,
     pub apps: Vec<SourceApp>,
+    /// News items for the launcher's carousel, copied into the catalog as they are.
+    #[serde(default)]
+    pub news: Vec<SourceNewsItem>,
 }
 
 /// An app of the source: an [`AppEntry`] without `latest_version`, which is read from the release.
@@ -44,6 +49,8 @@ pub struct SourceApp {
     pub license: License,
     #[serde(default)]
     pub features: Vec<Feature>,
+    #[serde(default)]
+    pub illustration: Option<SourceIllustration>,
 }
 
 impl SourceApp {
@@ -65,6 +72,71 @@ impl SourceApp {
             platforms: self.platforms,
             license: self.license,
             features: self.features,
+            illustration: self.illustration.map(Into::into),
+        }
+    }
+}
+
+/// [`Illustration`] as the source has it: a field that is not known is an error.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceIllustration {
+    pub light: Url,
+    pub dark: Url,
+}
+
+impl From<SourceIllustration> for Illustration {
+    fn from(i: SourceIllustration) -> Illustration {
+        Illustration {
+            light: i.light,
+            dark: i.dark,
+        }
+    }
+}
+
+/// [`Localized`] as the source has it.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceLocalized {
+    pub en: String,
+    pub nb: String,
+}
+
+impl From<SourceLocalized> for Localized {
+    fn from(l: SourceLocalized) -> Localized {
+        Localized { en: l.en, nb: l.nb }
+    }
+}
+
+/// [`NewsItem`] as the source has it: a field that is not known (a typo in `link`, say) is an
+/// error, so an item cannot silently lose its link, app page or picture.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceNewsItem {
+    pub id: String,
+    pub app_name: String,
+    #[serde(default)]
+    pub app_id: Option<AppId>,
+    pub title: SourceLocalized,
+    pub text: SourceLocalized,
+    pub published_at: Timestamp,
+    #[serde(default)]
+    pub illustration: Option<SourceIllustration>,
+    #[serde(default)]
+    pub link: Option<Url>,
+}
+
+impl From<SourceNewsItem> for NewsItem {
+    fn from(n: SourceNewsItem) -> NewsItem {
+        NewsItem {
+            id: n.id,
+            app_name: n.app_name,
+            app_id: n.app_id,
+            title: n.title.into(),
+            text: n.text.into(),
+            published_at: n.published_at,
+            illustration: n.illustration.map(Into::into),
+            link: n.link,
         }
     }
 }

@@ -10,7 +10,8 @@
 //! 1. the size limit,
 //! 2. the signature, with one of the embedded keys that has not been revoked (nothing of an
 //!    unsigned file is interpreted),
-//! 3. the format and its rules ([`parse_and_validate`]),
+//! 3. the format and its rules ([`parse_and_validate`]; the launcher's reading,
+//!    [`parse_and_validate_for_launcher`], differs only in that it cleans up the news list),
 //! 4. the rollback guard (`seq` never goes down),
 //! 5. freshness, which is reported and not an error, so an expired catalog still lets the
 //!    installed apps be opened.
@@ -52,10 +53,12 @@ use std::fmt;
 
 pub use freshness::{freshness, Freshness, CLOCK_SKEW_TOLERANCE};
 pub use model::{
-    AppEntry, AppId, Catalog, Feature, InvalidAppId, KeyId, License, Localized, MacTarget,
-    Platforms, Screenshot, Theme, WindowsTarget,
+    AppEntry, AppId, Catalog, Feature, Illustration, InvalidAppId, KeyId, License, Localized,
+    MacTarget, NewsItem, Platforms, Screenshot, Theme, WindowsTarget, MAX_NEWS_ITEMS,
 };
-pub use validate::{parse_and_validate, APP_RELEASE_ACCOUNT, APP_RELEASE_REPOS};
+pub use validate::{
+    parse_and_validate, parse_and_validate_for_launcher, APP_RELEASE_ACCOUNT, APP_RELEASE_REPOS,
+};
 pub use verify::{
     embedded_keys, load_verified, verify_signature, SeenState, TrustedKeys, VerifiedCatalog,
 };

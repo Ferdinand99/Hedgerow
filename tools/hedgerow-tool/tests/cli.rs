@@ -670,6 +670,133 @@ async fn build_validates_what_it_writes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn build_copies_illustration_and_news_unchanged() {
+    let env = Env::start(release("0.3.0")).await;
+    let source = env.source(|_| {});
+    let mut cmd = env.build(&source);
+    cmd.arg("--no-artifacts");
+    run(cmd).await.assert().success();
+    let c = env.built();
+    let illustration = c.apps[0].illustration.as_ref().expect("an illustration");
+    assert_eq!(
+        illustration.light.as_str(),
+        "https://hedgerow.tools/assets/apps/nimble-newt-illustration-light.png"
+    );
+    assert_eq!(
+        illustration.dark.as_str(),
+        "https://hedgerow.tools/assets/apps/nimble-newt-illustration-dark.png"
+    );
+    assert_eq!(c.news.len(), 2);
+    let first = &c.news[0];
+    assert_eq!(first.id, "nn-new");
+    assert_eq!(first.app_name, "Nimble Newt");
+    assert_eq!(first.app_id.as_ref().unwrap().as_str(), "nimble-newt");
+    assert_eq!(first.title.en, "Something new");
+    assert_eq!(first.title.nb, "Noe nytt");
+    assert_eq!(first.text.en, "A short line about it.");
+    assert_eq!(first.text.nb, "En kort linje om det.");
+    assert_eq!(first.published_at.to_string(), "2026-12-10T12:00:00Z");
+    let art = first.illustration.as_ref().expect("news illustration");
+    assert!(art.light.path().ends_with("-illustration-light.png"));
+    assert!(art.dark.path().ends_with("-illustration-dark.png"));
+    assert!(first.link.is_none());
+    let second = &c.news[1];
+    assert_eq!(second.app_name, "Vigilant Vole");
+    assert!(second.app_id.is_none());
+    assert_eq!(
+        second.link.as_ref().unwrap().as_str(),
+        "https://hedgerow.tools/Vigilant-Vole/"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_leaves_out_illustration_and_news_when_the_source_has_none() {
+    let env = Env::start(release("0.3.0")).await;
+    let source = env.source(|v| {
+        v["apps"][0].as_object_mut().unwrap().remove("illustration");
+        v.as_object_mut().unwrap().remove("news");
+    });
+    let mut cmd = env.build(&source);
+    cmd.arg("--no-artifacts");
+    run(cmd).await.assert().success();
+    let text = std::fs::read_to_string(env.path("catalog.json")).unwrap();
+    assert!(
+        !text.contains("illustration") && !text.contains("news"),
+        "{text}"
+    );
+    let c = env.built();
+    assert!(c.apps[0].illustration.is_none() && c.news.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_refuses_an_illustration_on_a_foreign_host() {
+    let env = Env::start(release("0.3.0")).await;
+    let source =
+        env.source(|v| v["apps"][0]["illustration"]["dark"] = "https://example.com/d.png".into());
+    run(env.build(&source))
+        .await
+        .assert()
+        .failure()
+        .stderr(contains("illustration.dark"));
+    assert!(!env.path("catalog.json").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_refuses_news_that_breaks_the_rules() {
+    for (field, change) in [
+        (
+            "news.published_at",
+            Box::new(|v: &mut Value| v["news"][0]["published_at"] = "2026-12-13T00:00:01Z".into())
+                as Box<dyn FnOnce(&mut Value)>,
+        ),
+        (
+            "news.title.nb",
+            Box::new(|v: &mut Value| v["news"][0]["title"]["nb"] = "x".repeat(61).into()),
+        ),
+        (
+            "news.app_id",
+            Box::new(|v: &mut Value| v["news"][0]["app_id"] = "no-such-app".into()),
+        ),
+        (
+            "news.link",
+            Box::new(|v: &mut Value| v["news"][1]["link"] = "https://example.com/".into()),
+        ),
+    ] {
+        let env = Env::start(release("0.3.0")).await;
+        let source = env.source(change);
+        run(env.build(&source))
+            .await
+            .assert()
+            .failure()
+            .stderr(contains(field));
+        assert!(!env.path("catalog.json").exists(), "{field}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_refuses_a_misspelled_field_in_a_news_item() {
+    for change in [
+        Box::new(|v: &mut Value| {
+            let item = v["news"][1].as_object_mut().unwrap();
+            let link = item.remove("link").unwrap();
+            item.insert("lnik".into(), link);
+        }) as Box<dyn FnOnce(&mut Value)>,
+        Box::new(|v: &mut Value| v["news"][0]["title"]["fr"] = "Quelque chose".into()),
+        Box::new(|v: &mut Value| v["news"][0]["illustration"]["darkk"] = "x".into()),
+        Box::new(|v: &mut Value| v["apps"][0]["illustration"]["ligth"] = "x".into()),
+    ] {
+        let env = Env::start(release("0.3.0")).await;
+        let source = env.source(change);
+        run(env.build(&source))
+            .await
+            .assert()
+            .failure()
+            .stderr(contains("not valid"));
+        assert!(!env.path("catalog.json").exists());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn build_takes_revoked_keys_from_the_source() {
     let env = Env::start(release("0.3.0")).await;
     let source = env.source(|v| v["revoked_key_ids"] = serde_json::json!(["E7620F1842B4E81F"]));

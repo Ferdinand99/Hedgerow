@@ -4,7 +4,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use hedgerow_catalog::{
     generate_keypair, load_verified, sign, verify_signature, CatalogError, Freshness, SeenState,
-    TrustedKeys, MAX_CATALOG_BYTES,
+    TrustedKeys, MAX_CATALOG_BYTES, MAX_NEWS_ITEMS,
 };
 use jiff::Timestamp;
 use support::*;
@@ -609,4 +609,93 @@ fn trusted_comments_for_the_catalog_file_or_without_a_file_are_accepted() {
             "{comment:?}"
         );
     }
+}
+
+// ---- the launcher cleans up the news list instead of refusing the catalog ------------------
+
+fn load_with(
+    change: impl FnOnce(&mut serde_json::Value),
+) -> Result<hedgerow_catalog::VerifiedCatalog, CatalogError> {
+    let bytes = with(change);
+    let sig = sign_with(primary(), &bytes);
+    load_verified(&bytes, &sig, &keys(), now(), &d())
+}
+
+#[test]
+fn a_signed_catalog_with_one_bad_news_item_loads_without_that_item() {
+    // The strict reading (the tool's) refuses it ...
+    let bytes = with(|v| v["news"][0]["title"]["en"] = serde_json::json!("a".repeat(61)));
+    assert!(hedgerow_catalog::parse_and_validate(&bytes).is_err());
+    // ... the launcher keeps the apps and the other item.
+    let v = load_with(|v| v["news"][0]["title"]["en"] = serde_json::json!("a".repeat(61))).unwrap();
+    assert_eq!(v.catalog().apps.len(), 2);
+    assert_eq!(v.catalog().news.len(), 1);
+    assert_eq!(v.catalog().news[0].id, "vv-news");
+}
+
+#[test]
+fn the_launcher_drops_news_items_for_every_kind_of_break() {
+    let breaks: [fn(&mut serde_json::Value); 8] = [
+        |v| v["news"][0]["app_id"] = serde_json::json!("no-such-app"),
+        |v| v["news"][0]["id"] = serde_json::json!("Bad Id"),
+        |v| v["news"][0]["published_at"] = serde_json::json!("2030-01-01T00:00:00Z"),
+        |v| v["news"][0]["published_at"] = serde_json::json!("yesterday"),
+        |v| {
+            v["news"][0]["title"].as_object_mut().unwrap().remove("nb");
+        },
+        |v| v["news"][0]["text"]["en"] = serde_json::json!("line\nbreak"),
+        |v| v["news"][0]["illustration"]["light"] = serde_json::json!("https://example.com/a.png"),
+        |v| v["news"][0] = serde_json::json!("not an object"),
+    ];
+    for change in breaks {
+        let v = load_with(change).unwrap();
+        assert_eq!(v.catalog().news.len(), 1);
+        assert_eq!(v.catalog().news[0].id, "vv-news");
+    }
+}
+
+#[test]
+fn the_launcher_keeps_the_first_of_a_repeated_news_id() {
+    let v = load_with(|v| v["news"][1]["id"] = serde_json::json!("nn-new")).unwrap();
+    assert_eq!(v.catalog().news.len(), 1);
+    assert_eq!(v.catalog().news[0].app_name, "Nimble Newt");
+}
+
+#[test]
+fn the_launcher_cuts_the_news_to_the_most_items() {
+    let v = load_with(|v| {
+        let first = v["news"][0].clone();
+        let items: Vec<serde_json::Value> = (0..20)
+            .map(|i| {
+                let mut it = first.clone();
+                it["id"] = serde_json::json!(format!("item-{i}"));
+                it
+            })
+            .collect();
+        v["news"] = serde_json::json!(items);
+    })
+    .unwrap();
+    assert_eq!(v.catalog().news.len(), MAX_NEWS_ITEMS);
+    assert_eq!(v.catalog().news[0].id, "item-0");
+}
+
+#[test]
+fn news_that_is_not_a_list_is_ignored_by_the_launcher() {
+    let v = load_with(|v| v["news"] = serde_json::json!({"x": 1})).unwrap();
+    assert!(v.catalog().news.is_empty());
+    assert_eq!(v.catalog().apps.len(), 2);
+}
+
+#[test]
+fn the_launcher_stays_strict_about_everything_else() {
+    // An illustration of an app is a security rule like the icon, not decoration.
+    assert!(matches!(
+        load_with(|v| v["apps"][0]["illustration"]["dark"] =
+            serde_json::json!("https://example.com/a.png")),
+        Err(CatalogError::Invalid { .. })
+    ));
+    assert!(matches!(
+        load_with(|v| v["apps"][0]["icon_url"] = serde_json::json!("https://example.com/a.png")),
+        Err(CatalogError::Invalid { .. })
+    ));
 }
