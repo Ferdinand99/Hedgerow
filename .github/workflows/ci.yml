@@ -308,3 +308,25 @@ jobs:
             out/*.dmg
           if-no-files-found: error
           retention-days: 7
+
+  # The documentation: the README tells how to get past the first-run warnings, the links in docs/
+  # resolve, and no tracked file has an internal name in it. The list of forbidden words is a
+  # secret (it is not in the repository, so it can not leak by being there); a run without the
+  # secret, such as a pull request from a fork, skips that one check.
+  docs:
+    name: Documentation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+      - name: Check the documentation
+        env:
+          HEDGEROW_FORBIDDEN_WORDS: ${{ secrets.HEDGEROW_FORBIDDEN_WORDS }}
+        run: |
+          node scripts/check-docs.mjs
+          node --test scripts/check-docs.test.mjs

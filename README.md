@@ -12,20 +12,29 @@ Releases are published on the [GitHub Releases](https://github.com/Ferdinand99/H
 
 Move Hedgerow to the Applications folder before you start it for the first time, so that it can update itself there.
 
-### Installing an unsigned build
+### The first start: SmartScreen and Gatekeeper
 
-The first versions are not code-signed. Your system will warn you once.
+Your system may warn you once, because the downloaded program is new to it.
 
-- **Windows:** SmartScreen shows "Windows protected your PC". Choose **More info**, then **Run anyway**.
-- **macOS:** Open the disk image, drag Hedgerow to Applications, then right-click Hedgerow and choose **Open**. Or open **System Settings → Privacy & Security** and choose **Open Anyway**. If macOS says the app is "damaged", remove the quarantine flag and try again:
+- **Windows:** The Windows builds are not code-signed, so SmartScreen shows "Windows protected your PC". Choose **More info**, then **Run anyway**.
+- **macOS:** The macOS builds are signed and notarized, so Gatekeeper opens them as usual. If Gatekeeper still blocks Hedgerow (for example for a build that is not notarized), open the disk image, drag Hedgerow to Applications, then right-click Hedgerow and choose **Open**. Or open **System Settings → Privacy & Security** and choose **Open Anyway**. If macOS says the app is "damaged", remove the quarantine flag and try again:
 
   ```sh
   xattr -dr com.apple.quarantine "/Applications/Hedgerow.app"
   ```
 
+After the first start, Hedgerow checks its own updates against a key that is built into the program.
+
 ## Privacy
 
 Hedgerow has no telemetry and no account. It makes network requests only to `hedgerow.tools` (the catalog, icons and screenshots) and to GitHub (the app releases), over HTTPS.
+
+## Documentation
+
+- [Security model](docs/security.md): what Hedgerow trusts, how it checks it, and what it does not protect against.
+- [The catalog](docs/catalog.md): the format, the tool, the keys and what to do when a key is lost.
+- [Development guide](docs/development.md): the workspace, where tests run, demo scenarios and upgrading gpui.
+- [Design system](docs/design-system.md): tokens, components and rules for the window.
 
 ## Building
 
