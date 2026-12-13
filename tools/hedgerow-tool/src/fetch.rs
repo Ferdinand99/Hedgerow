@@ -169,8 +169,14 @@ impl Fetcher {
             let target = self.target(&url, &NetPolicy::releases())?;
             // Thirty releases with their file lists are well over 100 KB; the limit is far above
             // that and far below anything that could hurt.
+            // A list of releases is a JSON document: the API refuses the media type that a file is
+            // asked for with (status 415).
             self.releases_for(&url)
-                .get_small(&target, RELEASES_LIST_MAX_BYTES)
+                .get_small_accepting(
+                    &target,
+                    RELEASES_LIST_MAX_BYTES,
+                    "application/vnd.github+json",
+                )
                 .await
         }
         .await;
