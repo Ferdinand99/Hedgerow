@@ -44,6 +44,35 @@ jobs:
       - name: Script tests
         run: node --test scripts/*.test.mjs
 
+  # The network code and the check of downloaded files depend on the system: file locking on
+  # Windows, certificate and socket handling everywhere. The tests of hedgerow-core also run on
+  # the two systems the launcher is built for. (Linux is in the job above.)
+  core-platforms:
+    name: Core network code (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows
+            os: windows-latest
+          - name: macos
+            os: macos-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: core-${{ matrix.name }}
+      - run: cargo test --locked -p hedgerow-core --features test-support
+
   # THIRD-PARTY-NOTICES lists the licence texts of the Rust crates and the font in the program.
   # It is made from the dependencies (scripts/notices.sh), so a changed dependency makes it
   # stale: this job fails then. It also fails when a dependency has a licence that is not on the
