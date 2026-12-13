@@ -25,6 +25,11 @@
           "type": "toml",
           "path": "crates/catalog/Cargo.toml",
           "jsonpath": "$.package.version"
+        },
+        {
+          "type": "toml",
+          "path": "crates/core/Cargo.toml",
+          "jsonpath": "$.package.version"
         }
       ]
     }

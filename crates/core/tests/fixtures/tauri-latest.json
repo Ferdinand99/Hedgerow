@@ -1,0 +1,39 @@
+{
+  "version": "1.2.3",
+  "notes": "## 1.2.3\n\n### Features\n\n* a synthetic release note for the tests",
+  "pub_date": "2026-01-02T03:04:05.678Z",
+  "platforms": {
+    "darwin-aarch64": {
+      "signature": "ZmFrZSBzaWduYXR1cmUgZm9yIGEgdGVzdCBmaXh0dXJl",
+      "url": "https://api.github.com/repos/Ferdinand99/Example-App/releases/assets/2001"
+    },
+    "darwin-x86_64": {
+      "signature": "ZmFrZSBzaWduYXR1cmUgZm9yIGEgdGVzdCBmaXh0dXJl",
+      "url": "https://api.github.com/repos/Ferdinand99/Example-App/releases/assets/2001"
+    },
+    "darwin-universal": {
+      "signature": "ZmFrZSBzaWduYXR1cmUgZm9yIGEgdGVzdCBmaXh0dXJl",
+      "url": "https://api.github.com/repos/Ferdinand99/Example-App/releases/assets/2001"
+    },
+    "darwin-universal-app": {
+      "signature": "ZmFrZSBzaWduYXR1cmUgZm9yIGEgdGVzdCBmaXh0dXJl",
+      "url": "https://api.github.com/repos/Ferdinand99/Example-App/releases/assets/2001"
+    },
+    "windows-x86_64": {
+      "signature": "ZmFrZSBzaWduYXR1cmUgZm9yIGEgdGVzdCBmaXh0dXJl",
+      "url": "https://api.github.com/repos/Ferdinand99/Example-App/releases/assets/1003"
+    },
+    "windows-x86_64-nsis": {
+      "signature": "ZmFrZSBzaWduYXR1cmUgZm9yIGEgdGVzdCBmaXh0dXJl",
+      "url": "https://api.github.com/repos/Ferdinand99/Example-App/releases/assets/1002"
+    },
+    "windows-x86_64-msi": {
+      "signature": "ZmFrZSBzaWduYXR1cmUgZm9yIGEgdGVzdCBmaXh0dXJl",
+      "url": "https://api.github.com/repos/Ferdinand99/Example-App/releases/assets/1001"
+    },
+    "linux-x86_64": {
+      "signature": "ZmFrZSBzaWduYXR1cmUgZm9yIGEgdGVzdCBmaXh0dXJl",
+      "url": "https://api.github.com/repos/Ferdinand99/Example-App/releases/assets/3001"
+    }
+  }
+}

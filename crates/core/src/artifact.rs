@@ -1,0 +1,354 @@
+//! The check of a downloaded file.
+//!
+//! [`verify_artifact`] is the only way to make a [`VerifiedArtifact`], and the installation and
+//! the self-update take nothing else, so a file that was not checked can not be installed: the
+//! compiler refuses it.
+//!
+//! A file is accepted when all of this holds:
+//!
+//! 1. The signature is a minisign signature (Tauri encoding, pre-hashed) of the whole file, made
+//!    with the key that was given. The file is hashed in a stream from the very handle that is
+//!    returned afterwards.
+//! 2. The signed trusted comment says `file:<name>` and the name ends the way the kind of file
+//!    requires (`-setup.exe`, `.app.tar.gz`, `_windows_x86_64.zip`). A signature of an installer
+//!    for another system, or of an MSI, is not a signature of the file that was asked for.
+//! 3. The signed trusted comment says `version:<v>` and `<v>` is the version that was offered.
+//!    An old release, correctly signed, can not be passed off as the newest.
+//!
+//! The trusted comment is only read after the signature has checked out, because only then is it
+//! known to be what the key holder wrote.
+//!
+//! The handle is kept open. On Windows it is opened so that nobody else can write to or delete
+//! the file while it lives, which closes the gap between the check and the use. On other systems
+//! the file system offers no such lock; the installers read the file through
+//! [`VerifiedArtifact::reader`], that is from the handle that was verified, and keep the file in
+//! a folder that only the user can write to.
+
+use std::fmt;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
+use minisign_verify::{PublicKey, Signature};
+use semver::Version;
+
+/// The largest file that is verified. The same as the download limit of [`crate::Net`] callers.
+pub const MAX_ARTIFACT_BYTES: u64 = 1 << 30;
+/// The longest signature (base64) that is looked at. A signature is about 400 characters.
+const MAX_SIGNATURE_B64: usize = 4096;
+/// The longest public key (base64) that is looked at. A key is about 150 characters.
+const MAX_KEY_B64: usize = 1024;
+/// The size of the pieces the file is read in.
+const READ_CHUNK: usize = 64 * 1024;
+
+/// Which kind of file is verified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArtifactKind {
+    /// The NSIS installer of a Tauri app for Windows (`..-setup.exe`).
+    NsisSetup,
+    /// The macOS app of a Tauri app, packed (`.app.tar.gz`).
+    AppTarGz,
+    /// The Windows file of a Hedgerow launcher release (`Hedgerow_<v>_windows_x86_64.zip`).
+    LauncherZip,
+}
+
+impl ArtifactKind {
+    /// How the signed name of a file of this kind ends.
+    pub fn file_suffix(self) -> &'static str {
+        match self {
+            ArtifactKind::NsisSetup => "-setup.exe",
+            ArtifactKind::AppTarGz => ".app.tar.gz",
+            ArtifactKind::LauncherZip => "_windows_x86_64.zip",
+        }
+    }
+}
+
+/// A file that has been checked by [`verify_artifact`].
+///
+/// It can not be made in any other way, since its fields are private:
+///
+/// ```compile_fail,E0451
+/// use hedgerow_core::{ArtifactKind, VerifiedArtifact};
+/// let _ = VerifiedArtifact {
+///     file: std::fs::File::open("setup.exe").unwrap(),
+///     path: "setup.exe".into(),
+///     version: "1.0.0".parse().unwrap(),
+///     file_name: "setup.exe".into(),
+///     kind: ArtifactKind::NsisSetup,
+/// };
+/// ```
+#[derive(Debug)]
+pub struct VerifiedArtifact {
+    file: File,
+    path: PathBuf,
+    version: Version,
+    file_name: String,
+    kind: ArtifactKind,
+}
+
+impl VerifiedArtifact {
+    /// Where the file is.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The version that the signature names.
+    pub fn version(&self) -> &Version {
+        &self.version
+    }
+
+    /// The name of the file as the signature gives it, for example `Nimble Newt_1.2.3_x64-setup.exe`.
+    pub fn file_name(&self) -> &str {
+        &self.file_name
+    }
+
+    pub fn kind(&self) -> ArtifactKind {
+        self.kind
+    }
+
+    /// The verified file, positioned at its start.
+    pub fn reader(&mut self) -> io::Result<&mut File> {
+        self.file.seek(SeekFrom::Start(0))?;
+        Ok(&mut self.file)
+    }
+}
+
+/// Why a file or a `latest.json` was not accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArtifactError {
+    /// `latest.json` is not usable.
+    BadManifest(String),
+    /// The release has no file for this system.
+    NoAssetForPlatform,
+    /// The offered version is below the oldest one the catalog accepts.
+    BelowMinVersion { offered: Version, min: Version },
+    /// The offered version is older than the installed one.
+    Downgrade {
+        offered: Version,
+        installed: Version,
+    },
+    /// The public key of the app is not a key.
+    BadPublicKey,
+    /// The signature is not a minisign signature (or not of the kind that is accepted).
+    BadSignatureEncoding,
+    /// The signature does not match the file, or was made with another key.
+    SignatureMismatch,
+    /// The signed file name does not end as this kind of file requires, or is not a plain name.
+    WrongFileKind(String),
+    /// The signed version is missing, is not a version, or is not the offered one.
+    VersionMismatch {
+        signed: Option<String>,
+        expected: Version,
+    },
+    /// The file is larger than [`MAX_ARTIFACT_BYTES`].
+    TooLarge,
+    /// The file could not be read.
+    Io(String),
+}
+
+impl fmt::Display for ArtifactError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ArtifactError::BadManifest(why) => write!(f, "latest.json is not usable: {why}"),
+            ArtifactError::NoAssetForPlatform => {
+                write!(f, "the release has no file for this system")
+            }
+            ArtifactError::BelowMinVersion { offered, min } => {
+                write!(
+                    f,
+                    "the offered version {offered} is below the minimum {min}"
+                )
+            }
+            ArtifactError::Downgrade { offered, installed } => {
+                write!(
+                    f,
+                    "the offered version {offered} is older than the installed {installed}"
+                )
+            }
+            ArtifactError::BadPublicKey => write!(f, "the public key of the app is not valid"),
+            ArtifactError::BadSignatureEncoding => write!(f, "the signature is not valid"),
+            ArtifactError::SignatureMismatch => {
+                write!(f, "the signature does not match the file")
+            }
+            ArtifactError::WrongFileKind(why) => {
+                write!(
+                    f,
+                    "the signed file is not the kind of file that was asked for: {why}"
+                )
+            }
+            ArtifactError::VersionMismatch {
+                signed: Some(s),
+                expected,
+            } => {
+                write!(
+                    f,
+                    "the signed version {s:?} is not the offered version {expected}"
+                )
+            }
+            ArtifactError::VersionMismatch {
+                signed: None,
+                expected,
+            } => {
+                write!(
+                    f,
+                    "the signature does not say which version it is (expected {expected})"
+                )
+            }
+            ArtifactError::TooLarge => write!(f, "the file is larger than the limit"),
+            ArtifactError::Io(why) => write!(f, "the file could not be read: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for ArtifactError {}
+
+fn io_error(e: io::Error) -> ArtifactError {
+    ArtifactError::Io(e.to_string())
+}
+
+/// Base64 of a text file (the form that Tauri uses for keys and signatures), as text.
+fn decode_text(b64: &str, max_chars: usize) -> Option<String> {
+    let b64 = b64.trim();
+    if b64.is_empty() || b64.len() > max_chars {
+        return None;
+    }
+    String::from_utf8(STANDARD.decode(b64).ok()?).ok()
+}
+
+/// Opens the file for reading, so that nobody can change it while it is open (Windows).
+fn open_locked(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ and nothing else: others may read, nobody may write or delete.
+        options.share_mode(1);
+    }
+    options.open(path)
+}
+
+/// Whether this is a plain file name: nothing that could lead out of a folder, no control
+/// characters, and something before the ending.
+fn plain_file_name(name: &str, suffix: &str) -> bool {
+    name.len() > suffix.len()
+        && name.len() <= 255
+        && name.ends_with(suffix)
+        && name != ".."
+        && !name
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':'))
+}
+
+/// Checks `path` against the signature and the public key, and against the signed file name and
+/// version. `sig_b64` and `pubkey_b64` are in the form that Tauri uses (base64 of the minisign
+/// file); `expect` is the version that was offered and `kind` the kind of file that was asked for.
+pub fn verify_artifact(
+    path: &Path,
+    sig_b64: &str,
+    pubkey_b64: &str,
+    expect: &Version,
+    kind: ArtifactKind,
+) -> Result<VerifiedArtifact, ArtifactError> {
+    let key_text = decode_text(pubkey_b64, MAX_KEY_B64).ok_or(ArtifactError::BadPublicKey)?;
+    let key = PublicKey::decode(&key_text).map_err(|_| ArtifactError::BadPublicKey)?;
+    let sig_text =
+        decode_text(sig_b64, MAX_SIGNATURE_B64).ok_or(ArtifactError::BadSignatureEncoding)?;
+    let signature =
+        Signature::decode(&sig_text).map_err(|_| ArtifactError::BadSignatureEncoding)?;
+
+    let mut file = open_locked(path).map_err(io_error)?;
+    let meta = file.metadata().map_err(io_error)?;
+    if !meta.is_file() {
+        return Err(ArtifactError::Io("it is not a file".into()));
+    }
+    if meta.len() > MAX_ARTIFACT_BYTES {
+        return Err(ArtifactError::TooLarge);
+    }
+
+    // The key id is compared first, and only signatures of the pre-hashed kind can be streamed.
+    let mut verifier = key.verify_stream(&signature).map_err(signature_error)?;
+    let mut buffer = vec![0u8; READ_CHUNK];
+    let mut read_total: u64 = 0;
+    loop {
+        let n = file.read(&mut buffer).map_err(io_error)?;
+        if n == 0 {
+            break;
+        }
+        read_total += n as u64;
+        if read_total > MAX_ARTIFACT_BYTES {
+            return Err(ArtifactError::TooLarge);
+        }
+        verifier.update(&buffer[..n]);
+    }
+    verifier.finalize().map_err(signature_error)?;
+
+    // The signature holds, so the trusted comment is what the key holder wrote.
+    let mut file_name: Option<&str> = None;
+    let mut version: Option<&str> = None;
+    for field in signature.trusted_comment().split('\t') {
+        if let Some(value) = field.strip_prefix("file:") {
+            if file_name.replace(value).is_some() {
+                return Err(ArtifactError::WrongFileKind(
+                    "the signature names more than one file".into(),
+                ));
+            }
+        } else if let Some(value) = field.strip_prefix("version:") {
+            if let Some(first) = version.replace(value) {
+                return Err(ArtifactError::VersionMismatch {
+                    signed: Some(first.to_string()),
+                    expected: expect.clone(),
+                });
+            }
+        }
+    }
+
+    let file_name = file_name.ok_or_else(|| {
+        ArtifactError::WrongFileKind("the signature does not name the file".into())
+    })?;
+    if !plain_file_name(file_name, kind.file_suffix()) {
+        return Err(ArtifactError::WrongFileKind(format!(
+            "{file_name:?} does not end in {:?}",
+            kind.file_suffix()
+        )));
+    }
+
+    let signed_version = match version.map(|v| (v, v.parse::<Version>())) {
+        Some((_, Ok(v))) if &v == expect => v,
+        Some((text, _)) => {
+            return Err(ArtifactError::VersionMismatch {
+                signed: Some(text.to_string()),
+                expected: expect.clone(),
+            })
+        }
+        None => {
+            return Err(ArtifactError::VersionMismatch {
+                signed: None,
+                expected: expect.clone(),
+            })
+        }
+    };
+
+    Ok(VerifiedArtifact {
+        file,
+        path: path.to_path_buf(),
+        version: signed_version,
+        file_name: file_name.to_string(),
+        kind,
+    })
+}
+
+fn signature_error(e: minisign_verify::Error) -> ArtifactError {
+    use minisign_verify::Error;
+    match e {
+        // Another key, or the data is not what was signed.
+        Error::InvalidSignature | Error::UnexpectedKeyId => ArtifactError::SignatureMismatch,
+        Error::IoError(e) => ArtifactError::Io(e.to_string()),
+        Error::InvalidEncoding
+        | Error::UnexpectedAlgorithm
+        | Error::UnsupportedAlgorithm
+        | Error::UnsupportedLegacyMode => ArtifactError::BadSignatureEncoding,
+    }
+}
