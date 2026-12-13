@@ -7,7 +7,7 @@
 //! before it is written.
 
 use hedgerow_catalog::{
-    AppEntry, AppId, Feature, Illustration, License, Localized, News, Platforms, Screenshot,
+    AppEntry, AppId, Feature, Illustration, License, Localized, NewsItem, Platforms, Screenshot,
     MAX_CATALOG_BYTES,
 };
 use semver::Version;
@@ -23,6 +23,9 @@ pub struct SourceFile {
     #[serde(default)]
     pub revoked_key_ids: Vec<String>,
     pub apps: Vec<SourceApp>,
+    /// News items for the launcher's carousel, copied into the catalog as they are.
+    #[serde(default)]
+    pub news: Vec<NewsItem>,
 }
 
 /// An app of the source: an [`AppEntry`] without `latest_version`, which is read from the release.
@@ -47,8 +50,6 @@ pub struct SourceApp {
     pub features: Vec<Feature>,
     #[serde(default)]
     pub illustration: Option<Illustration>,
-    #[serde(default)]
-    pub news: Option<News>,
 }
 
 impl SourceApp {
@@ -71,7 +72,6 @@ impl SourceApp {
             license: self.license,
             features: self.features,
             illustration: self.illustration,
-            news: self.news,
         }
     }
 }

@@ -38,6 +38,7 @@ Top level:
 | `expires_at` | After this time the catalog is expired. At most 30 days after `generated_at`. |
 | `revoked_key_ids` | Key ids (16 hex digits) that must not be trusted any more. Only a catalog signed with the reserve key can revoke. See [revoking a key](#revoking-a-key). |
 | `apps` | The apps. |
+| `news` | Optional. The items of the launcher's news carousel, at most 12. See [illustration and news](#illustration-and-news). |
 
 Per app:
 
@@ -58,38 +59,64 @@ Per app:
 | `license` | `"free"` or `"required"`. `required` is shown as not available yet. |
 | `features` | `[{ id, license }]`. |
 | `illustration` | Optional. `{ light, dark }`, two `https` addresses on `hedgerow.tools` (no port, no escapes, the same rule as `icon_url`). The names say which theme the picture is for: `light` is for the light theme (dark strokes) and `dark` is for the dark theme (light strokes). Both are needed when the field is there. |
-| `news` | Optional. `{ title, text, published_at }`. `title` and `text` are `{ en, nb }` with both languages filled in; the title is 1 to 60 characters and the text 1 to 160 characters (counted as characters, not bytes), with no control or invisible characters (a line break is one). `published_at` is RFC 3339 and not after the catalog's `generated_at`. |
 
 At least one platform is needed. Names that end up in the file system must not contain `/`, `\` or
 `..`.
 
 ### Illustration and news
 
-`illustration` and `news` are optional and are signed with the rest of the catalog. A launcher that
-does not know them ignores them, so they do not change `schema`. The launcher shows the newest
-`news` of all the apps (the latest `published_at`) in the "Nytt i Hedgerow" banner, together with
-the `illustration` of the app that the news belongs to, in the picture for the current theme. An
-app without an `illustration` shows the banner without a picture. To take the banner away, remove
-the `news` field from the source; the next catalog no longer has it.
+`illustration` (per app) and `news` (top level) are optional and are signed with the rest of the
+catalog. A launcher that does not know them ignores them, so they do not change `schema`.
+
+An app's `illustration` is `{ light, dark }`: two addresses with the same rules as `icon_url`. A
+catalog without them is fine.
+
+`news` is a list of items for the carousel of the launcher. The launcher shows the items newest
+first (by `published_at`). The items are not tied to the apps of the catalog, so they can be about
+a Hedgerow app that the launcher does not install, such as a server app.
+
+| Field of an item | Meaning and rule |
+|---|---|
+| `id` | `a-z`, `0-9` and `-`, 1 to 40 characters; unique among the items. |
+| `app_name` | The display name of the app the news is about (such as `Vigilant Vole`), 1 to 40 characters. |
+| `app_id` | Optional. The `id` of an entry in `apps`; an id that is not there is refused. |
+| `title` | `{ en, nb }`, both filled in, 1 to 60 characters each. |
+| `text` | `{ en, nb }`, both filled in, 1 to 160 characters each. |
+| `published_at` | RFC 3339; not after the catalog's `generated_at`. |
+| `illustration` | Optional. `{ light, dark }` as above. |
+| `link` | Optional. `https` on `hedgerow.tools`, the same rule as `homepage`. |
+
+At most 12 items. Lengths are counted in characters, not bytes. Text fields and `app_name` may not
+contain control or invisible characters (a line break is one).
+
+An item with an `app_id` opens that app's page in the launcher; an item without one opens `link` in
+the browser (and is only shown, not clickable, when it has neither). To take an item away, remove it from the source; the
+next catalog no longer has it.
 
 ```json
-"illustration": {
-  "light": "https://hedgerow.tools/assets/apps/patient-partridge-illustration-light.png",
-  "dark": "https://hedgerow.tools/assets/apps/patient-partridge-illustration-dark.png"
-},
-"news": {
-  "title": { "en": "Annotations in Patient Partridge", "nb": "Merknader i Patient Partridge" },
-  "text": {
-    "en": "Highlight text and add comments to PDF files.",
-    "nb": "Marker tekst og legg til kommentarer i PDF-filer."
-  },
-  "published_at": "2026-12-13T12:00:00Z"
-}
+"news": [
+  {
+    "id": "pp-annotations",
+    "app_name": "Patient Partridge",
+    "app_id": "patient-partridge",
+    "title": { "en": "Annotations in Patient Partridge", "nb": "Merknader i Patient Partridge" },
+    "text": {
+      "en": "Highlight text and add comments to PDF files.",
+      "nb": "Marker tekst og legg til kommentarer i PDF-filer."
+    },
+    "published_at": "2026-12-13T12:00:00Z",
+    "illustration": {
+      "light": "https://hedgerow.tools/assets/apps/patient-partridge-illustration-light.png",
+      "dark": "https://hedgerow.tools/assets/apps/patient-partridge-illustration-light.png"
+    }
+  }
+]
 ```
 
-The tool copies both fields from the source into the catalog as they are, after the rules above
-have been checked on the bytes it writes. A `published_at` that is later than the time of the build
-stops the build.
+The tool copies `news` and each app's `illustration` from the source into the catalog as they are,
+after the rules above have been checked on the bytes it writes. A `published_at` that is later than
+the time of the build stops the build. The source file has the same top-level `news` list as the
+catalog.
 
 ## The source file
 

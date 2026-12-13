@@ -25,6 +25,10 @@ pub struct Catalog {
     #[serde(default)]
     pub revoked_key_ids: Vec<String>,
     pub apps: Vec<AppEntry>,
+    /// News items for the launcher's carousel, shown newest first. They may be about any
+    /// Hedgerow app, also one that the launcher does not install. At most [`MAX_NEWS_ITEMS`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub news: Vec<NewsItem>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,9 +57,6 @@ pub struct AppEntry {
     /// A drawing of the app for the launcher, one per theme. Optional.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub illustration: Option<Illustration>,
-    /// A short news item about the app, shown by the launcher. Optional.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub news: Option<News>,
 }
 
 /// The illustration of an app in both themes. The names say which theme the file is for, not
@@ -67,15 +68,32 @@ pub struct Illustration {
     pub dark: Url,
 }
 
-/// A news item of an app. The launcher shows the newest one of all the apps.
+/// The most news items a catalog may carry.
+pub const MAX_NEWS_ITEMS: usize = 12;
+
+/// An item of the news carousel of the launcher.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct News {
+pub struct NewsItem {
+    /// `a-z`, `0-9` and `-`, 1 to 40 characters; unique among the items.
+    pub id: String,
+    /// The display name of the app the news is about, 1 to 40 characters (such as "Vigilant
+    /// Vole"). The app need not be one that the launcher installs.
+    pub app_name: String,
+    /// The catalog entry the item belongs to, when it has one; it must exist in `apps`. The
+    /// launcher opens that app's page for the item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<AppId>,
     /// 1 to 60 characters in each language.
     pub title: Localized,
     /// 1 to 160 characters in each language.
     pub text: Localized,
     /// When the news was published; not after `generated_at` of the catalog.
     pub published_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub illustration: Option<Illustration>,
+    /// Where the launcher opens the item in the browser when it has no `app_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<Url>,
 }
 
 /// The identifier of an app: lowercase letters, digits and dashes, 1 to 40 characters. It is

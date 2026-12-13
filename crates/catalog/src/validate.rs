@@ -14,8 +14,8 @@ use url::Url;
 
 use crate::verify::parse_tauri_pubkey;
 use crate::{
-    AppEntry, AppId, Catalog, CatalogError, KeyId, Localized, MacTarget, News, WindowsTarget,
-    MAX_CATALOG_BYTES, MAX_LIFETIME, SCHEMA_VERSION,
+    AppEntry, AppId, Catalog, CatalogError, Illustration, KeyId, Localized, MacTarget, NewsItem,
+    WindowsTarget, MAX_CATALOG_BYTES, MAX_LIFETIME, MAX_NEWS_ITEMS, SCHEMA_VERSION,
 };
 
 /// How far `seq` may be above the generation time in seconds (7 days).
@@ -100,12 +100,13 @@ fn validate(c: &Catalog) -> Result<(), CatalogError> {
         if !seen.insert(app.id.as_str()) {
             return Err(invalid("id", format!("{} is listed twice", app.id)));
         }
-        validate_app(app, c.generated_at)?;
+        validate_app(app)?;
     }
+    validate_news_list(c, &seen)?;
     Ok(())
 }
 
-fn validate_app(app: &AppEntry, generated_at: Timestamp) -> Result<(), CatalogError> {
+fn validate_app(app: &AppEntry) -> Result<(), CatalogError> {
     let id = app.id.as_str();
     let app_invalid = |field: &str, reason: &str| invalid(field, format!("app {id}: {reason}"));
 
@@ -122,11 +123,7 @@ fn validate_app(app: &AppEntry, generated_at: Timestamp) -> Result<(), CatalogEr
         localized("screenshots.alt", &screenshot.alt, id)?;
     }
     if let Some(illustration) = &app.illustration {
-        check_url("illustration.light", &illustration.light, ASSET_HOST, id)?;
-        check_url("illustration.dark", &illustration.dark, ASSET_HOST, id)?;
-    }
-    if let Some(news) = &app.news {
-        validate_news(news, generated_at, id)?;
+        check_illustration(illustration, &format!("app {id}"))?;
     }
     check_url("latest_json_url", &app.latest_json_url, RELEASE_HOST, id)?;
     if !is_app_release_path(app.latest_json_url.path()) {
@@ -204,42 +201,106 @@ fn localized(field: &str, text: &Localized, id: &str) -> Result<(), CatalogError
 const NEWS_TITLE_MAX_CHARS: usize = 60;
 /// The most characters of the text of a news item.
 const NEWS_TEXT_MAX_CHARS: usize = 160;
+/// The most characters of the app name of a news item.
+const NEWS_APP_NAME_MAX_CHARS: usize = 40;
 
-fn validate_news(news: &News, generated_at: Timestamp, id: &str) -> Result<(), CatalogError> {
-    news_text("news.title", &news.title, NEWS_TITLE_MAX_CHARS, id)?;
-    news_text("news.text", &news.text, NEWS_TEXT_MAX_CHARS, id)?;
-    if news.published_at > generated_at {
+/// The news items: at most [`MAX_NEWS_ITEMS`], unique ids, and each one valid. `app_ids` are the
+/// ids of the entries in `apps`.
+fn validate_news_list(c: &Catalog, app_ids: &HashSet<&str>) -> Result<(), CatalogError> {
+    if c.news.len() > MAX_NEWS_ITEMS {
         return Err(invalid(
-            "news.published_at",
-            format!("app {id}: must not be after generated_at"),
+            "news",
+            format!(
+                "has {} items, at most {MAX_NEWS_ITEMS} are allowed",
+                c.news.len()
+            ),
         ));
+    }
+    let mut ids = HashSet::new();
+    for item in &c.news {
+        if !ids.insert(item.id.as_str()) {
+            return Err(invalid("news.id", format!("{:?} is listed twice", item.id)));
+        }
+        validate_news_item(item, c.generated_at, app_ids)?;
     }
     Ok(())
 }
 
+fn validate_news_item(
+    item: &NewsItem,
+    generated_at: Timestamp,
+    app_ids: &HashSet<&str>,
+) -> Result<(), CatalogError> {
+    let who = format!("news {}", item.id);
+    if AppId::new(item.id.as_str()).is_err() {
+        return Err(invalid(
+            "news.id",
+            format!("{:?} is not 1 to 40 characters of a-z, 0-9 and -", item.id),
+        ));
+    }
+    let name_len = item.app_name.chars().count();
+    if item.app_name.trim().is_empty()
+        || name_len > NEWS_APP_NAME_MAX_CHARS
+        || has_hidden_characters(&item.app_name)
+    {
+        return Err(invalid(
+            "news.app_name",
+            format!(
+                "{who}: must be 1 to {NEWS_APP_NAME_MAX_CHARS} characters, without control or invisible characters"
+            ),
+        ));
+    }
+    if let Some(app_id) = &item.app_id {
+        if !app_ids.contains(app_id.as_str()) {
+            return Err(invalid(
+                "news.app_id",
+                format!("{who}: there is no app {app_id} in the catalog"),
+            ));
+        }
+    }
+    news_text("news.title", &item.title, NEWS_TITLE_MAX_CHARS, &who)?;
+    news_text("news.text", &item.text, NEWS_TEXT_MAX_CHARS, &who)?;
+    if item.published_at > generated_at {
+        return Err(invalid(
+            "news.published_at",
+            format!("{who}: must not be after generated_at"),
+        ));
+    }
+    if let Some(illustration) = &item.illustration {
+        check_illustration(illustration, &who)?;
+    }
+    if let Some(link) = &item.link {
+        check_url_for("news.link", link, ASSET_HOST, &who)?;
+    }
+    Ok(())
+}
+
+fn check_illustration(illustration: &Illustration, who: &str) -> Result<(), CatalogError> {
+    check_url_for("illustration.light", &illustration.light, ASSET_HOST, who)?;
+    check_url_for("illustration.dark", &illustration.dark, ASSET_HOST, who)
+}
+
 /// Both languages filled in, at most `max` characters (counted as characters, not bytes), and
 /// no control or invisible characters (a news text is one line of plain text).
-fn news_text(field: &str, text: &Localized, max: usize, id: &str) -> Result<(), CatalogError> {
+fn news_text(field: &str, text: &Localized, max: usize, who: &str) -> Result<(), CatalogError> {
     for (lang, value) in [("en", &text.en), ("nb", &text.nb)] {
         let name = format!("{field}.{lang}");
         if value.trim().is_empty() {
             return Err(invalid(
                 &name,
-                format!("app {id}: the {lang} text must not be empty"),
+                format!("{who}: the {lang} text must not be empty"),
             ));
         }
         if value.chars().count() > max {
             return Err(invalid(
                 &name,
-                format!("app {id}: the {lang} text is longer than {max} characters"),
+                format!("{who}: the {lang} text is longer than {max} characters"),
             ));
         }
         if has_hidden_characters(value) {
             return Err(invalid(
                 &name,
-                format!(
-                    "app {id}: the {lang} text must not contain control or invisible characters"
-                ),
+                format!("{who}: the {lang} text must not contain control or invisible characters"),
             ));
         }
     }
@@ -249,7 +310,12 @@ fn news_text(field: &str, text: &Localized, max: usize, id: &str) -> Result<(), 
 /// https, the given host exactly, no credentials, no port, and a path that cannot climb out of
 /// where it starts.
 fn check_url(field: &str, url: &Url, host: &str, id: &str) -> Result<(), CatalogError> {
-    let bad = |reason: &str| invalid(field, format!("app {id}: {reason}"));
+    check_url_for(field, url, host, &format!("app {id}"))
+}
+
+/// [`check_url`] for something that is not an app: `who` names it in the message.
+fn check_url_for(field: &str, url: &Url, host: &str, who: &str) -> Result<(), CatalogError> {
+    let bad = |reason: &str| invalid(field, format!("{who}: {reason}"));
     if url.scheme() != "https" {
         return Err(bad("must be an https address"));
     }

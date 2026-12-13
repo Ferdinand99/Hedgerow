@@ -686,21 +686,32 @@ async fn build_copies_illustration_and_news_unchanged() {
         illustration.dark.as_str(),
         "https://hedgerow.tools/assets/apps/nimble-newt-illustration-dark.png"
     );
-    let news = c.apps[0].news.as_ref().expect("a news item");
-    assert_eq!(news.title.en, "Something new");
-    assert_eq!(news.title.nb, "Noe nytt");
-    assert_eq!(news.text.en, "A short line about it.");
-    assert_eq!(news.text.nb, "En kort linje om det.");
-    assert_eq!(news.published_at.to_string(), "2026-12-10T12:00:00Z");
+    assert_eq!(c.news.len(), 2);
+    let first = &c.news[0];
+    assert_eq!(first.id, "nn-new");
+    assert_eq!(first.app_name, "Nimble Newt");
+    assert_eq!(first.app_id.as_ref().unwrap().as_str(), "nimble-newt");
+    assert_eq!(first.title.en, "Something new");
+    assert_eq!(first.title.nb, "Noe nytt");
+    assert_eq!(first.text.en, "A short line about it.");
+    assert_eq!(first.text.nb, "En kort linje om det.");
+    assert_eq!(first.published_at.to_string(), "2026-12-10T12:00:00Z");
+    assert!(first.illustration.is_some() && first.link.is_none());
+    let second = &c.news[1];
+    assert_eq!(second.app_name, "Vigilant Vole");
+    assert!(second.app_id.is_none());
+    assert_eq!(
+        second.link.as_ref().unwrap().as_str(),
+        "https://hedgerow.tools/Vigilant-Vole/"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn build_leaves_out_illustration_and_news_when_the_source_has_none() {
     let env = Env::start(release("0.3.0")).await;
     let source = env.source(|v| {
-        let app = v["apps"][0].as_object_mut().unwrap();
-        app.remove("illustration");
-        app.remove("news");
+        v["apps"][0].as_object_mut().unwrap().remove("illustration");
+        v.as_object_mut().unwrap().remove("news");
     });
     let mut cmd = env.build(&source);
     cmd.arg("--no-artifacts");
@@ -711,7 +722,7 @@ async fn build_leaves_out_illustration_and_news_when_the_source_has_none() {
         "{text}"
     );
     let c = env.built();
-    assert!(c.apps[0].illustration.is_none() && c.apps[0].news.is_none());
+    assert!(c.apps[0].illustration.is_none() && c.news.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -728,28 +739,35 @@ async fn build_refuses_an_illustration_on_a_foreign_host() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn build_refuses_news_published_after_the_build_time() {
-    let env = Env::start(release("0.3.0")).await;
-    let source =
-        env.source(|v| v["apps"][0]["news"]["published_at"] = "2026-12-13T00:00:01Z".into());
-    run(env.build(&source))
-        .await
-        .assert()
-        .failure()
-        .stderr(contains("news.published_at"));
-    assert!(!env.path("catalog.json").exists());
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn build_refuses_a_news_title_that_is_too_long() {
-    let env = Env::start(release("0.3.0")).await;
-    let source = env.source(|v| v["apps"][0]["news"]["title"]["nb"] = "x".repeat(61).into());
-    run(env.build(&source))
-        .await
-        .assert()
-        .failure()
-        .stderr(contains("news.title.nb"));
-    assert!(!env.path("catalog.json").exists());
+async fn build_refuses_news_that_breaks_the_rules() {
+    for (field, change) in [
+        (
+            "news.published_at",
+            Box::new(|v: &mut Value| v["news"][0]["published_at"] = "2026-12-13T00:00:01Z".into())
+                as Box<dyn FnOnce(&mut Value)>,
+        ),
+        (
+            "news.title.nb",
+            Box::new(|v: &mut Value| v["news"][0]["title"]["nb"] = "x".repeat(61).into()),
+        ),
+        (
+            "news.app_id",
+            Box::new(|v: &mut Value| v["news"][0]["app_id"] = "no-such-app".into()),
+        ),
+        (
+            "news.link",
+            Box::new(|v: &mut Value| v["news"][1]["link"] = "https://example.com/".into()),
+        ),
+    ] {
+        let env = Env::start(release("0.3.0")).await;
+        let source = env.source(change);
+        run(env.build(&source))
+            .await
+            .assert()
+            .failure()
+            .stderr(contains(field));
+        assert!(!env.path("catalog.json").exists(), "{field}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
