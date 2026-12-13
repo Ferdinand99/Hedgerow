@@ -44,8 +44,9 @@ shoot app-page-nb catalog app:nimble-newt grid nb
 shoot app-page-managed catalog app:wise-wren grid en
 shoot app-page-unavailable catalog app:mac-only-demo grid en
 shoot settings catalog settings grid en
-shoot downloading installing "" grid en
-shoot downloading-nb installing "" grid nb
+shoot downloading installing "" list en
+shoot downloading-nb installing "" list nb
+shoot downloading-grid installing "" grid en
 shoot carousel carousel "" list en
 shoot empty empty "" grid en
 shoot banner-expired expired "" grid en
