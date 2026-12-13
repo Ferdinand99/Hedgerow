@@ -1,0 +1,475 @@
+//! Apps on macOS: `.app` bundles in `/Applications` or `~/Applications`.
+//!
+//! Almost everything here is plain work on folders and is compiled on every system, so it is
+//! tested on Linux; only the parts that need a Mac (the Trash, `open`) are behind
+//! `cfg(target_os = "macos")`.
+//!
+//! How an install goes:
+//!
+//! 1. The place is chosen: where the app is already, otherwise `/Applications` if the user can
+//!    write there (an administrator can), otherwise `~/Applications`, which is made.
+//! 2. The verified `.app.tar.gz` is unpacked ([`hedgerow_core::extract_app_bundle`]) into a new
+//!    folder next to the place, `.hedgerow-staging-<id>-<random>`, that only the user can
+//!    use. It is on the same volume, so the finished bundle can be moved with one rename.
+//! 3. What was unpacked must be the app that was asked for: the bundle id of its `Info.plist`
+//!    is the one the catalog gives and its version is the version that was signed.
+//! 4. The old bundle is moved aside, the new one is moved in and the old one is deleted; if the
+//!    second move fails the old one is moved back. Nothing is changed in the place before the
+//!    new bundle is complete and checked, so a failure at any point leaves the old app as it was.
+//!
+//! Quarantine and notarization are left to the system: the launcher sets no quarantine
+//! attribute and removes none. The files it unpacks have none, and the notarization ticket of
+//! the app is stapled inside the bundle itself, which is unpacked as it is.
+//!
+//! The launcher does not touch anything under `~/Library`: what an app keeps there is the
+//! user's, and removing an app moves only the bundle to the Trash.
+
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use hedgerow_catalog::{AppEntry, MacTarget};
+use hedgerow_core::{extract_app_bundle, ArtifactKind, ExtractLimits, VerifiedArtifact};
+use semver::Version;
+
+use crate::running::processes_under;
+use crate::types::{InstallKind, Installation, Managed, PlatformError};
+
+/// The largest `Info.plist` that is read. A real one is a few kilobytes.
+const MAX_PLIST_BYTES: u64 = 1 << 20;
+
+/// What the `Info.plist` of a bundle says about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundleInfo {
+    pub bundle_id: String,
+    pub version: Version,
+}
+
+/// Reads `<app>/Contents/Info.plist` (XML or binary): `CFBundleIdentifier` and the version, which
+/// is `CFBundleShortVersionString` or, when that is missing, `CFBundleVersion`. A version with
+/// fewer than three numbers (`1.2`) is read as `1.2.0`.
+pub fn read_bundle_info(app: &Path) -> Result<BundleInfo, PlatformError> {
+    let path = app.join("Contents").join("Info.plist");
+    let mut bytes = Vec::new();
+    fs::File::open(&path)?
+        .take(MAX_PLIST_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_PLIST_BYTES {
+        return Err(PlatformError::Io(format!(
+            "{} is too large",
+            path.display()
+        )));
+    }
+    let bad = |why: &str| PlatformError::Io(format!("{}: {why}", path.display()));
+    let value =
+        plist::Value::from_reader(std::io::Cursor::new(bytes)).map_err(|e| bad(&e.to_string()))?;
+    let dict = value
+        .as_dictionary()
+        .ok_or_else(|| bad("it is not a dictionary"))?;
+    let text = |key: &str| dict.get(key).and_then(|v| v.as_string());
+    let bundle_id = text("CFBundleIdentifier")
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| bad("it has no CFBundleIdentifier"))?
+        .to_string();
+    let version_text = text("CFBundleShortVersionString")
+        .or_else(|| text("CFBundleVersion"))
+        .ok_or_else(|| bad("it has no version"))?;
+    let version = parse_version(version_text)
+        .ok_or_else(|| bad(&format!("{version_text:?} is not a version")))?;
+    Ok(BundleInfo { bundle_id, version })
+}
+
+/// `1.2.3`, and also `1.2` and `1` (read as `1.2.0` and `1.0.0`), with a pre-release and build
+/// part as in semver.
+fn parse_version(text: &str) -> Option<Version> {
+    let text = text.trim();
+    if let Ok(v) = text.parse::<Version>() {
+        return Some(v);
+    }
+    let (numbers, rest) = match text.find(['-', '+']) {
+        Some(i) => text.split_at(i),
+        None => (text, ""),
+    };
+    let mut parts: Vec<&str> = numbers.split('.').collect();
+    if parts.len() > 2 || parts.iter().any(|p| p.parse::<u64>().is_err()) {
+        return None;
+    }
+    while parts.len() < 3 {
+        parts.push("0");
+    }
+    format!("{}{rest}", parts.join(".")).parse().ok()
+}
+
+/// The first of `dirs` that holds `<dir>/<app_name>` with the bundle id of `t`. A bundle of that
+/// name with another bundle id is not the app (and is never replaced by it).
+pub fn find_bundle(dirs: &[PathBuf], t: &MacTarget) -> Option<(PathBuf, BundleInfo)> {
+    dirs.iter().find_map(|dir| {
+        let candidate = dir.join(&t.app_name);
+        match read_bundle_info(&candidate) {
+            Ok(info) if info.bundle_id == t.bundle_id => Some((candidate, info)),
+            _ => None,
+        }
+    })
+}
+
+/// Whether files can be made in the folder (tried, since permissions are more than a mode).
+fn is_writable_dir(dir: &Path) -> bool {
+    fs::metadata(dir).is_ok_and(|m| m.is_dir())
+        && tempfile::Builder::new()
+            .prefix(".hedgerow-probe-")
+            .tempfile_in(dir)
+            .is_ok()
+}
+
+/// The folder to install in: the folder the app is in, if the user can write there; otherwise
+/// `system` (`/Applications`) if the user can write there; otherwise `user` (`~/Applications`),
+/// which the caller makes when it is not there. Nothing is made here.
+pub fn choose_install_dir(existing: Option<&Path>, system: &Path, user: &Path) -> PathBuf {
+    if let Some(dir) = existing.filter(|d| is_writable_dir(d)) {
+        return dir.to_path_buf();
+    }
+    if is_writable_dir(system) {
+        return system.to_path_buf();
+    }
+    user.to_path_buf()
+}
+
+/// Puts the bundle `staged` in place of `target` in one move.
+///
+/// An old bundle at `target` is moved into a folder of its own next to it first, then `staged` is
+/// moved to `target`, then the old bundle is deleted. If moving `staged` fails, the old bundle is
+/// moved back and the error is returned. `staged` must be on the same volume as `target`. What
+/// is at `target` is moved, not followed: a link there is replaced, and what it pointed to is not
+/// touched.
+pub fn replace_bundle_atomically(staged: &Path, target: &Path) -> Result<(), PlatformError> {
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| PlatformError::Io("the place of the app has no folder".into()))?;
+    let name = target
+        .file_name()
+        .ok_or_else(|| PlatformError::Io("the place of the app has no name".into()))?
+        .to_string_lossy()
+        .into_owned();
+
+    match fs::symlink_metadata(target) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::rename(staged, target)?;
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+        Ok(_) => {
+            // A folder of its own for the old bundle, so that the name cannot collide.
+            let holder = tempfile::Builder::new()
+                .prefix(&format!(".{name}.old-"))
+                .tempdir_in(parent)?;
+            let parked = holder.path().join("bundle");
+            fs::rename(target, &parked)?;
+            match fs::rename(staged, target) {
+                Ok(()) => {
+                    // The new app is in place; failing to delete the old one is not an error of
+                    // the install (the leftover is in a hidden folder next to the app).
+                    let _ = holder.close();
+                    Ok(())
+                }
+                Err(e) => match fs::rename(&parked, target) {
+                    Ok(()) => Err(e.into()),
+                    Err(back) => {
+                        // Both moves failed: keep the old app where it can be found.
+                        let kept = holder.keep();
+                        Err(PlatformError::Io(format!(
+                            "{e}; and the old app could not be put back ({back}), it is in {}",
+                            kept.display()
+                        )))
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// The part of a folder name that comes from the bundle id. The catalog checks the id already;
+/// this is for callers that do not come from it.
+fn safe_name_part(id: &str) -> String {
+    id.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(80)
+        .collect()
+}
+
+/// Nothing is installed over something that is not this app.
+fn check_place(target: &Path, expected_id: &str) -> Result<(), PlatformError> {
+    match fs::symlink_metadata(target) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+        Ok(_) => match read_bundle_info(target) {
+            Ok(info) if info.bundle_id == expected_id => Ok(()),
+            Ok(info) => Err(PlatformError::IdentityMismatch {
+                expected: expected_id.to_string(),
+                found: info.bundle_id,
+            }),
+            Err(_) => Err(PlatformError::Io(format!(
+                "{} is there and is not an app",
+                target.display()
+            ))),
+        },
+    }
+}
+
+/// Unpacks the verified archive, checks that it is the app `expected_id` in the version that
+/// was signed, and moves it to `target`. `target` is where the bundle goes, `<folder>/<name>.app`,
+/// and the archive must hold a folder of that name. An app at `target` that has another bundle
+/// id is never replaced.
+///
+/// The file is read from the handle that was verified ([`VerifiedArtifact::reader`]), not
+/// opened again by its path. The staging folder is made next to `target`, so the last step is a
+/// rename, and it is removed again whatever happens. The self-update of the launcher uses this
+/// too.
+pub fn install_bundle(
+    mut artifact: VerifiedArtifact,
+    target: &Path,
+    expected_id: &str,
+) -> Result<BundleInfo, PlatformError> {
+    let app_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| PlatformError::Io("the place of the app has no name".into()))?
+        .to_string();
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| PlatformError::Io("the place of the app has no folder".into()))?;
+
+    check_place(target, expected_id)?;
+    fs::create_dir_all(parent)?;
+    // Private to the user (mode 0700), on the same volume as `target`, gone when it is dropped.
+    let staging = tempfile::Builder::new()
+        .prefix(&format!(
+            ".hedgerow-staging-{}-",
+            safe_name_part(expected_id)
+        ))
+        .tempdir_in(parent)?;
+
+    let staged = extract_app_bundle(
+        artifact.reader()?,
+        staging.path(),
+        &app_name,
+        ExtractLimits::default(),
+    )?;
+
+    let info = read_bundle_info(&staged)?;
+    if info.bundle_id != expected_id {
+        return Err(PlatformError::IdentityMismatch {
+            expected: expected_id.to_string(),
+            found: info.bundle_id,
+        });
+    }
+    // Build metadata makes no version newer (as everywhere else in the launcher).
+    if info.version.cmp_precedence(artifact.version()) != std::cmp::Ordering::Equal {
+        return Err(PlatformError::IdentityMismatch {
+            expected: artifact.version().to_string(),
+            found: info.version.to_string(),
+        });
+    }
+
+    replace_bundle_atomically(&staged, target)?;
+    Ok(info)
+}
+
+/// The apps in `/Applications` and `~/Applications`.
+#[derive(Debug, Clone)]
+pub struct MacPlatform {
+    /// Where apps are looked for, the system folder first and the user's folder last. A new app
+    /// goes to the first if the user can write there, otherwise to the last.
+    pub search_dirs: Vec<PathBuf>,
+}
+
+impl MacPlatform {
+    /// `/Applications` and `~/Applications`.
+    pub fn system_default() -> MacPlatform {
+        let mut search_dirs = vec![PathBuf::from("/Applications")];
+        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            search_dirs.push(PathBuf::from(home).join("Applications"));
+        }
+        MacPlatform { search_dirs }
+    }
+
+    fn mac_target(app: &AppEntry) -> Result<&MacTarget, PlatformError> {
+        app.platforms
+            .darwin_universal
+            .as_ref()
+            .ok_or(PlatformError::NotSupported)
+    }
+
+    pub fn detect_impl(&self, app: &AppEntry) -> Result<Option<Installation>, PlatformError> {
+        let target = Self::mac_target(app)?;
+        Ok(
+            find_bundle(&self.search_dirs, target).map(|(location, info)| Installation {
+                kind: InstallKind::MacApp,
+                // An app from the App Store is updated by the store.
+                managed: if location.join("Contents").join("_MASReceipt").exists() {
+                    Managed::ByStore
+                } else {
+                    Managed::ByLauncher
+                },
+                version: Some(info.version),
+                location,
+            }),
+        )
+    }
+
+    pub fn is_running_impl(&self, inst: &Installation) -> bool {
+        !processes_under(&inst.location.join("Contents").join("MacOS")).is_empty()
+    }
+
+    pub fn install_impl(
+        &self,
+        app: &AppEntry,
+        artifact: VerifiedArtifact,
+        existing: Option<&Installation>,
+    ) -> Result<Installation, PlatformError> {
+        let mac = Self::mac_target(app)?;
+        if artifact.kind() != ArtifactKind::AppTarGz {
+            return Err(PlatformError::NotSupported);
+        }
+        let folder = match existing {
+            Some(inst) => {
+                if inst.kind != InstallKind::MacApp {
+                    return Err(PlatformError::NotSupported);
+                }
+                if inst.managed != Managed::ByLauncher {
+                    return Err(PlatformError::NotManagedByLauncher);
+                }
+                if self.is_running_impl(inst) {
+                    return Err(PlatformError::AppRunning);
+                }
+                let folder = inst
+                    .location
+                    .parent()
+                    .ok_or_else(|| PlatformError::Io("the app has no folder".into()))?;
+                // An update goes where the app is. Putting a second copy somewhere else would
+                // leave the old one to be found first.
+                if !is_writable_dir(folder) {
+                    return Err(PlatformError::PermissionDenied(format!(
+                        "{} can not be written to",
+                        folder.display()
+                    )));
+                }
+                folder.to_path_buf()
+            }
+            None => {
+                let system = self
+                    .search_dirs
+                    .first()
+                    .ok_or(PlatformError::NotSupported)?;
+                let user = self.search_dirs.last().ok_or(PlatformError::NotSupported)?;
+                choose_install_dir(None, system, user)
+            }
+        };
+        let location = folder.join(&mac.app_name);
+        let info = install_bundle(artifact, &location, &mac.bundle_id)?;
+        Ok(Installation {
+            kind: InstallKind::MacApp,
+            managed: Managed::ByLauncher,
+            version: Some(info.version),
+            location,
+        })
+    }
+
+    /// The checks of an uninstall, then `remove(bundle)` (the Trash on a Mac). Only the bundle is
+    /// handed to `remove`: nothing under `~/Library` is touched.
+    pub fn uninstall_impl(
+        &self,
+        app: &AppEntry,
+        inst: &Installation,
+        remove: impl FnOnce(&Path) -> Result<(), String>,
+    ) -> Result<(), PlatformError> {
+        let mac = Self::mac_target(app)?;
+        if inst.managed != Managed::ByLauncher {
+            return Err(PlatformError::NotManagedByLauncher);
+        }
+        if self.is_running_impl(inst) {
+            return Err(PlatformError::AppRunning);
+        }
+        // What is there now is still the app (it was found a while ago).
+        let info = read_bundle_info(&inst.location)?;
+        if info.bundle_id != mac.bundle_id {
+            return Err(PlatformError::IdentityMismatch {
+                expected: mac.bundle_id.clone(),
+                found: info.bundle_id,
+            });
+        }
+        remove(&inst.location).map_err(PlatformError::Io)
+    }
+}
+
+/// Moves the bundle to the Trash, with the system's own call (`NSFileManager`), which needs no
+/// permission from the user and does not ask Finder.
+#[cfg(target_os = "macos")]
+fn move_to_trash(path: &Path) -> Result<(), String> {
+    use trash::macos::{DeleteMethod, TrashContextExtMacos};
+    let mut context = trash::TrashContext::new();
+    context.set_delete_method(DeleteMethod::NsFileManager);
+    context.delete(path).map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "macos")]
+impl crate::types::Platform for MacPlatform {
+    fn detect(&self, app: &AppEntry) -> Result<Option<Installation>, PlatformError> {
+        self.detect_impl(app)
+    }
+
+    fn is_running(&self, inst: &Installation) -> bool {
+        self.is_running_impl(inst)
+    }
+
+    fn install(
+        &self,
+        app: &AppEntry,
+        artifact: VerifiedArtifact,
+        existing: Option<&Installation>,
+    ) -> Result<Installation, PlatformError> {
+        self.install_impl(app, artifact, existing)
+    }
+
+    fn uninstall(&self, app: &AppEntry, inst: &Installation) -> Result<(), PlatformError> {
+        self.uninstall_impl(app, inst, move_to_trash)
+    }
+
+    /// Starts the app with `open <bundle>` (no shell; the path is absolute, so it can not be read
+    /// as an option). The path is used and not `open -b <bundle id>`, which asks the system for
+    /// any copy of the app and may find another one, or none while a new install has not been
+    /// indexed yet.
+    fn open(&self, app: &AppEntry, inst: &Installation) -> Result<(), PlatformError> {
+        let mac = Self::mac_target(app)?;
+        if !inst.location.is_absolute() {
+            return Err(PlatformError::Io(
+                "the place of the app is not absolute".into(),
+            ));
+        }
+        let info = read_bundle_info(&inst.location)?;
+        if info.bundle_id != mac.bundle_id {
+            return Err(PlatformError::IdentityMismatch {
+                expected: mac.bundle_id.clone(),
+                found: info.bundle_id,
+            });
+        }
+        let status = std::process::Command::new("/usr/bin/open")
+            .arg(&inst.location)
+            .status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(PlatformError::Io(format!(
+                "open ended with the code {}",
+                status.code().unwrap_or(-1)
+            )))
+        }
+    }
+}
