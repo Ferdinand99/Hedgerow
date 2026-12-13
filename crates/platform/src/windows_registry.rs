@@ -36,8 +36,12 @@ impl RegistrySource for RealRegistry {
                     let Ok(key) = base.options().read().access(view).open(&name) else {
                         continue;
                     };
+                    // The same key shows in both views when the system does not split it (the
+                    // one of the user is not split), so each entry is listed once.
                     if let Some(entry) = read_entry(hive, name, &key) {
-                        entries.push(entry);
+                        if !entries.contains(&entry) {
+                            entries.push(entry);
+                        }
                     }
                 }
             }
