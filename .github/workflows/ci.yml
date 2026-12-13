@@ -76,11 +76,6 @@ jobs:
         with:
           key: core-${{ matrix.name }}
       - run: cargo test --locked -p hedgerow-core --features test-support
-      # The install logic of the platform crate has no window and no network; on Windows it must
-      # at least build and pass (macOS has its own job below).
-      - name: Platform crate
-        if: matrix.name == 'windows'
-        run: cargo test --locked -p hedgerow-platform
 
   # The install logic is tested on Linux in the job above, and the unpacking of app archives also on
   # Windows and macOS (core-platforms). Here, on the Mac, is the part that needs one: the Trash and
@@ -119,6 +114,57 @@ jobs:
           gh api -H "Accept: application/octet-stream" "repos/Ferdinand99/Nimble-Newt/releases/assets/$id" > "$dir/artifact"
           HEDGEROW_REAL_NN_ARTIFACT="$dir/artifact" \
             cargo test --locked -p hedgerow-platform --test macos_real -- --ignored --nocapture
+
+
+  # The Windows install: the logic is tested on Linux in the first job, and here it runs on
+  # Windows too (a junction as the install folder, the process list with Windows paths). Then
+  # the part that needs Windows itself: a real Nimble Newt, installed for the user by its own
+  # silent installer, found in the registry, started, closed, updated from the release before to
+  # the newest, and removed by its own uninstaller, with the user's data left in place. The test
+  # is ignored in the normal run (it needs the network and changes the registry); it refuses to
+  # run on a computer that has the app.
+  platform-windows:
+    name: Platform (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: platform-windows
+      - run: cargo clippy --locked -p hedgerow-platform -p hedgerow-core --all-targets -- -D warnings
+      - run: cargo test --locked -p hedgerow-platform
+      - name: Real install of Nimble Newt (ignored tests)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The files are fetched with the token of the job: the API address in latest.json is
+          # limited to 60 requests an hour per address for callers without one. The newest
+          # installer, and the one of the release before it, for a real update.
+          repo=Ferdinand99/Nimble-Newt
+          dir="$RUNNER_TEMP/nn"
+          mkdir -p "$dir/new" "$dir/old"
+          curl -fsSL -o "$dir/latest.json" "https://github.com/$repo/releases/latest/download/latest.json"
+          new_version="$(jq -r .version "$dir/latest.json")"
+          [[ "$new_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh release download "v$new_version" -R "$repo" -p '*x64-setup.exe' -D "$dir/new"
+          old_tag="$(gh release list -R "$repo" --limit 10 --json tagName,isPrerelease,isDraft \
+            -q "[.[] | select((.isPrerelease or .isDraft) | not) | .tagName | select(. != \"v$new_version\")][0]")"
+          [[ "$old_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh release download "$old_tag" -R "$repo" -p '*x64-setup.exe' -p '*x64-setup.exe.sig' -D "$dir/old"
+          ls -la "$dir/new" "$dir/old"
+          HEDGEROW_REAL_NN_NEW_FILE="$(ls "$dir"/new/*x64-setup.exe)" \
+          HEDGEROW_REAL_NN_OLD_FILE="$(ls "$dir"/old/*x64-setup.exe)" \
+          HEDGEROW_REAL_NN_OLD_SIG="$(ls "$dir"/old/*x64-setup.exe.sig)" \
+          HEDGEROW_REAL_NN_OLD_VERSION="${old_tag#v}" \
+            cargo test --locked -p hedgerow-platform --test windows_real -- --ignored --test-threads 1 --nocapture
 
   # THIRD-PARTY-NOTICES lists the licence texts of the Rust crates and the font in the program.
   # It is made from the dependencies (scripts/notices.sh), so a changed dependency makes it

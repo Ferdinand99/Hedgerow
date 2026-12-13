@@ -1,0 +1,78 @@
+//! The list of installed programs, read from the registry of Windows.
+
+use std::path::PathBuf;
+
+use semver::Version;
+use windows_registry::{Key, CURRENT_USER, LOCAL_MACHINE};
+
+use crate::types::PlatformError;
+use crate::windows::{Hive, RegistrySource, UninstallEntry};
+
+/// Where programs are listed.
+const UNINSTALL: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
+
+/// `KEY_WOW64_64KEY` and `KEY_WOW64_32KEY`: a 32-bit program on a 64-bit Windows is listed in
+/// the 32-bit view of the registry, and the launcher reads both.
+const VIEWS: [u32; 2] = [0x0100, 0x0200];
+
+/// The registry of this computer: `HKCU` and `HKLM`, in both views. Read only.
+pub struct RealRegistry;
+
+impl RegistrySource for RealRegistry {
+    fn uninstall_entries(&self) -> Vec<UninstallEntry> {
+        let mut entries = Vec::new();
+        for (hive, root) in [
+            (Hive::CurrentUser, CURRENT_USER),
+            (Hive::LocalMachine, LOCAL_MACHINE),
+        ] {
+            for view in VIEWS {
+                let Ok(base) = root.options().read().access(view).open(UNINSTALL) else {
+                    continue;
+                };
+                let Ok(names) = base.keys() else {
+                    continue;
+                };
+                for name in names {
+                    let Ok(key) = base.options().read().access(view).open(&name) else {
+                        continue;
+                    };
+                    if let Some(entry) = read_entry(hive, name, &key) {
+                        entries.push(entry);
+                    }
+                }
+            }
+        }
+        entries
+    }
+}
+
+/// One key as an entry; a key without a name is not a program.
+fn read_entry(hive: Hive, key_name: String, key: &Key) -> Option<UninstallEntry> {
+    let display_name = key.get_string("DisplayName").ok()?;
+    Some(UninstallEntry {
+        hive,
+        key_name,
+        display_name,
+        display_version: key.get_string("DisplayVersion").ok(),
+        install_location: key
+            .get_string("InstallLocation")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from),
+        uninstall_string: key.get_string("UninstallString").ok(),
+        windows_installer: key.get_u32("WindowsInstaller").is_ok_and(|v| v == 1),
+    })
+}
+
+/// Sets `DisplayVersion` in `HKCU\...\Uninstall\<key_name>`. The key has to be there.
+pub fn set_display_version(key_name: &str, version: &Version) -> Result<(), PlatformError> {
+    let path = format!(r"{UNINSTALL}\{key_name}");
+    let key = CURRENT_USER
+        .options()
+        .read()
+        .write()
+        .open(path)
+        .map_err(|e| PlatformError::Io(format!("the entry {key_name} can not be opened: {e}")))?;
+    key.set_string("DisplayVersion", version.to_string())
+        .map_err(|e| PlatformError::Io(format!("DisplayVersion can not be written: {e}")))
+}
