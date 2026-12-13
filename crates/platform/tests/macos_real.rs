@@ -45,10 +45,20 @@ async fn real_nimble_newt_installs_is_found_and_goes_to_the_trash() {
     let asset = select_asset(&manifest, Target::MacUniversal).unwrap();
 
     let work = tempfile::tempdir().unwrap();
-    let file = work.path().join("download");
-    net.download_to(&asset.url, &file, MAX_ARTIFACT_BYTES, &mut |_, _| {})
-        .await
-        .unwrap();
+    // The download goes through the API address that latest.json gives, which GitHub limits for
+    // callers without a token (60 an hour for every runner behind the same address). CI fetches
+    // the file with its own token and names it here; without that, it is downloaded as the
+    // launcher does.
+    let file = match std::env::var_os("HEDGEROW_REAL_NN_ARTIFACT") {
+        Some(path) => std::path::PathBuf::from(path),
+        None => {
+            let file = work.path().join("download");
+            net.download_to(&asset.url, &file, MAX_ARTIFACT_BYTES, &mut |_, _| {})
+                .await
+                .unwrap();
+            file
+        }
+    };
     let verify = || {
         verify_artifact(
             &file,

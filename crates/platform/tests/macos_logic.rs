@@ -578,8 +578,7 @@ fn install_checks_the_identity_that_the_catalog_gives() {
 
 // ---- a running app ---------------------------------------------------------------------------
 
-/// Puts a program in the place of the app's executable and starts it, as the stand-in for the
-/// running app. The child is killed when the guard is dropped.
+/// The running app of these tests: started, and killed when the guard is dropped.
 #[cfg(unix)]
 struct Running(std::process::Child);
 
@@ -591,27 +590,40 @@ impl Drop for Running {
     }
 }
 
+/// The stand-in for the running app is this test program itself, copied to the place of the app's
+/// executable and started so that it only waits (a system program such as `sleep` will not do:
+/// on some systems it is one program that looks at its own name). The test does nothing in a
+/// normal run.
+#[cfg(unix)]
+#[test]
+fn stand_in_for_a_running_app() {
+    if std::env::var_os("HEDGEROW_STAND_IN").is_some() {
+        std::thread::sleep(std::time::Duration::from_secs(120));
+    }
+}
+
 #[cfg(unix)]
 fn start_app(app: &Path) -> Running {
     let exe = app.join("Contents/MacOS/fake");
-    let sleep = ["/bin/sleep", "/usr/bin/sleep"]
-        .iter()
-        .find(|p| Path::new(p).is_file())
-        .expect("a sleep program");
-    std::fs::copy(sleep, &exe).unwrap();
-    let child = std::process::Command::new(&exe).arg("60").spawn().unwrap();
+    std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+    let child = std::process::Command::new(&exe)
+        .args(["--exact", "stand_in_for_a_running_app", "--nocapture"])
+        .env("HEDGEROW_STAND_IN", "1")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
     let running = Running(child);
     // The process shows up in the list a moment after it starts (longer on a busy runner).
     let dir = app.join("Contents/MacOS");
-    for _ in 0..100 {
+    for _ in 0..200 {
         if !hedgerow_platform::running::processes_under(&dir).is_empty() {
             return running;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    let proc_exe = std::fs::read_link(format!("/proc/{}/exe", running.0.id()));
     panic!(
-        "the stand-in for the running app is not found under {}: its executable is {proc_exe:?}",
+        "the stand-in for the running app is not found under {}",
         dir.display()
     );
 }
