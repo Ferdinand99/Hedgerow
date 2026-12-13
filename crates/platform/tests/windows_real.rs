@@ -296,3 +296,20 @@ fn display_version_of_a_key_is_written() {
         .unwrap();
     parent.remove_tree(&name).unwrap();
 }
+
+/// The store lookup works from a program that is not a store app: a family that is not installed is
+/// not found (and nothing crashes), and a family of the system is looked up. Whether the system
+/// has that package depends on the edition of Windows, so only the answer for the absent one is
+/// checked.
+#[test]
+#[ignore = "asks the package manager of the system; CI runs it on a Windows runner"]
+fn store_lookup_answers_for_packages_that_are_there_or_not() {
+    use hedgerow_platform::windows::MsixSource;
+    use hedgerow_platform::windows_msix::RealMsix;
+    assert_eq!(
+        RealMsix.installed_version("OplandTech.NoSuchApp_8wekyb3d8bbwe"),
+        None
+    );
+    let shell = RealMsix.installed_version("Microsoft.Windows.ShellExperienceHost_cw5n1h2txyewy");
+    eprintln!("ShellExperienceHost: {shell:?}");
+}
