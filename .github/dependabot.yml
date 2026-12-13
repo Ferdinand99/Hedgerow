@@ -1,0 +1,27 @@
+version: 2
+updates:
+  # Rust crates: one grouped PR a week for minor and patch updates; security updates come on
+  # their own as soon as an advisory is out. gpui is pinned exactly (=0.3.0) and is upgraded in
+  # a PR of its own, so Dependabot leaves it alone.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      cargo-minor-patch:
+        update-types: [minor, patch]
+    ignore:
+      - dependency-name: gpui
+      - dependency-name: gpui_platform
+    commit-message:
+      prefix: "chore(deps)"
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: "ci"

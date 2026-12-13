@@ -1,0 +1,5 @@
+[toolchain]
+# The channel gpui itself is built with (see its rust-toolchain.toml). Keep them equal.
+channel = "1.100.0"
+profile = "minimal"
+components = ["clippy", "rustfmt"]

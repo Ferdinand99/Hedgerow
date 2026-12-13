@@ -1,0 +1,343 @@
+{
+  "comment": "Read by scripts/third-party-notices.mjs. 'copyright': crates for which no licence file with a real copyright notice exists in the crate or its repository. Their text is the licence template of cargo-about with the placeholder replaced by 'holder'. basis 'authors': holder is the authors field of the crate (checked against cargo metadata at the exact version). basis 'repository': holder named from the upstream repository, see 'source'. An entry is used only for the exact name and version, and an entry that is no longer needed is an error. 'fontLicenseFile': the licence of the Inter font that is built into the program.",
+  "product": "Hedgerow",
+  "intro": [
+    [
+      "The Rust crates are those that the program is built from, for Windows and macOS. A crate that",
+      "only runs while the program is built (a build script) is not listed. A crate that is only used",
+      "at build time through a procedural macro may be listed."
+    ]
+  ],
+  "fontLicenseFile": "assets/fonts/Inter-LICENSE.txt",
+  "copyright": [
+    {
+      "name": "accesskit",
+      "version": "0.24.1",
+      "license": "MIT",
+      "basis": "authors",
+      "authors": [
+        "The AccessKit contributors"
+      ],
+      "holder": "The AccessKit contributors"
+    },
+    {
+      "name": "accesskit_consumer",
+      "version": "0.38.0",
+      "license": "MIT",
+      "basis": "authors",
+      "authors": [
+        "The AccessKit contributors"
+      ],
+      "holder": "The AccessKit contributors"
+    },
+    {
+      "name": "accesskit_macos",
+      "version": "0.26.3",
+      "license": "MIT",
+      "basis": "authors",
+      "authors": [
+        "The AccessKit contributors"
+      ],
+      "holder": "The AccessKit contributors"
+    },
+    {
+      "name": "accesskit_windows",
+      "version": "0.34.0",
+      "license": "MIT",
+      "basis": "authors",
+      "authors": [
+        "The AccessKit contributors"
+      ],
+      "holder": "The AccessKit contributors"
+    },
+    {
+      "name": "block2",
+      "version": "0.6.2",
+      "license": "MIT",
+      "basis": "authors",
+      "authors": [
+        "Mads Marquart <mads@marquart.dk>"
+      ],
+      "holder": "Mads Marquart <mads@marquart.dk>"
+    },
+    {
+      "name": "dispatch2",
+      "version": "0.3.1",
+      "license": "MIT",
+      "basis": "authors",
+      "authors": [
+        "Mads Marquart <mads@marquart.dk>",
+        "Mary <mary@mary.zone>"
+      ],
+      "holder": "Mads Marquart <mads@marquart.dk>, Mary <mary@mary.zone>"
+    },
+    {
+      "name": "lyon_geom",
+      "version": "1.0.20",
+      "license": "MIT",
+      "basis": "repository",
+      "source": "https://github.com/nical/lyon at the published commit: LICENSE-MIT says \"Copyright (c) 2013 Nicolas Silva\" (the crate carries no licence file).",
+      "authors": [
+        "Nicolas Silva <nical@fastmail.com>"
+      ],
+      "notice": [
+        "Copyright (c) 2013 Nicolas Silva"
+      ]
+    },
+    {
+      "name": "lyon_path",
+      "version": "1.0.19",
+      "license": "MIT",
+      "basis": "repository",
+      "source": "https://github.com/nical/lyon at the published commit: LICENSE-MIT says \"Copyright (c) 2013 Nicolas Silva\" (the crate carries no licence file).",
+      "authors": [
+        "Nicolas Silva <nical@fastmail.com>"
+      ],
+      "notice": [
+        "Copyright (c) 2013 Nicolas Silva"
+      ]
+    },
+    {
+      "name": "objc-sys",
+      "version": "0.3.5",
+      "license": "MIT",
+      "basis": "authors",
+      "authors": [
+        "Mads Marquart <mads@marquart.dk>"
+      ],
+      "holder": "Mads Marquart <mads@marquart.dk>"
+    },
+    {
+      "name": "objc2-app-kit",
+      "version": "0.2.2",
+      "license": "MIT",
+      "basis": "repository",
+      "source": "https://github.com/madsmtm/objc2: the crate lists no authors and neither the crate nor the repository at the published commit has a copyright notice (LICENSE.md only names the licences). The other crates of the same repository name Mads Marquart as author.",
+      "holder": "Mads Marquart and the contributors of https://github.com/madsmtm/objc2"
+    },
+    {
+      "name": "objc2-app-kit",
+      "version": "0.3.2",
+      "license": "MIT",
+      "basis": "repository",
+      "source": "https://github.com/madsmtm/objc2: the crate lists no authors and neither the crate nor the repository at the published commit has a copyright notice (LICENSE.md only names the licences). The other crates of the same repository name Mads Marquart as author.",
+      "holder": "Mads Marquart and the contributors of https://github.com/madsmtm/objc2"
+    },
+    {
+      "name": "objc2-core-foundation",
+      "version": "0.3.2",
+      "license": "MIT",
+      "basis": "repository",
+      "source": "https://github.com/madsmtm/objc2: the crate lists no authors and neither the crate nor the repository at the published commit has a copyright notice (LICENSE.md only names the licences). The other crates of the same repository name Mads Marquart as author.",
+      "holder": "Mads Marquart and the contributors of https://github.com/madsmtm/objc2"
+    },
+    {
+      "name": "objc2-core-graphics",
+      "version": "0.3.2",
+      "license": "MIT",
+      "basis": "repository",
+      "source": "https://github.com/madsmtm/objc2: the crate lists no authors and neither the crate nor the repository at the published commit has a copyright notice (LICENSE.md only names the licences). The other crates of the same repository name Mads Marquart as author.",
+      "holder": "Mads Marquart and the contributors of https://github.com/madsmtm/objc2"
+    },
+    {
+      "name": "objc2-core-text",
+      "version": "0.3.2",
+      "license": "MIT",
+      "basis": "repository",
+      "source": "https://github.com/madsmtm/objc2: the crate lists no authors and neither the crate nor the repository at the published commit has a copyright notice (LICENSE.md only names the licences). The other crates of the same repository name Mads Marquart as author.",
+      "holder": "Mads Marquart and the contributors of https://github.com/madsmtm/objc2"
+    },
+    {
+      "name": "objc2-core-video",
+      "version": "0.3.2",
+      "license": "MIT",
+      "basis": "repository",
+      "source": "https://github.com/madsmtm/objc2: the crate lists no authors and neither the crate nor the repository at the published commit has a copyright notice (LICENSE.md only names the licences). The other crates of the same repository name Mads Marquart as author.",
+      "holder": "Mads Marquart and the contributors of https://github.com/madsmtm/objc2"
+    },
+    {
+      "name": "objc2-encode",
+      "version": "4.1.0",
+      "license": "MIT",
+      "basis": "authors",
+      "authors": [
+        "Mads Marquart <mads@marquart.dk>"
+      ],
+      "holder": "Mads Marquart <mads@marquart.dk>"
+    },
+    {
+      "name": "objc2-foundation",
+      "version": "0.2.2",
+      "license": "MIT",
+      "basis": "repository",
+      "source": "https://github.com/madsmtm/objc2: the crate lists no authors and neither the crate nor the repository at the published commit has a copyright notice (LICENSE.md only names the licences). The other crates of the same repository name Mads Marquart as author.",
+      "holder": "Mads Marquart and the contributors of https://github.com/madsmtm/objc2"
+    },
+    {
+      "name": "objc2-foundation",
+      "version": "0.3.2",
+      "license": "MIT",
+      "basis": "repository",
+      "source": "https://github.com/madsmtm/objc2: the crate lists no authors and neither the crate nor the repository at the published commit has a copyright notice (LICENSE.md only names the licences). The other crates of the same repository name Mads Marquart as author.",
+      "holder": "Mads Marquart and the contributors of https://github.com/madsmtm/objc2"
+    },
+    {
+      "name": "objc2-metal",
+      "version": "0.3.2",
+      "license": "MIT",
+      "basis": "repository",
+      "source": "https://github.com/madsmtm/objc2: the crate lists no authors and neither the crate nor the repository at the published commit has a copyright notice (LICENSE.md only names the licences). The other crates of the same repository name Mads Marquart as author.",
+      "holder": "Mads Marquart and the contributors of https://github.com/madsmtm/objc2"
+    },
+    {
+      "name": "objc2-quartz-core",
+      "version": "0.3.2",
+      "license": "MIT",
+      "basis": "repository",
+      "source": "https://github.com/madsmtm/objc2: the crate lists no authors and neither the crate nor the repository at the published commit has a copyright notice (LICENSE.md only names the licences). The other crates of the same repository name Mads Marquart as author.",
+      "holder": "Mads Marquart and the contributors of https://github.com/madsmtm/objc2"
+    },
+    {
+      "name": "objc2-security",
+      "version": "0.3.2",
+      "license": "MIT",
+      "basis": "repository",
+      "source": "https://github.com/madsmtm/objc2: the crate lists no authors and neither the crate nor the repository at the published commit has a copyright notice (LICENSE.md only names the licences). The other crates of the same repository name Mads Marquart as author.",
+      "holder": "Mads Marquart and the contributors of https://github.com/madsmtm/objc2"
+    },
+    {
+      "name": "objc2-uniform-type-identifiers",
+      "version": "0.3.2",
+      "license": "MIT",
+      "basis": "repository",
+      "source": "https://github.com/madsmtm/objc2: the crate lists no authors and neither the crate nor the repository at the published commit has a copyright notice (LICENSE.md only names the licences). The other crates of the same repository name Mads Marquart as author.",
+      "holder": "Mads Marquart and the contributors of https://github.com/madsmtm/objc2"
+    },
+    {
+      "name": "objc2-user-notifications",
+      "version": "0.3.2",
+      "license": "MIT",
+      "basis": "repository",
+      "source": "https://github.com/madsmtm/objc2: the crate lists no authors and neither the crate nor the repository at the published commit has a copyright notice (LICENSE.md only names the licences). The other crates of the same repository name Mads Marquart as author.",
+      "holder": "Mads Marquart and the contributors of https://github.com/madsmtm/objc2"
+    },
+    {
+      "name": "objc2",
+      "version": "0.5.3",
+      "license": "MIT",
+      "basis": "authors",
+      "authors": [
+        "Steven Sheldon",
+        "Mads Marquart <mads@marquart.dk>"
+      ],
+      "holder": "Steven Sheldon, Mads Marquart <mads@marquart.dk>"
+    },
+    {
+      "name": "objc2",
+      "version": "0.6.5",
+      "license": "MIT",
+      "basis": "authors",
+      "authors": [
+        "Mads Marquart <mads@marquart.dk>"
+      ],
+      "holder": "Mads Marquart <mads@marquart.dk>"
+    },
+    {
+      "name": "pathfinder_geometry",
+      "version": "0.5.1",
+      "license": "MIT",
+      "basis": "repository",
+      "source": "https://github.com/servo/pathfinder: simd/LICENSE-MIT at the published commit says \"Copyright (c) 2010 The Rust Project Developers\", and so does LICENSE-MIT of the repository's default branch (the crate carries no licence file).",
+      "authors": [
+        "Patrick Walton <pcwalton@mimiga.net>"
+      ],
+      "notice": [
+        "Copyright (c) 2010 The Rust Project Developers"
+      ]
+    },
+    {
+      "name": "pathfinder_simd",
+      "version": "0.5.7",
+      "license": "MIT",
+      "basis": "repository",
+      "source": "https://github.com/servo/pathfinder: simd/LICENSE-MIT at the published commit says \"Copyright (c) 2010 The Rust Project Developers\", and so does LICENSE-MIT of the repository's default branch (the crate carries no licence file).",
+      "authors": [
+        "Patrick Walton <pcwalton@mimiga.net>"
+      ],
+      "notice": [
+        "Copyright (c) 2010 The Rust Project Developers"
+      ]
+    },
+    {
+      "name": "profiling-procmacros",
+      "version": "1.0.18",
+      "license": "MIT",
+      "basis": "repository",
+      "source": "https://github.com/aclysma/profiling at the published commit: profiling/LICENSE-MIT says \"Copyright (c) 2020 Philip Degarmo and other contributors\" (the crate carries no licence file).",
+      "authors": [
+        "Philip Degarmo <aclysma@gmail.com>"
+      ],
+      "notice": [
+        "Copyright (c) 2020 Philip Degarmo and other contributors"
+      ]
+    },
+    {
+      "name": "profiling",
+      "version": "1.0.18",
+      "license": "MIT",
+      "basis": "repository",
+      "source": "https://github.com/aclysma/profiling at the published commit: profiling/LICENSE-MIT says \"Copyright (c) 2020 Philip Degarmo and other contributors\" (the crate carries no licence file).",
+      "authors": [
+        "Philip Degarmo <aclysma@gmail.com>"
+      ],
+      "notice": [
+        "Copyright (c) 2020 Philip Degarmo and other contributors"
+      ]
+    },
+    {
+      "name": "seahash",
+      "version": "4.1.0",
+      "license": "MIT",
+      "basis": "authors",
+      "authors": [
+        "ticki <ticki@users.noreply.github.com>",
+        "Tom Almeida <tom@tommoa.me>"
+      ],
+      "holder": "ticki <ticki@users.noreply.github.com>, Tom Almeida <tom@tommoa.me>"
+    },
+    {
+      "name": "svg_fmt",
+      "version": "0.4.5",
+      "license": "MIT",
+      "basis": "repository",
+      "source": "https://github.com/nical/rust_debug at the published commit: svg_fmt/LICENSE says \"Copyright (c) 2019 Nicolas Silva\" (the crate carries no licence file).",
+      "authors": [
+        "Nicolas Silva <nical@fastmail.com>"
+      ],
+      "notice": [
+        "Copyright (c) 2019 Nicolas Silva"
+      ]
+    },
+    {
+      "name": "taffy",
+      "version": "0.16.1",
+      "license": "MIT",
+      "basis": "repository",
+      "source": "https://github.com/DioxusLabs/taffy at the published commit: LICENSE says \"Copyright (c) 2018 Visly Inc.\" and \"Copyright (c) 2026 Taffy Authors\" (the crate carries no licence file).",
+      "notice": [
+        "Copyright (c) 2018 Visly Inc.",
+        "Copyright (c) 2026 Taffy Authors"
+      ]
+    },
+    {
+      "name": "zune-inflate",
+      "version": "0.2.54",
+      "license": "MIT",
+      "basis": "repository",
+      "source": "https://github.com/etemesi254/zune-image at the published commit: zune-inflate/LICENSE.md says \"Copyright (c) 2022 zune-image developers\" (the crate carries no licence file and lists no repository).",
+      "notice": [
+        "Copyright (c) 2022 zune-image developers"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,69 @@
+[package]
+name = "hedgerow"
+version = "0.0.0"
+edition = "2021"
+license = "PolyForm-Strict-1.0.0"
+publish = false
+description = "The official desktop launcher for the Hedgerow apps"
+
+[[bin]]
+name = "hedgerow"
+path = "src/main.rs"
+
+[features]
+# Lets the program draw its window into an image and exit (HEDGEROW_SMOKE_SCREENSHOT=<file>),
+# which is how CI checks that the window renders on Windows and macOS. Never in a shipped build.
+smoke = ["dep:image", "gpui_platform/test-support"]
+
+[dependencies]
+hedgerow-ui-model = { path = "../ui-model" }
+# Pinned exactly: gpui is before 1.0 and breaks between minor versions. Upgrading is its own PR.
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["font-kit"] }
+# The system language, for the choice between Norwegian and English.
+sys-locale = "0.3"
+# Writes the screenshot of the smoke mode. The same major version gpui uses.
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+
+[dev-dependencies]
+# gpui's test platform, for the view tests.
+gpui = { version = "=0.3.0", features = ["test-support"] }
+
+# Puts the app icon and the version info into hedgerow.exe.
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+# What cargo-packager makes of the program: an NSIS installer per user on Windows, an .app and
+# a dmg on macOS (a universal binary, see scripts/universal-macos.sh). cargo-packager reads this
+# table as JSON, so the keys are camelCase; paths are relative to this folder. The version is
+# the package's own. `formats` lists all three; CI and the release pass --formats to pick the ones
+# that the system can build (nsis on Windows, app and dmg on macOS).
+[package.metadata.packager]
+productName = "Hedgerow"
+identifier = "net.opland.hedgerow.desktop"
+description = "The official desktop launcher for the Hedgerow apps"
+authors = ["Opland Tech & Nettverk"]
+publisher = "Opland Tech & Nettverk"
+copyright = "Copyright 2026 Opland Tech & Nettverk"
+homepage = "https://github.com/Ferdinand99/Hedgerow"
+licenseFile = "../../LICENSE"
+outDir = "../../out"
+formats = ["nsis", "app", "dmg"]
+icons = [
+  "../../assets/icons/app/icon-32.png",
+  "../../assets/icons/app/icon-128.png",
+  "../../assets/icons/app/icon-256.png",
+  "../../assets/icons/app/icon-512.png",
+  "../../assets/icons/app/icon.ico",
+  "../../assets/icons/app/icon.icns",
+]
+resources = [
+  { src = "../../LICENSE", target = "LICENSE" },
+  { src = "../../THIRD-PARTY-NOTICES", target = "THIRD-PARTY-NOTICES" },
+]
+
+[package.metadata.packager.nsis]
+installMode = "currentUser"
+
+[package.metadata.packager.macos]
+minimumSystemVersion = "11.0"

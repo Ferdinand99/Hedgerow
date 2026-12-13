@@ -1,0 +1,111 @@
+//! Design tokens: colours for the light and the dark theme, radii, spacing and durations.
+//!
+//! The values come from `assets/design/_tokens.css` (the token block shared by the Hedgerow
+//! apps). The test `palette_matches_tokens_css` keeps this file and the CSS equal.
+
+/// A colour as `0xRRGGBBAA`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rgba(pub u32);
+
+impl Rgba {
+    pub const fn r(self) -> u8 {
+        (self.0 >> 24) as u8
+    }
+    pub const fn g(self) -> u8 {
+        (self.0 >> 16) as u8
+    }
+    pub const fn b(self) -> u8 {
+        (self.0 >> 8) as u8
+    }
+    pub const fn a(self) -> u8 {
+        self.0 as u8
+    }
+}
+
+/// The colours of one theme.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Palette {
+    pub bg: Rgba,
+    pub surface: Rgba,
+    pub surface_raised: Rgba,
+    pub text: Rgba,
+    pub text_secondary: Rgba,
+    pub line: Rgba,
+    pub brand: Rgba,
+    pub on_brand: Rgba,
+    pub ok: Rgba,
+    pub warn: Rgba,
+    pub bad: Rgba,
+    pub info: Rgba,
+}
+
+pub const LIGHT: Palette = Palette {
+    bg: Rgba(0xf5f5f7ff),
+    surface: Rgba(0xffffffff),
+    surface_raised: Rgba(0xffffffff),
+    text: Rgba(0x1d1d1fff),
+    text_secondary: Rgba(0x6e6e73ff),
+    line: Rgba(0x00000014),
+    brand: Rgba(0x6656e8ff),
+    on_brand: Rgba(0xffffffff),
+    ok: Rgba(0x34c759ff),
+    warn: Rgba(0xffcc00ff),
+    bad: Rgba(0xff3b30ff),
+    info: Rgba(0x007affff),
+};
+
+pub const DARK: Palette = Palette {
+    bg: Rgba(0x0b0b0dff),
+    surface: Rgba(0x161618ff),
+    surface_raised: Rgba(0x1c1c1fff),
+    text: Rgba(0xf5f5f7ff),
+    text_secondary: Rgba(0xa1a1a6ff),
+    line: Rgba(0xffffff14),
+    brand: Rgba(0x8b7dffff),
+    on_brand: Rgba(0x0b0b0dff),
+    ok: Rgba(0x30d158ff),
+    warn: Rgba(0xffd60aff),
+    bad: Rgba(0xff453aff),
+    info: Rgba(0x0a84ffff),
+};
+
+/// Sizes in logical pixels and durations in milliseconds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Metrics {
+    pub radius_sm: f32,
+    pub radius_md: f32,
+    pub radius_lg: f32,
+    /// `--sp-1` to `--sp-6`.
+    pub space: [f32; 6],
+    pub press_ms: u64,
+    pub ui_ms: u64,
+    pub sheet_ms: u64,
+}
+
+pub const METRICS: Metrics = Metrics {
+    radius_sm: 10.0,
+    radius_md: 14.0,
+    radius_lg: 18.0,
+    space: [4.0, 8.0, 12.0, 16.0, 20.0, 24.0],
+    press_ms: 120,
+    ui_ms: 200,
+    sheet_ms: 340,
+};
+
+/// WCAG contrast ratio of two colours (alpha is ignored), from 1 to 21.
+pub fn contrast(a: Rgba, b: Rgba) -> f64 {
+    fn luminance(c: Rgba) -> f64 {
+        let channel = |v: u8| {
+            let v = f64::from(v) / 255.0;
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
+    }
+    let (la, lb) = (luminance(a), luminance(b));
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}

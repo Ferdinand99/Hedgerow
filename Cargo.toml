@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+# tools/* joins when the first tool (hedgerow-tool) arrives: cargo rejects a member glob that
+# matches nothing.
+members = ["crates/*"]
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = "s"
+strip = true

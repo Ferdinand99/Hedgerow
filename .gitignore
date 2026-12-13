@@ -1,0 +1,9 @@
+/target
+**/*.rs.bk
+*.pdb
+*.log
+.DS_Store
+node_modules
+# Screenshots and installers made by CI runs on a developer machine.
+/out
+/screenshots
