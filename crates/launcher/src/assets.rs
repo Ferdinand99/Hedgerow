@@ -1,7 +1,8 @@
 //! Icons and fonts built into the program.
 //!
 //! The icons are single SVG files in `assets/icons/`, drawn on a 24 px grid with a 1.5 px stroke
-//! (the Vigilant Vole line icons, MIT, as in the other Hedgerow apps). The font is Inter
+//! (the author's own work, under the licence of this repository, in the same drawing set as the
+//! other Hedgerow apps). The font is Inter
 //! (SIL Open Font License 1.1, `assets/fonts/Inter-LICENSE.txt`). gpui asks for them by path,
 //! for example `svg().path("icons/refresh.svg")`.
 

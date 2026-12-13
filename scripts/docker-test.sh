@@ -4,9 +4,12 @@
 # (cargo ... --workspace --exclude hedgerow); the window, packaging and everything specific to
 # Windows or macOS run on the GitHub Actions runners.
 #
-# The repository is streamed in as a tar archive (a bind mount would point at the server, not
-# at this machine). target/ and the cargo registry live in named volumes that are reused, so a
-# second run does not compile everything again; /tmp is tmpfs.
+# The tracked files of the repository are streamed in as a tar archive made by `git archive`
+# (a bind mount would point at the server, not at this machine), so untracked and ignored local
+# files, such as a stray .env, never leave this machine. By default that is the committed state
+# (HEAD); HEDGEROW_SEND=index sends the staged state instead, to test a change after `git add`
+# and before the commit. target/ and the cargo registry live in named volumes that are reused,
+# so a second run does not compile everything again; /tmp is tmpfs.
 #
 #   DOCKER_CONTEXT=<context> DEV_RUN=hedgerow-t1-test scripts/docker-test.sh cargo test --workspace --exclude hedgerow
 #
@@ -16,6 +19,7 @@
 #   DEV_RUN         run id for the label dev.run (lowercase letters, digits and dashes, at most
 #                   63 characters); the container is named hedgerow-$DEV_RUN-<pid>
 #   DEV_TITLE       optional title for the label dev.title
+#   HEDGEROW_SEND   `head` (default) sends the committed state, `index` the staged state
 #   HEDGEROW_EXPORT space separated repository paths that are copied back after a successful
 #                   run (for generated files such as THIRD-PARTY-NOTICES)
 set -euo pipefail
@@ -35,6 +39,20 @@ if ! (LC_ALL=C; [[ $dev_run =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]]); then
   echo "docker-test.sh: DEV_RUN must be lowercase letters, digits and dashes (at most 63)" >&2
   exit 2
 fi
+
+case "${HEDGEROW_SEND:-head}" in
+  head)
+    tree="HEAD"
+    if ! git diff --quiet HEAD --; then
+      echo "docker-test.sh: note: uncommitted changes are not sent (HEDGEROW_SEND=index sends the staged state)" >&2
+    fi
+    ;;
+  index) tree="$(git write-tree)" ;;
+  *)
+    echo "docker-test.sh: HEDGEROW_SEND must be head or index" >&2
+    exit 2
+    ;;
+esac
 
 export_paths="${HEDGEROW_EXPORT:-}"
 if [ -n "$export_paths" ]; then
@@ -68,10 +86,9 @@ if [ "$rc" -eq 0 ] && [ -n "$HEDGEROW_EXPORT" ]; then
 fi
 exit "$rc"'
 
-# Not the working tree's build output, caches or Git data.
-tar --exclude=./target --exclude=./.git --exclude=./node_modules --exclude=./out --exclude=./screenshots -c . \
+git archive --format=tar "$tree" \
   | docker run --rm -i \
-      --label owner=hedgerow --label "dev.run=$dev_run" "${title_args[@]}" \
+      --label owner=hedgerow --label "dev.run=$dev_run" ${title_args[@]+"${title_args[@]}"} \
       --name "hedgerow-$dev_run-$$" \
       --cpus 4 --memory 8g \
       --tmpfs /tmp:exec,size=2g \
