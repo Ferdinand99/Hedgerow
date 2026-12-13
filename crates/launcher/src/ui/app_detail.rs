@@ -230,7 +230,13 @@ impl RootView {
                         .overflow_hidden()
                         .border_1()
                         .border_color(th.line_strong())
-                        .child(picture_top_left(&picture, shot_width, SHOT_HEIGHT, alt))
+                        .child(picture_top_left(
+                            &picture,
+                            shot_width,
+                            SHOT_HEIGHT,
+                            13.0,
+                            alt,
+                        ))
                 }));
         let about = div()
             .flex()
@@ -296,6 +302,8 @@ impl RootView {
             )
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap(px(2.0))

@@ -236,6 +236,7 @@ pub fn picture_top_left(
     picture: &Picture,
     width: f32,
     height: f32,
+    top_radius: f32,
     alt: impl Into<SharedString>,
 ) -> AnyElement {
     let frame = div()
@@ -255,20 +256,27 @@ pub fn picture_top_left(
                 (height * aspect, height)
             };
             frame
-                .child(img(picture.image.clone()).w(px(w)).h(px(h)).flex_none())
+                .child(
+                    img(picture.image.clone())
+                        .w(px(w))
+                        .h(px(h))
+                        .flex_none()
+                        .rounded_t(px(top_radius)),
+                )
                 .into_any_element()
         }
         None => frame
             .child(
                 img(picture.image.clone())
                     .size_full()
+                    .rounded_t(px(top_radius))
                     .object_fit(ObjectFit::Cover),
             )
             .into_any_element(),
     }
 }
 
-/// Whether the window is wide enough for two cards side by side.
+/// Whether the window is wide enough for two cards side by side (each at least 430 px).
 pub fn two_columns(window: &Window) -> bool {
-    window.viewport_size().width >= px(980.0)
+    window.viewport_size().width >= px(1170.0)
 }

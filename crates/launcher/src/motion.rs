@@ -30,11 +30,9 @@ fn system_reduces_motion() -> bool {
 }
 
 #[cfg(target_os = "macos")]
-#[allow(unused_unsafe)]
 fn system_reduces_motion() -> bool {
     use objc2_app_kit::NSWorkspace;
-    // SAFETY: reads a flag of the shared workspace.
-    unsafe { NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion() }
+    NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]

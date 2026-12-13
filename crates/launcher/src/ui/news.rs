@@ -76,6 +76,7 @@ impl RootView {
                 .items_center()
                 .gap(px(6.0))
                 .text_size(px(14.0))
+                .line_height(px(20.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.accent)
                 .cursor_pointer()
@@ -141,7 +142,7 @@ impl RootView {
             .child(
                 div()
                     .px(px(32.0))
-                    .py(px(24.0))
+                    .pt(px(22.0))
                     .max_w(px(520.0))
                     .flex()
                     .flex_col()
@@ -149,6 +150,7 @@ impl RootView {
                     .child(
                         div()
                             .text_size(px(12.0))
+                            .line_height(px(16.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(p.accent)
                             .truncate()
@@ -161,6 +163,7 @@ impl RootView {
                             .aria_level(2)
                             .aria_label(slide.title.clone())
                             .text_size(px(24.0))
+                            .line_height(px(30.0))
                             .font_weight(FontWeight::BOLD)
                             .truncate()
                             .child(slide.title.clone()),
@@ -168,6 +171,7 @@ impl RootView {
                     .child(
                         div()
                             .text_size(px(14.0))
+                            .line_height(px(20.0))
                             .text_color(p.body)
                             .line_clamp(2)
                             .child(slide.text.clone()),

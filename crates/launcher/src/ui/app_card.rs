@@ -35,6 +35,8 @@ fn dot_color(chip: Chip, th: &Theme) -> Option<gpui::Rgba> {
 pub fn status_line(card: &CardModel, th: &Theme) -> gpui::Div {
     let first = match &card.progress {
         Some(progress) => div()
+            .min_w_0()
+            .truncate()
             .text_color(th.link)
             .font_weight(FontWeight::SEMIBOLD)
             .child(progress.label.clone()),
@@ -222,12 +224,14 @@ impl RenderOnce for AppCardView {
             .flex_none()
             .border_b_1()
             .border_color(th.line)
+            .rounded_t(px(17.0))
             .overflow_hidden()
             .map(|area| match &self.shot {
                 Some((picture, alt)) => area.child(picture_top_left(
                     picture,
                     self.width,
                     SHOT_HEIGHT,
+                    17.0,
                     alt.clone(),
                 )),
                 None => area
