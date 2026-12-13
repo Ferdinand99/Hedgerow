@@ -696,7 +696,10 @@ async fn build_copies_illustration_and_news_unchanged() {
     assert_eq!(first.text.en, "A short line about it.");
     assert_eq!(first.text.nb, "En kort linje om det.");
     assert_eq!(first.published_at.to_string(), "2026-12-10T12:00:00Z");
-    assert!(first.illustration.is_some() && first.link.is_none());
+    let art = first.illustration.as_ref().expect("news illustration");
+    assert!(art.light.path().ends_with("-illustration-light.png"));
+    assert!(art.dark.path().ends_with("-illustration-dark.png"));
+    assert!(first.link.is_none());
     let second = &c.news[1];
     assert_eq!(second.app_name, "Vigilant Vole");
     assert!(second.app_id.is_none());
@@ -767,6 +770,29 @@ async fn build_refuses_news_that_breaks_the_rules() {
             .failure()
             .stderr(contains(field));
         assert!(!env.path("catalog.json").exists(), "{field}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_refuses_a_misspelled_field_in_a_news_item() {
+    for change in [
+        Box::new(|v: &mut Value| {
+            let item = v["news"][1].as_object_mut().unwrap();
+            let link = item.remove("link").unwrap();
+            item.insert("lnik".into(), link);
+        }) as Box<dyn FnOnce(&mut Value)>,
+        Box::new(|v: &mut Value| v["news"][0]["title"]["fr"] = "Quelque chose".into()),
+        Box::new(|v: &mut Value| v["news"][0]["illustration"]["darkk"] = "x".into()),
+        Box::new(|v: &mut Value| v["apps"][0]["illustration"]["ligth"] = "x".into()),
+    ] {
+        let env = Env::start(release("0.3.0")).await;
+        let source = env.source(change);
+        run(env.build(&source))
+            .await
+            .assert()
+            .failure()
+            .stderr(contains("not valid"));
+        assert!(!env.path("catalog.json").exists());
     }
 }
 

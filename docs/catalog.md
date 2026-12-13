@@ -84,14 +84,28 @@ a Hedgerow app that the launcher does not install, such as a server app.
 | `text` | `{ en, nb }`, both filled in, 1 to 160 characters each. |
 | `published_at` | RFC 3339; not after the catalog's `generated_at`. |
 | `illustration` | Optional. `{ light, dark }` as above. |
-| `link` | Optional. `https` on `hedgerow.tools`, the same rule as `homepage`. |
+| `link` | Optional. `https` on `hedgerow.tools`, the same rule as `homepage`. Not together with `app_id`. |
 
-At most 12 items. Lengths are counted in characters, not bytes. Text fields and `app_name` may not
-contain control or invisible characters (a line break is one).
+At most 12 items. Lengths are counted in Unicode code points, not bytes (and not what a reader
+sees as one character: an emoji with a skin tone is two). `title`, `text` and `app_name` may not
+start or end with a space and may not contain control or invisible characters (a line break is
+one), with one exception: the zero width joiner (U+200D) is allowed in `title` and `text`, because
+emoji sequences need it. A `title` or `text` of only white space, Hangul fillers or the blank
+braille pattern counts as empty.
 
-An item with an `app_id` opens that app's page in the launcher; an item without one opens `link` in
-the browser (and is only shown, not clickable, when it has neither). To take an item away, remove it from the source; the
-next catalog no longer has it.
+An item with an `app_id` opens that app's page in the launcher; an item with a `link` opens it in
+the browser; an item with neither is shown and not clickable. An item has either an `app_id` or a
+`link`, not both. To take an item away, remove it from the source; the next catalog no longer has
+it.
+
+**The tool is strict and the launcher is not, for news only.** `hedgerow-tool` refuses a catalog
+with any news item that breaks a rule, so a mistake never gets signed. A launcher that reads a
+signed catalog drops the news items that break a rule (or cannot be read), drops an item whose `id`
+repeats an earlier one, and keeps at most the first 12, and it uses the rest of the catalog as
+usual. News is decoration, and the rules for it may change (a longer text, say); an older launcher
+must not stop installing and updating apps because a newer tool wrote news that it does not
+accept. Every other rule, including the addresses of illustrations, still refuses the whole
+catalog.
 
 ```json
 "news": [
@@ -107,7 +121,7 @@ next catalog no longer has it.
     "published_at": "2026-12-13T12:00:00Z",
     "illustration": {
       "light": "https://hedgerow.tools/assets/apps/patient-partridge-illustration-light.png",
-      "dark": "https://hedgerow.tools/assets/apps/patient-partridge-illustration-light.png"
+      "dark": "https://hedgerow.tools/assets/apps/patient-partridge-illustration-dark.png"
     }
   }
 ]
@@ -122,8 +136,8 @@ catalog.
 
 The source file is the catalog without what the tool fills in: no `schema`, `seq`, `generated_at`,
 `expires_at` and no `latest_version`. The tool reads it strictly: a field it does not know (a typo,
-say) is an error, and so is a `latest_version` in the source, because the version comes from the
-release and from nowhere else.
+say) is an error, also inside `illustration` and the items of `news`, and so is a `latest_version`
+in the source, because the version comes from the release and from nowhere else.
 
 ```json
 {

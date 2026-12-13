@@ -34,7 +34,36 @@ pub const APP_RELEASE_REPOS: &[&str] = &["Nimble-Newt", "Patient-Partridge"];
 
 /// Reads the bytes as a catalog and checks every rule of the format. The bytes must already have
 /// been verified (see [`crate::load_verified`]); this function does not look at signatures.
+///
+/// This is the strict reading, used by the tool before it signs: anything wrong, news included,
+/// is an error.
 pub fn parse_and_validate(bytes: &[u8]) -> Result<Catalog, CatalogError> {
+    let catalog = parse_catalog(bytes)?;
+    validate(&catalog, true)?;
+    Ok(catalog)
+}
+
+/// The reading the launcher uses ([`crate::load_verified`]): every rule is enforced, except that
+/// the `news` list is cosmetic and is cleaned up instead of refusing the catalog. A news item that
+/// breaks its rules (or cannot be read) is dropped, so are repeated ids, and the list is cut to
+/// [`crate::MAX_NEWS_ITEMS`]. That way a newer tool that changes the news rules, say a longer text,
+/// does not make older launchers refuse a catalog that they could still install apps from.
+/// Dropping only removes signed content and opens nothing.
+pub fn parse_and_validate_for_launcher(bytes: &[u8]) -> Result<Catalog, CatalogError> {
+    check_size_and_schema(bytes)?;
+    let mut value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|e| CatalogError::BadJson(e.to_string()))?;
+    let raw_news = value.as_object_mut().and_then(|o| o.remove("news"));
+    let mut catalog: Catalog =
+        serde_json::from_value(value).map_err(|e| CatalogError::BadJson(e.to_string()))?;
+    validate(&catalog, false)?;
+    if let Some(serde_json::Value::Array(items)) = raw_news {
+        catalog.news = clean_news(items, &catalog);
+    }
+    Ok(catalog)
+}
+
+fn check_size_and_schema(bytes: &[u8]) -> Result<(), CatalogError> {
     if bytes.len() > MAX_CATALOG_BYTES {
         return Err(CatalogError::TooLarge);
     }
@@ -49,10 +78,34 @@ pub fn parse_and_validate(bytes: &[u8]) -> Result<Catalog, CatalogError> {
     if peek.schema != SCHEMA_VERSION {
         return Err(CatalogError::UnsupportedSchema(peek.schema));
     }
-    let catalog: Catalog =
-        serde_json::from_slice(bytes).map_err(|e| CatalogError::BadJson(e.to_string()))?;
-    validate(&catalog)?;
-    Ok(catalog)
+    Ok(())
+}
+
+fn parse_catalog(bytes: &[u8]) -> Result<Catalog, CatalogError> {
+    check_size_and_schema(bytes)?;
+    serde_json::from_slice(bytes).map_err(|e| CatalogError::BadJson(e.to_string()))
+}
+
+/// The news items that are readable and valid, the first of each id, at most [`MAX_NEWS_ITEMS`].
+fn clean_news(items: Vec<serde_json::Value>, c: &Catalog) -> Vec<NewsItem> {
+    let app_ids: HashSet<&str> = c.apps.iter().map(|a| a.id.as_str()).collect();
+    let mut ids = HashSet::new();
+    let mut kept = Vec::new();
+    for raw in items {
+        let Ok(item) = serde_json::from_value::<NewsItem>(raw) else {
+            continue;
+        };
+        if validate_news_item(&item, c.generated_at, &app_ids).is_err()
+            || !ids.insert(item.id.clone())
+        {
+            continue;
+        }
+        kept.push(item);
+        if kept.len() == MAX_NEWS_ITEMS {
+            break;
+        }
+    }
+    kept
 }
 
 fn invalid(field: &str, reason: impl Into<String>) -> CatalogError {
@@ -62,7 +115,8 @@ fn invalid(field: &str, reason: impl Into<String>) -> CatalogError {
     }
 }
 
-fn validate(c: &Catalog) -> Result<(), CatalogError> {
+/// `check_news` is false when the launcher cleans the news list itself.
+fn validate(c: &Catalog, check_news: bool) -> Result<(), CatalogError> {
     if c.schema != SCHEMA_VERSION {
         return Err(CatalogError::UnsupportedSchema(c.schema));
     }
@@ -102,7 +156,9 @@ fn validate(c: &Catalog) -> Result<(), CatalogError> {
         }
         validate_app(app)?;
     }
-    validate_news_list(c, &seen)?;
+    if check_news {
+        validate_news_list(c, &seen)?;
+    }
     Ok(())
 }
 
@@ -113,14 +169,15 @@ fn validate_app(app: &AppEntry) -> Result<(), CatalogError> {
     if app.name.trim().is_empty() {
         return Err(app_invalid("name", "must not be empty"));
     }
-    localized("summary", &app.summary, id)?;
-    localized("description", &app.description, id)?;
+    let who = format!("app {id}");
+    localized("summary", &app.summary, &who)?;
+    localized("description", &app.description, &who)?;
 
     check_url("icon_url", &app.icon_url, ASSET_HOST, id)?;
     check_url("homepage", &app.homepage, ASSET_HOST, id)?;
     for screenshot in &app.screenshots {
         check_url("screenshots.url", &screenshot.url, ASSET_HOST, id)?;
-        localized("screenshots.alt", &screenshot.alt, id)?;
+        localized("screenshots.alt", &screenshot.alt, &who)?;
     }
     if let Some(illustration) = &app.illustration {
         check_illustration(illustration, &format!("app {id}"))?;
@@ -185,16 +242,27 @@ fn is_app_release_path(path: &str) -> bool {
     account == APP_RELEASE_ACCOUNT && APP_RELEASE_REPOS.contains(&repo) && !first.is_empty()
 }
 
-fn localized(field: &str, text: &Localized, id: &str) -> Result<(), CatalogError> {
+/// Both languages filled in: something other than white space and blank-looking characters.
+fn localized(field: &str, text: &Localized, who: &str) -> Result<(), CatalogError> {
     for (lang, value) in [("en", &text.en), ("nb", &text.nb)] {
-        if value.trim().is_empty() {
+        if value.chars().all(is_blank) {
             return Err(invalid(
                 &format!("{field}.{lang}"),
-                format!("app {id}: the {lang} text must not be empty"),
+                format!("{who}: the {lang} text must not be empty"),
             ));
         }
     }
     Ok(())
+}
+
+/// White space, and the characters that draw nothing but are not white space: the Hangul fillers
+/// and the blank braille pattern.
+fn is_blank(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}' | '\u{2800}'
+        )
 }
 
 /// The most characters of the title of a news item.
@@ -239,14 +307,15 @@ fn validate_news_item(
         ));
     }
     let name_len = item.app_name.chars().count();
-    if item.app_name.trim().is_empty()
+    if item.app_name.chars().all(is_blank)
+        || item.app_name.trim() != item.app_name
         || name_len > NEWS_APP_NAME_MAX_CHARS
         || has_hidden_characters(&item.app_name)
     {
         return Err(invalid(
             "news.app_name",
             format!(
-                "{who}: must be 1 to {NEWS_APP_NAME_MAX_CHARS} characters, without control or invisible characters"
+                "{who}: must be 1 to {NEWS_APP_NAME_MAX_CHARS} characters, without a space at either end and without control or invisible characters"
             ),
         ));
     }
@@ -257,6 +326,12 @@ fn validate_news_item(
                 format!("{who}: there is no app {app_id} in the catalog"),
             ));
         }
+    }
+    if item.app_id.is_some() && item.link.is_some() {
+        return Err(invalid(
+            "news.link",
+            format!("{who}: an item has either an app_id or a link, not both"),
+        ));
     }
     news_text("news.title", &item.title, NEWS_TITLE_MAX_CHARS, &who)?;
     news_text("news.text", &item.text, NEWS_TEXT_MAX_CHARS, &who)?;
@@ -280,24 +355,29 @@ fn check_illustration(illustration: &Illustration, who: &str) -> Result<(), Cata
     check_url_for("illustration.dark", &illustration.dark, ASSET_HOST, who)
 }
 
-/// Both languages filled in, at most `max` characters (counted as characters, not bytes), and
-/// no control or invisible characters (a news text is one line of plain text).
+/// Both languages filled in, at most `max` Unicode code points (not bytes), no space at either
+/// end, and no control or invisible characters (a news text is one line of plain text). The
+/// zero width joiner is allowed, because emoji sequences need it.
 fn news_text(field: &str, text: &Localized, max: usize, who: &str) -> Result<(), CatalogError> {
+    localized(field, text, who)?;
     for (lang, value) in [("en", &text.en), ("nb", &text.nb)] {
         let name = format!("{field}.{lang}");
-        if value.trim().is_empty() {
-            return Err(invalid(
-                &name,
-                format!("{who}: the {lang} text must not be empty"),
-            ));
-        }
         if value.chars().count() > max {
             return Err(invalid(
                 &name,
                 format!("{who}: the {lang} text is longer than {max} characters"),
             ));
         }
-        if has_hidden_characters(value) {
+        if value.trim() != value {
+            return Err(invalid(
+                &name,
+                format!("{who}: the {lang} text must not start or end with a space"),
+            ));
+        }
+        if value
+            .chars()
+            .any(|c| c.is_control() || (c != '\u{200D}' && is_hidden_format(c)))
+        {
             return Err(invalid(
                 &name,
                 format!("{who}: the {lang} text must not contain control or invisible characters"),

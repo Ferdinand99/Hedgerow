@@ -83,7 +83,7 @@ pub async fn build(options: BuildOptions) -> Result<(), String> {
         expires_at,
         revoked_key_ids: source.revoked_key_ids,
         apps,
-        news: source.news,
+        news: source.news.into_iter().map(Into::into).collect(),
     };
     let mut bytes = serde_json::to_vec_pretty(&catalog).map_err(|e| e.to_string())?;
     bytes.push(b'\n');

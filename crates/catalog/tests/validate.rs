@@ -46,7 +46,10 @@ fn the_fixture_is_valid() {
     assert_eq!(c.news[0].app_id.as_ref().unwrap().as_str(), "nimble-newt");
     assert_eq!(c.news[0].title.nb, "Noe nytt");
     assert_eq!(c.news[0].published_at.to_string(), "2026-12-10T12:00:00Z");
-    assert!(c.news[0].illustration.is_some() && c.news[0].link.is_none());
+    let news_art = c.news[0].illustration.as_ref().unwrap();
+    assert!(news_art.light.path().ends_with("-illustration-light.png"));
+    assert!(news_art.dark.path().ends_with("-illustration-dark.png"));
+    assert!(c.news[0].link.is_none());
     // An item about an app that the launcher does not install: no app_id, a link.
     assert_eq!(c.news[1].app_name, "Vigilant Vole");
     assert!(c.news[1].app_id.is_none() && c.news[1].illustration.is_none());
@@ -793,7 +796,16 @@ fn news_title_and_text_must_not_be_empty() {
         ("text", "en"),
         ("text", "nb"),
     ] {
-        for value in ["", "   "] {
+        // Empty, white space, and the characters that draw nothing: Hangul fillers and the blank
+        // braille pattern.
+        for value in [
+            "",
+            "   ",
+            "\u{3164}",
+            "\u{115F}\u{1160}",
+            "\u{FFA0} \u{2800}",
+            "\u{a0}\u{3000}",
+        ] {
             invalid(&format!("news.{part}.{lang}"), |v| {
                 item(v, 1)[part][lang] = json!(value)
             });
@@ -881,4 +893,38 @@ fn news_without_a_valid_time_is_bad_json() {
         })),
         Err(CatalogError::BadJson(_))
     ));
+}
+
+#[test]
+fn news_may_use_the_zero_width_joiner_for_emoji() {
+    // A family and a technologist are emoji sequences joined with U+200D.
+    let ok = parse(&with(|v| {
+        item(v, 0)["title"]["en"] =
+            json!("New \u{1f9d1}\u{200d}\u{1f4bb} and \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}");
+        item(v, 0)["text"]["nb"] = json!("Hei \u{1f3f3}\u{fe0f}\u{200d}\u{1f308}");
+    }));
+    assert!(ok.is_ok(), "{ok:?}");
+    // The other invisible characters stay refused, and so is the joiner in a name that is not news.
+    invalid("news.title.en", |v| {
+        item(v, 0)["title"]["en"] = json!("a\u{200c}b")
+    });
+    invalid("name", |v| app(v)["name"] = json!(" "));
+}
+
+#[test]
+fn news_text_and_app_name_may_not_start_or_end_with_a_space() {
+    for bad in [" a", "a ", "\u{a0}a", "a\u{3000}"] {
+        invalid("news.title.en", |v| item(v, 0)["title"]["en"] = json!(bad));
+        invalid("news.text.nb", |v| item(v, 1)["text"]["nb"] = json!(bad));
+        invalid("news.app_name", |v| item(v, 1)["app_name"] = json!(bad));
+    }
+    assert!(parse(&with(|v| item(v, 0)["title"]["en"] = json!("two  words"))).is_ok());
+}
+
+#[test]
+fn a_news_item_has_an_app_id_or_a_link_not_both() {
+    invalid("news.link", |v| {
+        item(v, 0)["link"] = json!("https://hedgerow.tools/Nimble-Newt/")
+    });
+    invalid("news.link", |v| item(v, 1)["app_id"] = json!("nimble-newt"));
 }
