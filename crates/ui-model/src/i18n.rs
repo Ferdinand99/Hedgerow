@@ -62,6 +62,10 @@ fn catalog(locale: Locale) -> &'static Catalog {
 
 /// The text for `key`. A key that does not exist gives the key itself, which makes a typo
 /// visible on screen and lets a test catch it.
+///
+/// Only call this with keys written in the source code, never with a key that is built from data
+/// (a catalog, a file, the network, user input): every distinct unknown key is leaked once to be
+/// returned as `&'static str`, so a data-derived key leaks memory without a bound.
 pub fn t(locale: Locale, key: &str) -> &'static str {
     match catalog(locale).get(key).copied() {
         Some(value) => value,
