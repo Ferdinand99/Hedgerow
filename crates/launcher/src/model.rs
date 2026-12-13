@@ -1,0 +1,308 @@
+//! What the window knows: the state that the backend sent, how far the installs have come, the
+//! messages to show and the pictures that are ready. The model has no idea how it is drawn.
+//!
+//! The backend's [`Event`]s come in through [`LauncherModel::apply`]; the views read the fields
+//! and send [`Command`]s through the channel of the root view.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui::{App, AppContext as _, Context, Entity, Image, ImageFormat};
+use hedgerow_backend::{
+    AppCard, Command, Event, LauncherState, OpError, OpErrorKind, OpEvent, MAX_IMAGE_BYTES,
+};
+use hedgerow_catalog::AppId;
+use hedgerow_ui_model::{format, message_for, picture_aspect, sniff_picture, Locale, PictureKind};
+use url::Url;
+
+/// How long a message stays before it goes away on its own.
+const TOAST_FOR: Duration = Duration::from_secs(9);
+/// The most messages on screen at once; the oldest goes first.
+const MAX_TOASTS: usize = 3;
+
+/// A message at the bottom of the window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Toast {
+    pub id: u64,
+    pub text: String,
+}
+
+/// A question or a notice that covers the window until it is answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Sheet {
+    /// The app is running and has to be closed by the user first. `retry` is what to send again.
+    CloseApp {
+        id: AppId,
+        name: String,
+        retry: Option<Command>,
+    },
+    /// Asks before an app is removed ("Your data is kept").
+    ConfirmUninstall { id: AppId, name: String },
+}
+
+/// A picture that is ready to be drawn.
+#[derive(Clone)]
+pub struct Picture {
+    pub image: Arc<Image>,
+    /// Width divided by height, when the file says.
+    pub aspect: Option<f32>,
+}
+
+/// When a download started, for the time that is left.
+struct Track {
+    started: Instant,
+}
+
+pub struct LauncherModel {
+    pub locale: Locale,
+    /// `None` until the backend has said anything.
+    pub state: Option<LauncherState>,
+    /// What the installs that are running have done so far.
+    pub progress: HashMap<AppId, OpEvent>,
+    /// Apps that are being removed.
+    pub uninstalling: HashSet<AppId>,
+    pub toasts: Vec<Toast>,
+    pub sheet: Option<Sheet>,
+    /// A catalog check that the user asked for and that has not been answered yet.
+    pub refreshing: bool,
+    pictures: HashMap<Url, Picture>,
+    tracks: HashMap<AppId, Track>,
+    /// The install or uninstall that was asked for last, by app, to be sent again after the user
+    /// has closed the app.
+    last_command: HashMap<AppId, Command>,
+    next_toast: u64,
+}
+
+impl LauncherModel {
+    pub fn new(locale: Locale) -> LauncherModel {
+        LauncherModel {
+            locale,
+            state: None,
+            progress: HashMap::new(),
+            uninstalling: HashSet::new(),
+            toasts: Vec::new(),
+            sheet: None,
+            refreshing: false,
+            pictures: HashMap::new(),
+            tracks: HashMap::new(),
+            last_command: HashMap::new(),
+            next_toast: 0,
+        }
+    }
+
+    /// Takes the events of the backend as they come, for as long as the backend lives.
+    pub fn pump(
+        model: &Entity<LauncherModel>,
+        events: async_channel::Receiver<Event>,
+        cx: &mut App,
+    ) {
+        let model = model.downgrade();
+        cx.spawn(async move |cx| {
+            while let Ok(event) = events.recv().await {
+                let alive = model.update(cx, |model, cx| model.apply(event, cx));
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// The card of an app.
+    pub fn card(&self, id: &AppId) -> Option<&AppCard> {
+        self.state
+            .as_ref()
+            .and_then(|s| s.apps.iter().find(|c| &c.entry.id == id))
+    }
+
+    fn app_name(&self, id: &AppId) -> String {
+        self.card(id)
+            .map(|c| c.entry.name.clone())
+            .unwrap_or_else(|| id.to_string())
+    }
+
+    /// How far the download of an app has come, from 0 to 1 (read by the tests).
+    #[cfg(test)]
+    pub fn progress_fraction(&self, id: &str) -> Option<f32> {
+        match self.progress.iter().find(|(k, _)| k.as_str() == id)?.1 {
+            OpEvent::Downloading { received, total } => format::fraction(*received, *total),
+            _ => None,
+        }
+    }
+
+    /// The time that is left of a download, once it has gone on long enough to say.
+    pub fn time_left(&self, id: &AppId) -> Option<Duration> {
+        let track = self.tracks.get(id)?;
+        match self.progress.get(id)? {
+            OpEvent::Downloading { received, total } => {
+                format::eta(*received, *total, track.started.elapsed())
+            }
+            _ => None,
+        }
+    }
+
+    /// The install that the bar at the bottom shows: the first by name when there are several.
+    pub fn active_download(&self) -> Option<(&AppId, &OpEvent)> {
+        self.progress.iter().min_by(|a, b| a.0.cmp(b.0))
+    }
+
+    /// The apps that are being installed or removed now.
+    pub fn busy_apps(&self) -> HashSet<AppId> {
+        self.progress
+            .keys()
+            .chain(self.uninstalling.iter())
+            .cloned()
+            .collect()
+    }
+
+    pub fn picture(&self, url: &Url) -> Option<&Picture> {
+        self.pictures.get(url)
+    }
+
+    /// Notes that a command is about to be sent, so that the window shows what it will cause.
+    pub fn sent(&mut self, command: &Command, cx: &mut Context<Self>) {
+        match command {
+            Command::Install(id) => {
+                self.last_command.insert(id.clone(), command.clone());
+                // Shown at once, before the first word from the backend.
+                self.progress
+                    .entry(id.clone())
+                    .or_insert(OpEvent::Downloading {
+                        received: 0,
+                        total: None,
+                    });
+                self.tracks.entry(id.clone()).or_insert_with(|| Track {
+                    started: Instant::now(),
+                });
+            }
+            Command::Uninstall(id) => {
+                self.last_command.insert(id.clone(), command.clone());
+                self.uninstalling.insert(id.clone());
+            }
+            Command::Refresh => self.refreshing = true,
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    pub fn dismiss_toast(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.toasts.retain(|t| t.id != id);
+        cx.notify();
+    }
+
+    pub fn push_toast(&mut self, text: String, cx: &mut Context<Self>) {
+        let id = self.next_toast;
+        self.next_toast += 1;
+        self.toasts.push(Toast { id, text });
+        while self.toasts.len() > MAX_TOASTS {
+            self.toasts.remove(0);
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TOAST_FOR).await;
+            this.update(cx, |this, cx| this.dismiss_toast(id, cx)).ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// One event of the backend.
+    pub fn apply(&mut self, event: Event, cx: &mut Context<Self>) {
+        match event {
+            Event::State(state) => {
+                self.state = Some(state);
+                self.refreshing = false;
+            }
+            Event::Progress { id, ev } => {
+                self.tracks.entry(id.clone()).or_insert_with(|| Track {
+                    started: Instant::now(),
+                });
+                self.progress.insert(id, ev);
+            }
+            Event::Done { id } => self.finish(&id),
+            Event::Failed { id, err } => self.failed(id, err, cx),
+            Event::ImageReady { url, path } => self.load_picture(url, path, cx),
+        }
+        cx.notify();
+    }
+
+    fn finish(&mut self, id: &AppId) {
+        self.progress.remove(id);
+        self.uninstalling.remove(id);
+        self.tracks.remove(id);
+        self.last_command.remove(id);
+    }
+
+    fn failed(&mut self, id: Option<AppId>, err: OpError, cx: &mut Context<Self>) {
+        // The detail is for whoever reads the log; the user gets the message of the kind.
+        eprintln!("hedgerow: {err}");
+        self.refreshing = false;
+        let name = id.as_ref().map(|id| self.app_name(id)).unwrap_or_default();
+        if let Some(id) = &id {
+            self.progress.remove(id);
+            self.uninstalling.remove(id);
+            self.tracks.remove(id);
+        }
+        match (err.kind, id) {
+            (OpErrorKind::AppRunning, Some(id)) => {
+                let retry = self.last_command.remove(&id);
+                self.sheet = Some(Sheet::CloseApp { id, name, retry });
+            }
+            // The user stopped it themselves.
+            (OpErrorKind::Cancelled, _) => {}
+            // The banner says that the catalog could not be fetched.
+            (OpErrorKind::Offline, None) => {}
+            (_, id) => {
+                if let Some(id) = &id {
+                    self.last_command.remove(id);
+                }
+                let text = message_for(&err, &name, self.locale);
+                self.push_toast(text, cx);
+            }
+        }
+    }
+
+    fn load_picture(&mut self, url: Url, path: PathBuf, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_spawn(async move { read_picture(&path) })
+                .await;
+            if let Some(picture) = loaded {
+                this.update(cx, |this, cx| {
+                    this.pictures.insert(url, picture);
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+}
+
+/// Reads a picture of the cache. Only a PNG or an SVG that refers to nothing outside itself is
+/// kept; the file may not be larger than what the cache keeps.
+pub fn read_picture(path: &Path) -> Option<Picture> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_IMAGE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return None;
+    }
+    picture_from_bytes(bytes)
+}
+
+pub fn picture_from_bytes(bytes: Vec<u8>) -> Option<Picture> {
+    let format = match sniff_picture(&bytes)? {
+        PictureKind::Png => ImageFormat::Png,
+        PictureKind::Svg => ImageFormat::Svg,
+    };
+    let aspect = picture_aspect(&bytes);
+    Some(Picture {
+        image: Arc::new(Image::from_bytes(format, bytes)),
+        aspect,
+    })
+}

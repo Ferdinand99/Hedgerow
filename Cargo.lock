@@ -2393,11 +2393,21 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 name = "hedgerow"
 version = "0.0.0"
 dependencies = [
+ "async-channel",
  "gpui",
  "gpui_platform",
+ "hedgerow-backend",
+ "hedgerow-catalog",
+ "hedgerow-core",
  "hedgerow-ui-model",
  "image",
+ "jiff 1.1.1",
+ "objc2-app-kit 0.3.2",
+ "semver",
+ "serde_json",
  "sys-locale",
+ "url",
+ "windows 0.62.2",
  "winresource",
 ]
 
@@ -2510,7 +2520,13 @@ dependencies = [
 name = "hedgerow-ui-model"
 version = "0.0.0"
 dependencies = [
+ "hedgerow-backend",
+ "hedgerow-catalog",
+ "hedgerow-core",
+ "jiff 1.1.1",
+ "semver",
  "serde_json",
+ "url",
 ]
 
 [[package]]

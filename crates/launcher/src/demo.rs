@@ -1,0 +1,601 @@
+//! Demo mode: a fake backend with scenarios, to look at the window (and photograph it in CI)
+//! without a network, a catalog or installed apps. `HEDGEROW_DEMO=<scenario>` picks one:
+//!
+//! - `catalog`: a library with an app that has an update, news from the family, other apps
+//! - `installing`: an update downloading at 62 %, with the bar at the bottom
+//! - `carousel`: eight news slides
+//! - `empty`: nothing installed and no news (the welcome banner)
+//! - `expired`, `clock`, `offline`: the three banners about the catalog
+//! - `running`: the sheet that asks the user to close an app that runs
+//! - `uninstall`: the question before an app is removed
+//! - `error`: a message after a failed install
+//!
+//! `HEDGEROW_DEMO_PAGE` (`home`, `apps`, `updates`, `settings`, `app:<id>`) and
+//! `HEDGEROW_DEMO_VIEW` (`grid`, `list`) choose what is shown. Debug builds only; the program
+//! refuses to be built in release with this feature.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use hedgerow_backend::{
+    AppCard, BackendHandle, CatalogInfo, CatalogSource, Command, Event, LauncherState, OpError,
+    OpErrorKind, OpEvent, HEDGEROW_ILLUSTRATION_URL,
+};
+use hedgerow_catalog::{AppEntry, Freshness, NewsItem};
+use hedgerow_core::{app_view, InstallKind, Installation, Managed, Offer, Target};
+use semver::Version;
+use serde_json::json;
+use url::Url;
+
+/// What the demo asks of the window besides the backend.
+pub struct DemoRequest {
+    pub scenario: String,
+    pub page: Option<String>,
+    pub list_view: bool,
+}
+
+/// The scenario asked for in the environment, if the demo is on.
+pub fn requested() -> Option<DemoRequest> {
+    let scenario = std::env::var("HEDGEROW_DEMO")
+        .ok()
+        .filter(|s| !s.is_empty())?;
+    let scenario = if scenario == "downloading" {
+        "installing".to_string()
+    } else {
+        scenario
+    };
+    Some(DemoRequest {
+        scenario,
+        page: std::env::var("HEDGEROW_DEMO_PAGE")
+            .ok()
+            .filter(|s| !s.is_empty()),
+        list_view: std::env::var("HEDGEROW_DEMO_VIEW").as_deref() == Ok("list"),
+    })
+}
+
+fn version(text: &str) -> Version {
+    text.parse().expect("a version in the demo")
+}
+
+// ---- the pictures ----------------------------------------------------------------------------
+
+fn icon_svg(from: &str, to: &str, glyph: &str) -> String {
+    format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="{from}"/><stop offset="1" stop-color="{to}"/></linearGradient></defs><rect width="96" height="96" rx="22" fill="url(#g)"/><path d="{glyph}" stroke="#ffffff" stroke-width="7" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>"##
+    )
+}
+
+fn screenshot_svg(dark: bool, accent: &str) -> String {
+    let (bg, bar, side, line, text) = if dark {
+        ("#1b1b1f", "#26262b", "#202025", "#34343b", "#8e8e96")
+    } else {
+        ("#ffffff", "#ececf0", "#f4f4f7", "#dcdce2", "#9a9aa3")
+    };
+    let mut lines = String::new();
+    for i in 0..12 {
+        let width = 380 + (i * 97) % 420;
+        lines.push_str(&format!(
+            r#"<rect x="330" y="{}" width="{width}" height="12" rx="6" fill="{text}" opacity="0.55"/>"#,
+            150 + i * 38
+        ));
+    }
+    format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 800"><rect width="1280" height="800" fill="{bg}"/><rect width="1280" height="56" fill="{bar}"/><circle cx="28" cy="28" r="7" fill="#ff5f57"/><circle cx="52" cy="28" r="7" fill="#febc2e"/><circle cx="76" cy="28" r="7" fill="#28c840"/><rect x="0" y="56" width="280" height="744" fill="{side}"/><rect x="0" y="56" width="280" height="1" fill="{line}"/><rect x="24" y="92" width="150" height="14" rx="7" fill="{accent}"/><rect x="24" y="132" width="200" height="12" rx="6" fill="{text}" opacity="0.5"/><rect x="24" y="168" width="170" height="12" rx="6" fill="{text}" opacity="0.5"/><rect x="24" y="204" width="210" height="12" rx="6" fill="{text}" opacity="0.5"/><rect x="330" y="92" width="260" height="22" rx="8" fill="{accent}" opacity="0.85"/>{lines}</svg>"##
+    )
+}
+
+/// A drawing in dark green strokes, for the paper of the news banner.
+fn illustration_svg(variant: u32) -> String {
+    let leaf = |x: f32, y: f32, r: f32| {
+        format!(
+            r##"<path d="M{x} {y} q{a} -{b} {c} -{d} q-{e} {f} -{c} {d}z" fill="none" stroke="#2f5f35" stroke-width="3" stroke-linejoin="round"/>"##,
+            a = r * 0.6,
+            b = r * 0.2,
+            c = r,
+            d = r * 0.5,
+            e = r * 0.1,
+            f = r * 0.35,
+        )
+    };
+    let mut leaves = String::new();
+    for i in 0..9 {
+        let x = 70.0 + i as f32 * 44.0;
+        let y = 250.0 - ((i + variant) % 4) as f32 * 18.0;
+        leaves.push_str(&leaf(x, y, 30.0 + (i % 3) as f32 * 6.0));
+    }
+    format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 320"><path d="M20 290 C 120 250, 200 300, 300 262 S 440 280, 460 270" fill="none" stroke="#2f5f35" stroke-width="3" stroke-linecap="round"/><path d="M40 270 C 60 200, 110 150, 170 150 C 230 150, 250 110, 300 120 C 360 130, 380 190, 430 200" fill="none" stroke="#2f5f35" stroke-width="3" stroke-linecap="round"/>{leaves}<circle cx="{cx}" cy="96" r="22" fill="none" stroke="#2f5f35" stroke-width="3"/><path d="M{bx} 96 l24 -6 l-8 14z" fill="none" stroke="#2f5f35" stroke-width="3" stroke-linejoin="round"/></svg>"##,
+        cx = 200 + variant * 12,
+        bx = 222 + variant * 12,
+    )
+}
+
+/// Writes the pictures of the demo and tells the window about them.
+fn send_pictures(dir: &Path, events: &async_channel::Sender<Event>, apps: &[Demo]) {
+    let _ = std::fs::create_dir_all(dir);
+    let put = |url: &str, svg: String, name: &str| {
+        let path: PathBuf = dir.join(name);
+        if std::fs::write(&path, svg).is_ok() {
+            if let Ok(url) = Url::parse(url) {
+                let _ = events.try_send(Event::ImageReady { url, path });
+            }
+        }
+    };
+    for app in apps {
+        put(
+            &app.icon_url(),
+            icon_svg(app.from, app.to, app.glyph),
+            &format!("{}-icon.svg", app.id),
+        );
+        put(
+            &app.shot_url(false),
+            screenshot_svg(false, app.from),
+            &format!("{}-light.svg", app.id),
+        );
+        put(
+            &app.shot_url(true),
+            screenshot_svg(true, app.to),
+            &format!("{}-dark.svg", app.id),
+        );
+    }
+    for variant in 0..8u32 {
+        put(
+            &format!("https://hedgerow.tools/assets/demo/news-{variant}.svg"),
+            illustration_svg(variant),
+            &format!("news-{variant}.svg"),
+        );
+    }
+    put(HEDGEROW_ILLUSTRATION_URL, illustration_svg(3), "hedge.svg");
+}
+
+// ---- the apps --------------------------------------------------------------------------------
+
+struct Demo {
+    id: &'static str,
+    name: &'static str,
+    summary: (&'static str, &'static str),
+    description: (&'static str, &'static str),
+    from: &'static str,
+    to: &'static str,
+    glyph: &'static str,
+    /// The system the app has a build for: `win`, `mac` or `both`.
+    builds: &'static str,
+    /// What is installed, and who looks after it.
+    installed: Option<(&'static str, Managed)>,
+    latest: &'static str,
+}
+
+impl Demo {
+    fn icon_url(&self) -> String {
+        format!("https://hedgerow.tools/assets/demo/{}-icon.svg", self.id)
+    }
+
+    fn shot_url(&self, dark: bool) -> String {
+        format!(
+            "https://hedgerow.tools/assets/demo/{}-{}.svg",
+            self.id,
+            if dark { "dark" } else { "light" }
+        )
+    }
+
+    fn entry(&self) -> AppEntry {
+        let mut platforms = serde_json::Map::new();
+        if self.builds != "mac" {
+            platforms.insert(
+                "windows_x86_64".into(),
+                json!({"display_name": self.name, "exe_name": format!("{}.exe", self.id)}),
+            );
+        }
+        if self.builds != "win" {
+            platforms.insert(
+                "darwin_universal".into(),
+                json!({"bundle_id": format!("net.example.{}", self.id), "app_name": format!("{}.app", self.name)}),
+            );
+        }
+        serde_json::from_value(json!({
+            "id": self.id,
+            "name": self.name,
+            "summary": {"en": self.summary.0, "nb": self.summary.1},
+            "description": {"en": self.description.0, "nb": self.description.1},
+            "icon_url": self.icon_url(),
+            "screenshots": [
+                {"url": self.shot_url(false), "alt": {"en": format!("{} in the light theme", self.name), "nb": format!("{} i lyst tema", self.name)}, "theme": "light"},
+                {"url": self.shot_url(true), "alt": {"en": format!("{} in the dark theme", self.name), "nb": format!("{} i mørkt tema", self.name)}, "theme": "dark"}
+            ],
+            "homepage": format!("https://hedgerow.tools/{}/", self.id),
+            "latest_json_url": "https://github.com/Ferdinand99/Nimble-Newt/releases/latest/download/latest.json",
+            "update_pubkey": "demo",
+            "latest_version": self.latest,
+            "min_version": "0.1.0",
+            "min_launcher_version": "0.0.0",
+            "platforms": platforms,
+            "license": "free"
+        }))
+        .expect("a demo app entry")
+    }
+}
+
+const APPS: &[Demo] = &[
+    Demo {
+        id: "nimble-newt",
+        name: "Nimble Newt",
+        summary: (
+            "A fast, modern text editor with the simplicity of Notepad++.",
+            "En rask, moderne tekstredigerer med enkelheten til Notepad++.",
+        ),
+        description: (
+            "Nimble Newt opens instantly, remembers your tabs and keeps out of the way. Compare a tab with the saved version and follow the editorconfig of the project.",
+            "Nimble Newt åpner umiddelbart, husker fanene dine og holder seg unna. Sammenlign en fane med den lagrede versjonen og følg .editorconfig i prosjektet.",
+        ),
+        from: "#3f7d45",
+        to: "#8cc084",
+        glyph: "M28 66 L28 30 L68 66 L68 30",
+        builds: "both",
+        installed: Some(("0.5.0", Managed::ByLauncher)),
+        latest: "0.5.0",
+    },
+    Demo {
+        id: "patient-partridge",
+        name: "Patient Partridge",
+        summary: (
+            "A calm PDF reader with annotations.",
+            "En rolig PDF-leser med merknader.",
+        ),
+        description: (
+            "Read, highlight and comment on PDF files without a subscription, an account or anything leaving your computer.",
+            "Les, marker og kommenter PDF-filer uten abonnement, konto eller noe som forlater maskinen din.",
+        ),
+        from: "#b4642a",
+        to: "#e0a35c",
+        glyph: "M34 68 L34 28 L56 28 Q70 28 70 42 Q70 56 56 56 L34 56",
+        builds: "both",
+        installed: Some(("0.3.2", Managed::ByLauncher)),
+        latest: "0.4.0",
+    },
+    Demo {
+        id: "vigilant-vole",
+        name: "Vigilant Vole",
+        summary: (
+            "Uptime monitoring that you host yourself.",
+            "Oppetidsovervåking som du driver selv.",
+        ),
+        description: (
+            "Watches your sites and services and tells you when something is down.",
+            "Passer på nettsteder og tjenester og sier fra når noe er nede.",
+        ),
+        from: "#35607f",
+        to: "#7fb0d4",
+        glyph: "M24 52 L38 52 L46 32 L58 70 L66 52 L74 52",
+        builds: "both",
+        installed: None,
+        latest: "0.19.0",
+    },
+    Demo {
+        id: "wise-wren",
+        name: "Wise Wren",
+        summary: (
+            "Keeps the containers on your server up to date.",
+            "Holder containerne på serveren din oppdatert.",
+        ),
+        description: (
+            "Shows which containers have a new image and updates them when you say so.",
+            "Viser hvilke containere som har nytt bilde og oppdaterer dem når du sier fra.",
+        ),
+        from: "#6b4f8a",
+        to: "#b49ad0",
+        glyph: "M30 36 L42 66 L48 46 L54 66 L66 36",
+        builds: "both",
+        installed: Some(("1.2.0", Managed::ByApp)),
+        latest: "1.2.0",
+    },
+    Demo {
+        id: "mac-only-demo",
+        name: "Keen Kestrel",
+        summary: (
+            "Errors and analytics, without the tracking.",
+            "Feil og statistikk, uten sporing.",
+        ),
+        description: (
+            "Collects the errors of your apps and counts visits without cookies.",
+            "Samler feilene i appene dine og teller besøk uten informasjonskapsler.",
+        ),
+        from: "#8a3f3f",
+        to: "#d98b8b",
+        glyph: "M28 62 L48 32 L68 62 M38 52 L58 52",
+        // Has a build for the system that the screenshot job does not run on.
+        builds: "other",
+        installed: None,
+        latest: "0.2.0",
+    },
+];
+
+/// The target the demo pretends to run on; the same as the real one when there is one.
+fn target() -> Option<Target> {
+    hedgerow_core::current_target().or(Some(Target::WindowsX64))
+}
+
+fn app_cards(target: Option<Target>, fresh: Freshness, scenario: &str) -> Vec<AppCard> {
+    let launcher = version("1.0.0");
+    APPS.iter()
+        .map(|demo| {
+            // "other": a build for the system that this is not.
+            let mut entry = demo.entry();
+            if demo.builds == "other" {
+                let (keep_windows, keep_mac) = match target {
+                    Some(Target::MacUniversal) => (true, false),
+                    _ => (false, true),
+                };
+                let mut shown = serde_json::to_value(&entry).expect("an entry as JSON");
+                let platforms = shown["platforms"].as_object_mut().expect("platforms");
+                platforms.clear();
+                if keep_windows {
+                    platforms.insert(
+                        "windows_x86_64".into(),
+                        json!({"display_name": demo.name, "exe_name": "x.exe"}),
+                    );
+                }
+                if keep_mac {
+                    platforms.insert(
+                        "darwin_universal".into(),
+                        json!({"bundle_id": "net.example.x", "app_name": "X.app"}),
+                    );
+                }
+                entry = serde_json::from_value(shown).expect("an entry");
+            }
+            let installed = match (scenario, demo.installed) {
+                ("empty", _) => None,
+                (_, installed) => installed,
+            };
+            let inst = installed.map(|(v, managed)| Installation {
+                kind: if managed == Managed::ByApp {
+                    InstallKind::Msi
+                } else {
+                    InstallKind::NsisUser
+                },
+                managed,
+                version: Some(version(v)),
+                location: PathBuf::from("C:/Apps"),
+            });
+            let offer = Some(Ok(Offer::Available(version(demo.latest))));
+            let view = app_view(
+                &entry,
+                target,
+                inst.as_ref(),
+                offer.as_ref(),
+                fresh,
+                &launcher,
+            );
+            AppCard {
+                entry,
+                view,
+                icon: None,
+            }
+        })
+        .collect()
+}
+
+/// One news item of the demo: id, app name, app id, title (en, nb) and text (en, nb).
+type NewsRow = (
+    &'static str,
+    &'static str,
+    Option<&'static str>,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+);
+
+fn news(scenario: &str) -> Vec<NewsItem> {
+    let items: &[NewsRow] = &[
+        (
+            "pp-annotations",
+            "Patient Partridge",
+            Some("patient-partridge"),
+            "Annotations in Patient Partridge",
+            "Merknader i Patient Partridge",
+            "Highlight text and add comments to PDF files.",
+            "Marker tekst og legg til kommentarer i PDF-filer.",
+        ),
+        (
+            "vv-menu",
+            "Vigilant Vole",
+            None,
+            "A new side menu in Vigilant Vole",
+            "Ny sidemeny i Vigilant Vole",
+            "Pages in the style of the other Hedgerow apps.",
+            "Sider i samme stil som de andre Hedgerow-appene.",
+        ),
+        (
+            "ff-share",
+            "Faithful Ferret",
+            None,
+            "Share single items in Faithful Ferret",
+            "Del enkeltoppføringer i Faithful Ferret",
+            "Share one item between accounts without sharing the vault.",
+            "Del én oppføring mellom kontoer uten å dele hvelvet.",
+        ),
+        (
+            "kk-reports",
+            "Keen Kestrel",
+            None,
+            "Weekly reports in Keen Kestrel",
+            "Ukerapporter i Keen Kestrel",
+            "A short summary of errors and visits every Monday.",
+            "En kort oppsummering av feil og besøk hver mandag.",
+        ),
+        (
+            "ww-batch",
+            "Wise Wren",
+            None,
+            "Update many containers at once",
+            "Oppdater mange containere samtidig",
+            "Pick the containers and update them in one go.",
+            "Velg containerne og oppdater dem i ett grep.",
+        ),
+        (
+            "pf-timer",
+            "Punctual Puffin",
+            None,
+            "A timer that follows you",
+            "En timer som følger deg",
+            "Start the timer on one computer and stop it on another.",
+            "Start timeren på én maskin og stopp den på en annen.",
+        ),
+        (
+            "mm-start",
+            "Mindful Magpie",
+            None,
+            "Your start page, your way",
+            "Startsiden din, på din måte",
+            "Arrange the links and widgets you use every day.",
+            "Ordne lenkene og widgetene du bruker hver dag.",
+        ),
+        (
+            "pp-pigeon",
+            "Postal Pigeon",
+            None,
+            "Notifications for all apps",
+            "Varsler for alle appene",
+            "One relay for the notifications of every Hedgerow app.",
+            "Ett relé for varslene fra alle Hedgerow-appene.",
+        ),
+    ];
+    let count = match scenario {
+        "empty" => 0,
+        "carousel" => items.len(),
+        _ => 3,
+    };
+    items
+        .iter()
+        .take(count)
+        .enumerate()
+        .map(
+            |(i, (id, app, app_id, title_en, title_nb, text_en, text_nb))| {
+                let mut item = json!({
+                    "id": id,
+                    "app_name": app,
+                    "title": {"en": title_en, "nb": title_nb},
+                    "text": {"en": text_en, "nb": text_nb},
+                    "published_at": format!("2026-12-{:02}T10:00:00Z", 12 - i),
+                    "illustration": {
+                        "light": format!("https://hedgerow.tools/assets/demo/news-{i}.svg"),
+                        "dark": format!("https://hedgerow.tools/assets/demo/news-{i}.svg")
+                    }
+                });
+                match app_id {
+                    Some(app_id) => item["app_id"] = json!(app_id),
+                    None => item["link"] = json!(format!("https://hedgerow.tools/{id}/")),
+                }
+                serde_json::from_value(item).expect("a demo news item")
+            },
+        )
+        .collect()
+}
+
+fn state(scenario: &str) -> LauncherState {
+    let target = target();
+    let (freshness, source, last_error) = match scenario {
+        "expired" => (
+            Freshness::Expired,
+            CatalogSource::Cache,
+            Some(OpErrorKind::Offline),
+        ),
+        "clock" => (Freshness::ClockSuspect, CatalogSource::Network, None),
+        "offline" => (
+            Freshness::Fresh,
+            CatalogSource::Cache,
+            Some(OpErrorKind::Offline),
+        ),
+        _ => (Freshness::Fresh, CatalogSource::Network, None),
+    };
+    let mut apps = app_cards(target, freshness, scenario);
+    // The list of installed apps does not carry the picture paths here: the window gets them
+    // by `ImageReady`.
+    for card in &mut apps {
+        card.icon = None;
+    }
+    LauncherState {
+        catalog: Some(CatalogInfo {
+            seq: 42,
+            generated_at: "2026-12-13T04:17:00Z".parse().expect("a time"),
+            expires_at: "2027-01-11T04:17:00Z".parse().expect("a time"),
+            freshness,
+            source,
+            last_error,
+        }),
+        apps,
+        target,
+        launcher_version: version("1.0.0"),
+        news: news(scenario),
+    }
+}
+
+/// Starts the fake backend of a scenario. It answers a few commands the way the real one does
+/// (an install runs through its steps, the rest is ignored).
+pub fn start(scenario: &str) -> BackendHandle {
+    let (commands, command_rx) = async_channel::unbounded::<Command>();
+    let (event_tx, events) = async_channel::unbounded::<Event>();
+    let scenario = scenario.to_string();
+    std::thread::Builder::new()
+        .name("hedgerow-demo".into())
+        .spawn(move || {
+            let dir = std::env::temp_dir().join(format!("hedgerow-demo-{}", std::process::id()));
+            let _ = event_tx.try_send(Event::State(state(&scenario)));
+            send_pictures(&dir, &event_tx, APPS);
+            let pp = hedgerow_catalog::AppId::new("patient-partridge").expect("an id");
+            let nn = hedgerow_catalog::AppId::new("nimble-newt").expect("an id");
+            match scenario.as_str() {
+                "installing" => {
+                    let _ = event_tx.try_send(Event::Progress {
+                        id: pp.clone(),
+                        ev: OpEvent::Downloading {
+                            received: 18 * 1024 * 1024,
+                            total: Some(29 * 1024 * 1024),
+                        },
+                    });
+                }
+                "running" => {
+                    let _ = event_tx.try_send(Event::Failed {
+                        id: Some(nn),
+                        err: OpError::new(OpErrorKind::AppRunning, "demo"),
+                    });
+                }
+                "error" => {
+                    let _ = event_tx.try_send(Event::Failed {
+                        id: Some(pp),
+                        err: OpError::new(OpErrorKind::SignatureInvalid, "demo"),
+                    });
+                }
+                _ => {}
+            }
+            // The commands of the window: an install walks through its steps, nothing else
+            // changes the demo.
+            while let Ok(command) = command_rx.recv_blocking() {
+                if let Command::Install(id) = command {
+                    for step in 1..=10u64 {
+                        let _ = event_tx.try_send(Event::Progress {
+                            id: id.clone(),
+                            ev: OpEvent::Downloading {
+                                received: step * 3 * 1024 * 1024,
+                                total: Some(30 * 1024 * 1024),
+                            },
+                        });
+                        std::thread::sleep(Duration::from_millis(400));
+                    }
+                    let _ = event_tx.try_send(Event::Progress {
+                        id: id.clone(),
+                        ev: OpEvent::Verifying,
+                    });
+                    std::thread::sleep(Duration::from_millis(800));
+                    let _ = event_tx.try_send(Event::Progress {
+                        id: id.clone(),
+                        ev: OpEvent::Installing,
+                    });
+                    std::thread::sleep(Duration::from_millis(800));
+                    let _ = event_tx.try_send(Event::Done { id });
+                }
+            }
+        })
+        .expect("the thread of the demo");
+    BackendHandle { commands, events }
+}

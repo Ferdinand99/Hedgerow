@@ -308,3 +308,44 @@ jobs:
             out/*.dmg
           if-no-files-found: error
           retention-days: 7
+
+  # The window as the user sees it, in every state that matters, on both systems and in both
+  # themes. The program is built with the `demo` feature (a fake backend with scenarios, debug
+  # builds only) and photographs itself in each scenario (scripts/demo-screenshots.sh). The
+  # pictures are uploaded as an artifact; this job fails when a picture can not be made.
+  demo-screenshots:
+    name: Demo screenshots (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows
+            os: windows-latest
+          - name: macos
+            os: macos-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: demo-${{ matrix.name }}
+      - name: Build the window with the demo
+        run: cargo build --locked -p hedgerow --features smoke,demo
+      - name: Photograph the scenarios
+        timeout-minutes: 25
+        run: scripts/demo-screenshots.sh "${{ github.workspace }}/demo-screenshots"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ !cancelled() }}
+        with:
+          name: demo-screenshots-${{ matrix.name }}
+          path: demo-screenshots/*
+          if-no-files-found: error
+          retention-days: 14

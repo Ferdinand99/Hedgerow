@@ -2,7 +2,16 @@
 // Release builds on Windows are GUI programs: no console window next to the launcher.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+// The fake backend must never be in a program that is shipped.
+#[cfg(all(feature = "demo", not(debug_assertions)))]
+compile_error!("the demo feature must never be in a release build");
+
+mod actions;
 mod assets;
+#[cfg(feature = "demo")]
+mod demo;
+mod model;
+mod motion;
 #[cfg(feature = "smoke")]
 mod smoke;
 mod theme;
@@ -12,35 +21,114 @@ use gpui::{
     point, prelude::*, px, size, App, AsyncApp, Bounds, TitlebarOptions, WindowBounds,
     WindowHandle, WindowOptions,
 };
+use hedgerow_backend::{
+    acquire_instance_lock, default_data_dir, spawn_backend, AppDeps, BackendHandle, Command, Event,
+    OpError, OpErrorKind,
+};
 use hedgerow_ui_model::{match_locale, t, Locale};
 
+use crate::model::LauncherModel;
 use crate::ui::root::RootView;
 
 /// The window's size at the start, and the smallest size the user can make it.
-const WINDOW_SIZE: (f32, f32) = (1000.0, 700.0);
-const WINDOW_MIN_SIZE: (f32, f32) = (720.0, 480.0);
+const WINDOW_SIZE: (f32, f32) = (1180.0, 780.0);
+const WINDOW_MIN_SIZE: (f32, f32) = (760.0, 520.0);
+/// The size that the pictures of the demo are taken in (the size of the design sketches).
+#[cfg(feature = "demo")]
+const DEMO_SIZE: (f32, f32) = (1280.0, 800.0);
 
 fn main() {
     let locale = system_locale();
+    // The lock comes before anything else: a second launcher must not touch the data folder.
+    let backend = start_backend();
+    let (backend, startup_error) = match backend {
+        Started::Running(handle) => (handle, None),
+        Started::AlreadyRunning => {
+            eprintln!("hedgerow: another Hedgerow is already running");
+            return;
+        }
+        Started::Failed(err) => {
+            eprintln!("hedgerow: {err}");
+            // The window opens anyway and says what is wrong; nothing is installed.
+            let (commands, _closed) = async_channel::unbounded::<Command>();
+            let (events_tx, events) = async_channel::unbounded();
+            let _ = events_tx.try_send(Event::Failed {
+                id: None,
+                err: err.clone(),
+            });
+            (BackendHandle { commands, events }, Some(err))
+        }
+    };
+    let _ = startup_error;
     gpui_platform::application()
         .with_assets(assets::Assets)
-        .run(move |cx: &mut App| start(locale, cx));
+        .run(move |cx: &mut App| start(locale, backend, cx));
 }
 
 /// Norwegian when the system language is Norwegian, else English.
 fn system_locale() -> Locale {
+    // The demo can be shown in either language (for the screenshots).
+    #[cfg(feature = "demo")]
+    if let Ok(tag) = std::env::var("HEDGEROW_DEMO_LANG") {
+        return match_locale(&tag);
+    }
     sys_locale::get_locale()
         .map(|tag| match_locale(&tag))
         .unwrap_or(Locale::En)
 }
 
+enum Started {
+    Running(BackendHandle),
+    /// The lock of another launcher is held.
+    AlreadyRunning,
+    Failed(OpError),
+}
+
+/// Takes the lock of the instance, then starts the backend. In demo mode the backend is a fake
+/// one and there is no lock.
+fn start_backend() -> Started {
+    #[cfg(feature = "demo")]
+    if let Some(request) = demo::requested() {
+        return Started::Running(demo::start(&request.scenario));
+    }
+    // The smoke test photographs the window as it is at the start, with no network and no files
+    // of the user: a backend that says nothing.
+    #[cfg(feature = "smoke")]
+    if smoke::requested().is_some() {
+        let (commands, _commands_end) = async_channel::unbounded();
+        let (_events_end, events) = async_channel::unbounded();
+        return Started::Running(BackendHandle { commands, events });
+    }
+    let Some(data_dir) = default_data_dir() else {
+        return Started::Failed(OpError::new(
+            OpErrorKind::NotAvailable,
+            "this system has no folder for the files of the launcher",
+        ));
+    };
+    let lock = match acquire_instance_lock(&data_dir) {
+        Ok(lock) => lock,
+        Err(e) if e.kind == OpErrorKind::Busy => return Started::AlreadyRunning,
+        Err(e) => return Started::Failed(e),
+    };
+    match AppDeps::production(data_dir, lock) {
+        Ok(deps) => Started::Running(spawn_backend(deps)),
+        Err(e) => Started::Failed(e),
+    }
+}
+
 fn window_options(locale: Locale, cx: &mut App) -> WindowOptions {
-    let bounds = Bounds::centered(None, size(px(WINDOW_SIZE.0), px(WINDOW_SIZE.1)), cx);
+    #[allow(unused_mut)]
+    let mut dimensions = WINDOW_SIZE;
+    #[cfg(feature = "demo")]
+    if demo::requested().is_some() {
+        dimensions = DEMO_SIZE;
+    }
+    let bounds = Bounds::centered(None, size(px(dimensions.0), px(dimensions.1)), cx);
     // macOS: the content reaches up under a transparent title bar and the traffic lights sit
     // inside it. Windows keeps its normal title bar.
     let on_mac = cfg!(target_os = "macos");
     let traffic_lights = if on_mac {
-        Some(point(px(16.0), px(16.0)))
+        Some(point(px(16.0), px(18.0)))
     } else {
         None
     };
@@ -56,8 +144,11 @@ fn window_options(locale: Locale, cx: &mut App) -> WindowOptions {
     }
 }
 
-fn start(locale: Locale, cx: &mut App) {
+fn start(locale: Locale, backend: BackendHandle, cx: &mut App) {
     assets::load_fonts(cx);
+    actions::bind_keys(cx);
+    // gpui does not ask the system for less movement; the launcher does.
+    cx.set_reduce_motion(motion::os_reduces_motion());
 
     // The program ends with its last window (macOS would otherwise keep running).
     cx.on_window_closed(|cx, _| {
@@ -66,10 +157,14 @@ fn start(locale: Locale, cx: &mut App) {
         }
     })
     .detach();
+    cx.on_action(|_: &actions::Quit, cx| cx.quit());
 
+    let BackendHandle { commands, events } = backend;
     let options = window_options(locale, cx);
     let opening = cx.open_window(options, move |window, cx| {
-        cx.new(|cx| RootView::new(locale, window, cx))
+        let model = cx.new(|_| LauncherModel::new(locale));
+        LauncherModel::pump(&model, events, cx);
+        cx.new(|cx| RootView::new(locale, model, commands, window, cx))
     });
     cx.activate(true);
 
@@ -83,14 +178,24 @@ fn start(locale: Locale, cx: &mut App) {
     .detach();
 }
 
-/// With the `smoke` feature and HEDGEROW_SMOKE_SCREENSHOT set: draws the window into the file and
-/// exits. Without the feature, nothing.
-#[cfg(feature = "smoke")]
+/// What is done once the window is there: in demo mode, going to the page asked for; with the
+/// `smoke` feature and HEDGEROW_SMOKE_SCREENSHOT set: drawing the window into the file and
+/// exiting.
 async fn after_open(cx: &mut AsyncApp, handle: WindowHandle<RootView>) {
+    #[cfg(feature = "demo")]
+    if let Some(request) = demo::requested() {
+        ui::demo_setup(
+            cx,
+            &handle,
+            &request.scenario,
+            request.page.as_deref(),
+            request.list_view,
+        );
+    }
+    #[cfg(feature = "smoke")]
     if let Some(file) = smoke::requested() {
         smoke::run(cx, handle, file).await;
     }
+    #[cfg(not(feature = "smoke"))]
+    let _ = (cx, handle);
 }
-
-#[cfg(not(feature = "smoke"))]
-async fn after_open(_cx: &mut AsyncApp, _handle: WindowHandle<RootView>) {}

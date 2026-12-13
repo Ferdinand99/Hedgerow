@@ -1,6 +1,6 @@
 //! Icons and fonts built into the program.
 //!
-//! The icons are single SVG files in `assets/icons/`, drawn on a 24 px grid with a 1.5 px stroke
+//! The icons are single SVG files in `assets/icons/`, drawn on a 24 px grid with a 1.5 to 1.75 px stroke
 //! (the author's own work, under the licence of this repository, in the same drawing set as the
 //! other Hedgerow apps). The font is Inter
 //! (SIL Open Font License 1.1, `assets/fonts/Inter-LICENSE.txt`). gpui asks for them by path,
@@ -31,18 +31,27 @@ const FONTS: &[(&str, &[u8])] = &[
 
 const ICONS: &[(&str, &[u8])] = &[
     asset!("icons/alert.svg"),
+    asset!("icons/apps.svg"),
+    asset!("icons/arrow-right.svg"),
     asset!("icons/check.svg"),
     asset!("icons/chevron-left.svg"),
     asset!("icons/chevron-right.svg"),
     asset!("icons/clock.svg"),
     asset!("icons/download.svg"),
+    asset!("icons/external.svg"),
     asset!("icons/folder.svg"),
     asset!("icons/gear.svg"),
+    asset!("icons/home.svg"),
     asset!("icons/info.svg"),
     asset!("icons/link.svg"),
+    asset!("icons/list.svg"),
+    asset!("icons/mark.svg"),
+    asset!("icons/more.svg"),
     asset!("icons/plus.svg"),
     asset!("icons/refresh.svg"),
     asset!("icons/search.svg"),
+    asset!("icons/shield-alert.svg"),
+    asset!("icons/shield-check.svg"),
     asset!("icons/trash.svg"),
     asset!("icons/x.svg"),
 ];
