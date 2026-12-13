@@ -95,7 +95,7 @@ pub fn read_bundle_info(app: &Path) -> Result<BundleInfo, PlatformError> {
 
 /// `1.2.3`, and also `1.2` and `1` (read as `1.2.0` and `1.0.0`), with a pre-release and build
 /// part as in semver.
-fn parse_version(text: &str) -> Option<Version> {
+pub(crate) fn parse_version(text: &str) -> Option<Version> {
     let text = text.trim();
     if let Ok(v) = text.parse::<Version>() {
         return Some(v);

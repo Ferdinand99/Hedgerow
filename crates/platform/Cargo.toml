@@ -21,6 +21,16 @@ tempfile = "3"
 [target.'cfg(target_os = "macos")'.dependencies]
 trash = "5"
 
+# The list of installed programs, and the store packages of the user.
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.6"
+windows = { version = "0.62", features = [
+  "ApplicationModel",
+  "Foundation_Collections",
+  "Management_Deployment",
+  "Win32_System_Com",
+] }
+
 [dev-dependencies]
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 # The tests make and sign small app archives with synthetic keys.

@@ -2,31 +2,44 @@
 //! on.
 //!
 //! [`Platform`] is what the rest of the launcher knows about a system. The one for macOS
-//! ([`macos::MacPlatform`]) is here; the logic that does not need a Mac (reading `Info.plist`,
-//! choosing the folder, replacing a bundle, installing a verified archive) is in
-//! [`macos`] too and is compiled and tested on every system. Windows comes in a later step; until
-//! then, and on any other system, [`native`] gives a platform that supports nothing.
+//! ([`macos::MacPlatform`]) and the one for Windows ([`windows::WindowsPlatform`]) are here. The
+//! logic that does not need the system itself (reading `Info.plist`, choosing the folder,
+//! replacing a bundle, installing a verified archive; reading the list of installed programs,
+//! deciding who looks after an install, checking what is run) is in [`macos`] and [`windows`] too
+//! and is compiled and tested on every system; only the calls that need the system are behind
+//! `cfg`. On any other system [`native`] gives a platform that supports nothing.
 //!
 //! Nothing here installs a file that has not been verified: [`Platform::install`] takes a
-//! [`hedgerow_core::VerifiedArtifact`], and reads it through the handle that was verified.
+//! [`hedgerow_core::VerifiedArtifact`], and reads it through the handle that was verified (the
+//! Windows installer is started from the path of the file that was verified, while the handle is
+//! held).
 
 pub mod macos;
 pub mod running;
 pub mod types;
+pub mod windows;
+#[cfg(windows)]
+pub mod windows_msix;
+#[cfg(windows)]
+pub mod windows_registry;
 
 pub use types::{InstallKind, Installation, Managed, Platform, PlatformError};
 
 use hedgerow_catalog::AppEntry;
 use hedgerow_core::VerifiedArtifact;
 
-/// The platform of the system the program runs on: macOS has one; on any other system nothing is
-/// supported yet (every call says [`PlatformError::NotSupported`]).
+/// The platform of the system the program runs on: macOS and Windows have one; on any other
+/// system nothing is supported yet (every call says [`PlatformError::NotSupported`]).
 pub fn native() -> Box<dyn Platform> {
     #[cfg(target_os = "macos")]
     {
         Box::new(macos::MacPlatform::system_default())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        Box::new(windows::WindowsPlatform::system_default())
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         Box::new(NoPlatform)
     }

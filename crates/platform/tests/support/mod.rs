@@ -181,3 +181,18 @@ pub fn verified_as(
     let sig = sign(bytes, &key().secret, PASSWORD, &comment).unwrap();
     verify_artifact(&path, &sig, &key().public, &ver(version), kind).expect("the file verifies")
 }
+
+/// Signs `bytes` as the file `signed_name` and writes them to `path`, which may be named
+/// otherwise: a verified file as the launcher could be handed one at a path of its own choice.
+pub fn verified_at(
+    path: &Path,
+    signed_name: &str,
+    version: &str,
+    bytes: &[u8],
+    kind: ArtifactKind,
+) -> VerifiedArtifact {
+    std::fs::write(path, bytes).unwrap();
+    let comment = format!("timestamp:1\tfile:{signed_name}\tversion:{version}");
+    let sig = sign(bytes, &key().secret, PASSWORD, &comment).unwrap();
+    verify_artifact(path, &sig, &key().public, &ver(version), kind).expect("the file verifies")
+}
