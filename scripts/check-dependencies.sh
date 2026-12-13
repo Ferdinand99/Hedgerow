@@ -48,6 +48,17 @@ for crate in hedgerow-core hedgerow-backend; do
     status=1
   fi
 done
+# The bearer token of Net is for the tool only. The method is public on the crate that the launcher
+# shares, so nothing but this check keeps the launcher from calling it. Searched in the files, not
+# with git, because the script also runs on an exported copy without a .git folder.
+others="$(grep -rIl --exclude-dir=.git --exclude-dir=target --exclude-dir=node_modules \
+  with_bearer_for_host . \
+  | grep -vE '^\./(crates/core|tools/hedgerow-tool)/|^\./scripts/check-dependencies\.sh$' || true)"
+if [ -n "$others" ]; then
+  echo "ERROR: with_bearer_for_host is used outside crates/core and tools/hedgerow-tool:" >&2
+  echo "$others" >&2
+  status=1
+fi
 if [ "$status" -ne 0 ]; then
   exit "$status"
 fi

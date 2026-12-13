@@ -20,7 +20,10 @@
 //!   arrived. Whatever stops it (an error, a full disk, the caller dropping the future) removes
 //!   the partial file, and a file that was already there is left alone.
 //! - No credentials, cookies or referrer are sent, and no cookie is kept. Only the connections are
-//!   reused.
+//!   reused. The one exception is opt-in and made by [`Net::with_bearer_for_host`], which the
+//!   launcher never calls: a bearer token for one exact host, sent to that host only. It is
+//!   marked sensitive, so it is not shown in debug output, and it is dropped when a redirect
+//!   leaves the host.
 
 use std::error::Error as StdError;
 use std::fmt;
@@ -29,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use reqwest::header::{HeaderValue, ACCEPT};
+use reqwest::header::{HeaderValue, ACCEPT, AUTHORIZATION};
 use reqwest::redirect::Policy;
 use rustls::{ClientConfig, RootCertStore};
 use tokio::io::AsyncWriteExt;
@@ -199,12 +202,21 @@ const DEFAULT_TIMEOUTS: Timeouts = Timeouts {
     total_small: SMALL_TOTAL_TIMEOUT,
 };
 
+/// A bearer token and the one host it may be sent to.
+struct Bearer {
+    host: String,
+    /// `Bearer <token>`, marked sensitive.
+    value: HeaderValue,
+}
+
 /// The HTTPS client of the launcher. Cheap to clone; the clones share their connections.
 #[derive(Clone)]
 pub struct Net {
     client: reqwest::Client,
     policy: Arc<NetPolicy>,
     timeouts: Timeouts,
+    /// Only set by [`Net::with_bearer_for_host`]; `None` for everything the launcher builds.
+    bearer: Option<Arc<Bearer>>,
 }
 
 impl fmt::Debug for Net {
@@ -316,21 +328,48 @@ impl Net {
             client,
             policy,
             timeouts,
+            bearer: None,
         })
+    }
+
+    /// The same client, but a request whose address has exactly this host (and is `https`) carries
+    /// `Authorization: Bearer <token>`, marked sensitive. No other host gets it, and it is not
+    /// forwarded when a redirect goes to another host or port (the client drops it there).
+    ///
+    /// This is for the tool, which asks `api.github.com` as an authenticated client so that the
+    /// limit for requests without a token does not apply. The launcher does not call it. The token
+    /// is never part of an error or of the debug output.
+    pub fn with_bearer_for_host(mut self, host: &str, token: &str) -> Result<Net, NetError> {
+        let mut value = HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| NetError::Io("the token is not usable in an HTTP header".into()))?;
+        value.set_sensitive(true);
+        self.bearer = Some(Arc::new(Bearer {
+            host: host.to_ascii_lowercase(),
+            value,
+        }));
+        Ok(self)
     }
 
     /// Sends the request and checks where it ended up and what the server said.
     async fn send(&self, url: &Url) -> Result<reqwest::Response, NetError> {
         self.policy.check_url(url)?;
-        let response = self
+        let mut request = self
             .client
             .get(url.clone())
             // api.github.com/.../releases/assets/<id>, the address that tauri-action writes in
             // latest.json, answers with JSON about the asset unless the file itself is asked for.
-            .header(ACCEPT, HeaderValue::from_static("application/octet-stream"))
-            .send()
-            .await
-            .map_err(classify)?;
+            .header(ACCEPT, HeaderValue::from_static("application/octet-stream"));
+        if let Some(bearer) = &self.bearer {
+            // Only the address that was asked for, never a redirect target: reqwest drops the
+            // header when a redirect goes to another host or port.
+            if url
+                .host_str()
+                .is_some_and(|h| h.eq_ignore_ascii_case(&bearer.host))
+            {
+                request = request.header(AUTHORIZATION, bearer.value.clone());
+            }
+        }
+        let response = request.send().await.map_err(classify)?;
         // The redirect policy has seen every hop; this is the one that answered.
         self.policy.check_url(response.url())?;
         let status = response.status();

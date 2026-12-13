@@ -563,6 +563,95 @@ async fn requests_ask_for_the_raw_asset_and_say_who_they_are() {
     assert_eq!(req.header("referer"), None);
 }
 
+// ---- the bearer token (opt in; the launcher never uses it) ---------------------------------
+
+const TOKEN: &str = "ghp_test_token_0123456789";
+
+#[tokio::test]
+async fn bearer_token_goes_to_its_host_only() {
+    let server = TlsServer::start(|_| Reply::Ok(b"x".to_vec())).await;
+    let net = net_for(&server, 5)
+        .with_bearer_for_host("localhost", TOKEN)
+        .unwrap();
+    net.get_small(&server.url("/with"), 10).await.unwrap();
+    net.get_small(&server.url_ip("/without"), 10).await.unwrap();
+    let requests = server.requests();
+    let with = requests.iter().find(|r| r.path == "/with").unwrap();
+    let without = requests.iter().find(|r| r.path == "/without").unwrap();
+    assert_eq!(
+        with.header("authorization"),
+        Some(format!("Bearer {TOKEN}").as_str())
+    );
+    assert_eq!(without.header("authorization"), None);
+}
+
+#[tokio::test]
+async fn bearer_token_is_not_sent_to_a_redirect_target_on_another_host() {
+    // localhost asks for the token; the redirect leads to 127.0.0.1, another host of the same
+    // server (as api.github.com redirects asset downloads to another host).
+    let server = TlsServer::start(|req| {
+        if req.path == "/asset" {
+            Reply::Redirect("https://127.0.0.1:{port}/data".into())
+        } else {
+            Reply::Ok(b"payload".to_vec())
+        }
+    })
+    .await;
+    let net = net_for(&server, 5)
+        .with_bearer_for_host("localhost", TOKEN)
+        .unwrap();
+    assert_eq!(
+        net.get_small(&server.url("/asset"), 100).await.unwrap(),
+        b"payload"
+    );
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].path, "/asset");
+    assert!(requests[0].header("authorization").is_some());
+    assert_eq!(requests[1].path, "/data");
+    assert_eq!(
+        requests[1].header("authorization"),
+        None,
+        "the token must not follow a redirect to another host"
+    );
+    // The same for a download to a file.
+    let dir = tempfile::tempdir().unwrap();
+    noop_download(&net, &server.url("/asset"), &dir.path().join("f"), 100)
+        .await
+        .unwrap();
+    let requests = server.requests();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[2].header("authorization").is_some());
+    assert_eq!(requests[3].header("authorization"), None);
+}
+
+#[tokio::test]
+async fn a_client_without_a_bearer_token_sends_no_authorization() {
+    let server = TlsServer::start(|_| Reply::Ok(b"x".to_vec())).await;
+    // Another host than the one of the request: set, but not for this address.
+    let net = net_for(&server, 5)
+        .with_bearer_for_host("api.github.com", TOKEN)
+        .unwrap();
+    net.get_small(&server.url("/f"), 10).await.unwrap();
+    assert_eq!(server.requests()[0].header("authorization"), None);
+}
+
+#[tokio::test]
+async fn bearer_token_is_not_in_debug_output_or_errors() {
+    let server = TlsServer::start(|_| Reply::Status(403)).await;
+    let net = net_for(&server, 5)
+        .with_bearer_for_host("localhost", TOKEN)
+        .unwrap();
+    assert!(!format!("{net:?}").contains(TOKEN));
+    let err = net.get_small(&server.url("/f"), 10).await.unwrap_err();
+    assert_eq!(err, NetError::Status(403));
+    assert!(!err.to_string().contains(TOKEN));
+    // A token that is not a valid header value is refused without showing it.
+    let bad = net_for(&server, 5).with_bearer_for_host("localhost", "bad\ntoken");
+    let err = bad.expect_err("a token with a line break is refused");
+    assert!(!err.to_string().contains("bad"));
+}
+
 // ---- time ----------------------------------------------------------------------------------
 
 #[tokio::test]
