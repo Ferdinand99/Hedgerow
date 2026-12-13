@@ -3,9 +3,12 @@
 #
 #  1. The launcher (hedgerow) does not link the signing code. hedgerow-tool turns on the `sign`
 #     feature of hedgerow-catalog, which pulls in minisign (and its password hashing, scrypt); the
-#     launcher only verifies, with minisign-verify. A build of the launcher on its own does not
-#     see the feature, but a change that makes it depend on the signing code (or a build that
-#     unifies the features of the whole workspace into it) must not go unnoticed.
+#     launcher only verifies, with minisign-verify. This looks at the tree of `-p hedgerow` alone,
+#     which is how the launcher is built, so it catches a change that makes the launcher depend on
+#     the signing code. It can not see what a build of the whole workspace would do: features are
+#     unified across the packages of one build (`cargo build --workspace` does link minisign into
+#     hedgerow-catalog), so the release of the launcher must be built with `-p hedgerow` only.
+#     The test hooks of hedgerow-core (feature `test-support`) must not be on in that tree either.
 #  2. The tool, built for use, has no test hooks: HEDGEROW_TOOL_TEST_ROOT (which lets it trust a
 #     test certificate) is compiled in only with the feature `test-support`.
 #
@@ -34,10 +37,16 @@ for crate in minisign scrypt; do
     status=1
   fi
 done
+# `-i` fails while the launcher does not depend on hedgerow-core at all, which is fine here.
+if cargo tree --locked -p hedgerow -e features --target all -i hedgerow-core 2>/dev/null \
+  | grep -q 'feature "test-support"'; then
+  echo "ERROR: hedgerow-core is built with test-support in the launcher's tree." >&2
+  status=1
+fi
 if [ "$status" -ne 0 ]; then
   exit "$status"
 fi
-echo "ok: the launcher does not link the signing code"
+echo "ok: the launcher does not link the signing code or the test hooks"
 
 cargo build --locked -p hedgerow-tool
 # `grep -a`: the binary is not text. The name of the variable is in the binary only if the hook is.

@@ -101,16 +101,18 @@ release and from nowhere else.
 cargo install --locked --git https://github.com/Ferdinand99/Hedgerow --rev <commit> hedgerow-tool
 ```
 
-Secrets are only ever read from environment variables, never from the command line, and are never
-printed.
+Secrets are read from environment variables (or, for `catalog sign --key-file`, from a key file),
+never from the command line, and are never printed. The name of a variable that is given to the
+tool must be a plain variable name (`A-Z`, `0-9`, `_`, at most 64 characters); anything else is
+refused without being shown, so a secret passed by mistake where a name belongs is not echoed.
 
 | Command | What it does |
 |---|---|
 | `keygen --out <prefix>` | Makes `<prefix>.key` (the secret key, encrypted with a password) and `<prefix>.pub`. Asks for the password, or reads it from the variable named by `--password-env`. Never overwrites a file. The keys have the form the Tauri tooling writes, so `npx @tauri-apps/cli signer generate` makes keys that work the same way. |
-| `catalog build --source <apps.json> --out <catalog.json> [--now <RFC 3339>] [--previous <url or file>] [--no-artifacts]` | Fetches the `latest.json` of every app, fills in `latest_version`, downloads the installers for the platforms the app declares and verifies them against `update_pubkey` (signature, signed file name, signed version), sets `seq`, `generated_at` and `expires_at`, runs the rules of the format on the bytes it writes, and only then writes the file. One app that fails stops the run with exit code 1, and no file is written or changed. `--no-artifacts` skips the installers (the pull-request check uses it). |
-| `catalog sign --in <catalog.json> --out <catalog.json.sig>` | Signs a catalog that passes the rules, with the key in `CATALOG_SIGNING_KEY` and the password in `CATALOG_SIGNING_KEY_PASSWORD`. The signed comment is `timestamp:<unix>`, `file:catalog.json` and `seq:<seq>`. |
-| `catalog verify --in <catalog.json> --sig <sig> (--embedded or --pubkey-file <file>)` | Exits 0 only when the signature holds and the catalog passes the rules. `--embedded` uses the keys built into the launcher and fails, saying so, when they are placeholders; it warns while only one key is embedded. An expired catalog still verifies (it is reported), because the check is of origin and shape and not of time. |
-| `sign-file --in <file> --version <v> --key-env <VAR>` | Signs a release file of the launcher and writes `<file>.sig`; the password is in `<VAR>_PASSWORD`. The signed comment is `timestamp:<unix>`, `file:<file name>`, `version:<v>`. Only files whose names end like a release file (`_windows_x86_64.zip`, `.app.tar.gz`, `-setup.exe`) are signed. |
+| `catalog build --source <apps.json> --out <catalog.json> [--now <RFC 3339>] [--previous <url or file>] [--no-artifacts]` | Fetches the `latest.json` of every app, fills in `latest_version`, downloads the installers for the platforms the app declares and verifies them against `update_pubkey` (signature, signed file name, signed version), sets `seq`, `generated_at` (whole seconds) and `expires_at`, runs the rules of the format on the bytes it writes, and only then writes the file. One app that fails stops the run with exit code 1, and no file is written or changed. `--no-artifacts` skips the downloads (the pull-request check uses it) but still requires that the release has a file for every platform the app declares. For macOS only a `darwin-universal` entry counts. |
+| `catalog sign --in <catalog.json> --out <catalog.json.sig> [--key-file <file> [--password-env <VAR>]]` | Signs a catalog that passes the rules. By default the key is in `CATALOG_SIGNING_KEY` and the password in `CATALOG_SIGNING_KEY_PASSWORD` (the pipeline). With `--key-file` the key is read from that file (the `.key` of `keygen`) and the password from `--password-env`, or is asked for on the terminal: this is how the reserve key is used on the offline machine, with nothing secret in the environment. The signed comment is `timestamp:<unix>`, `file:catalog.json` and `seq:<seq>`. Of these the launcher enforces only `file:` (it must be `catalog.json` if present); `timestamp:` and `seq:` are information, and the real `seq` is the one inside the signed catalog. |
+| `catalog verify --in <catalog.json> --sig <sig> (--embedded or --pubkey-file <file>)` | Exits 0 only when the signature holds and the catalog passes the rules. `--embedded` uses the keys built into the launcher and fails, saying so, when they are placeholders; it warns while only one key is usable. It warns too when the catalog lists `revoked_key_ids` but was not signed with a reserve key, because launchers ignore such a list. An expired catalog still verifies (it is reported), because the check is of origin and shape and not of time. |
+| `sign-file --in <file> --version <v> --key-env <VAR>` | Signs a release file of the launcher and writes `<file>.sig`; the password is in `<VAR>_PASSWORD`. The signed comment is `timestamp:<unix>`, `file:<file name>`, `version:<v>`. Only the files that the launcher updates itself with are signed: names ending in `_windows_x86_64.zip` or `.app.tar.gz`. (`verify-file` also checks the installers of the apps, `--kind nsis`, but the update key never signs one.) |
 | `verify-file --in <file> --sig <sig> --version <v> --kind nsis\|app\|launcher-zip (--pubkey-file <file> or --launcher-embedded)` | Checks a release file with the same code the launcher uses: the signature, the key, that the signed name fits the kind of file and that the signed version is the one given. |
 
 Exit codes: 0 success, 1 the work failed (the reason is on stderr), 2 the command line was not
@@ -152,7 +154,9 @@ The launcher embeds two catalog keys, and they have different jobs.
   it is the key that can be lost or leaked.
 - **The reserve key** is made on a machine that is not connected to a network, and its secret half
   is kept offline (a password manager and an offline medium) and never in CI. It signs a catalog
-  only to recover from the loss or compromise of the active key. **Only the reserve key can
+  only to recover from the loss or compromise of the active key. Keeping it out of CI is on
+  purpose: a reserve key in the pipeline would be exposed to the same leak that it is there to
+  recover from, so recovery is a manual procedure (below), not an automatic one. **Only the reserve key can
   revoke a key.** A catalog signed with the active key may list `revoked_key_ids`, and the
   launcher ignores the list. That way whoever holds the active key can never remove the reserve
   key, which is the recovery path. A catalog never revokes the key that signed it either.
@@ -174,6 +178,10 @@ hedgerow-tool keygen --out catalog-reserve       # on an offline machine; the se
 hedgerow-tool keygen --out hedgerow-update       # the launcher's update key
 ```
 
+On Windows the `.key` file gets the access rights of the folder it is made in (on Unix it is
+created with mode 0600), so generate it in a folder only you can read, move it into the password
+manager (and the offline backup) and delete the file.
+
 Put the `.pub` contents into `crates/catalog/keys/` and `crates/launcher/keys/update.pub` in a pull
 request of their own, and the `.key` contents and passwords into the secrets named above. Do not
 keep the secret keys in the repository, in a chat, or in a file that is synced.
@@ -182,21 +190,46 @@ keep the secret keys in the repository, in a chat, or in a file that is synced.
 
 ### The active key is lost or was leaked
 
-1. Make a new active key pair (`keygen`) and a source file whose `revoked_key_ids` lists the id of
-   the old active key.
-2. On the offline machine, build the catalog (`catalog build`) and sign it with the **reserve** key
-   (put the reserve key and password in `CATALOG_SIGNING_KEY` and
-   `CATALOG_SIGNING_KEY_PASSWORD` for that command only). Verify it with `catalog verify
-   --embedded` and publish the two files.
-3. A launcher that loads this catalog stores the revocation for good, and from then on refuses
-   anything signed with the old active key, wherever it comes from.
-4. The launchers embed the old active key, so they trust only the reserve key until a launcher
-   release carries the new one. Release a launcher with the new active key (and a new reserve key,
-   see below), put the new secret in the pipeline, and meanwhile republish a reserve-signed
-   catalog before each expiry (at most every 30 days).
+The order matters. The aim is that nothing signed with the old active key is published again, and
+that launchers learn to refuse it.
 
-A launcher that has not yet seen a reserve-signed catalog still accepts the old active key. That is
-why a leaked active key should be revoked at once and why the reserve key has to be within reach.
+1. **Take the leaked key out of the pipeline first.** Delete `CATALOG_SIGNING_KEY` and
+   `CATALOG_SIGNING_KEY_PASSWORD` from the protected environment of the hub repository. The daily,
+   dispatched and push-triggered runs then fail at the signing step and leave the published
+   catalog as it is. Without this, the next run would rebuild the catalog, sign it with the
+   revoked key and overwrite the recovery catalog.
+2. **Build the recovery catalog on a machine with a network.** Put the id of the old active key in
+   `revoked_key_ids` of the source, and run
+   `catalog build --source apps.json --out catalog.json --previous https://hedgerow.tools/catalog/v1/catalog.json`.
+   `--previous` keeps `seq` above what the launchers have already seen. Also build the tool there
+   (`cargo build --release --locked -p hedgerow-tool`), because the offline machine can not
+   install it.
+3. **Sign on the offline machine with the reserve key.** Copy `catalog.json` and the tool binary
+   (same operating system) there, then run
+   `hedgerow-tool catalog sign --in catalog.json --out catalog.json.sig --key-file <reserve .key> --password-env <VAR>`
+   (or leave out `--password-env` to be asked for the password) and
+   `hedgerow-tool catalog verify --in catalog.json --sig catalog.json.sig --embedded`. The verify
+   must not warn about `revoked_key_ids`: that warning means the reserve key was not the one
+   that signed. Bring back only `catalog.json` and `catalog.json.sig`.
+4. **Publish through the pre-signed path of the hub repository.** The Pages job normally builds and
+   signs the catalog itself, so it needs a way to publish a catalog that was signed by hand. The
+   expected input is the pair `catalog/manual/catalog.json` and `catalog/manual/catalog.json.sig`,
+   committed to the hub repository. When the pair exists, the job does not build or sign: it runs
+   `catalog verify --embedded` on the pair and publishes the two files as they are. When
+   verification fails, nothing is published. (The job is made in the task that adds the catalog
+   publishing to the hub repository; this page describes what it has to accept.)
+5. **Put a new active key into the pipeline only after a launcher release that embeds it.**
+   Launchers trust only the keys they were built with, so a catalog signed with a new active key is
+   refused by every launcher that has not updated. Launchers update themselves with the update key,
+   which does not depend on the catalog, so releasing a launcher with the new active key (and, if
+   wanted, a new reserve key) reaches them. Until that release is out, repeat steps 2 to 4 with a
+   new catalog before the published one expires (at most 30 days), and keep the pre-signed pair as
+   the only thing the job publishes. After the release, add the new secrets to the pipeline and
+   remove the `catalog/manual` pair so the job builds and signs again.
+
+A launcher that has not yet seen a reserve-signed catalog still accepts the old active key, which
+is why the old key has to be taken out of the pipeline at once and the recovery catalog published
+quickly.
 
 ### The reserve key is lost (not leaked)
 

@@ -17,7 +17,7 @@ use std::str::FromStr;
 
 use hedgerow_catalog::{parse_and_validate, AppEntry, Catalog, MAX_LIFETIME, SCHEMA_VERSION};
 use hedgerow_core::{
-    parse_latest, select_asset_for_arch, ArtifactKind, LatestManifest, NetError, Target,
+    parse_latest, select_asset_for_arch, ArtifactKind, NetError, PlatformAsset, Target,
 };
 use jiff::Timestamp;
 use semver::Version;
@@ -47,6 +47,8 @@ pub async fn build(options: BuildOptions) -> Result<(), String> {
             .map_err(|e| format!("--now {text:?} is not an RFC 3339 time: {e}"))?,
         None => Timestamp::now(),
     };
+    // Whole seconds: `generated_at` then reads like `seq`, which is in seconds.
+    let now = Timestamp::from_second(now.as_second()).map_err(|e| format!("--now: {e}"))?;
     let now_unix =
         u64::try_from(now.as_second()).map_err(|_| "--now is before 1970".to_string())?;
     let expires_at = now
@@ -136,30 +138,22 @@ async fn build_app(
             app.min_version
         ));
     }
-    if with_artifacts {
-        if app.platforms.windows_x86_64.is_some() {
-            check_artifact(
-                fetcher,
-                &app,
-                &manifest,
-                &version,
-                Target::WindowsX64,
-                ArtifactKind::NsisSetup,
-                "Windows",
-            )
-            .await?;
-        }
-        if app.platforms.darwin_universal.is_some() {
-            check_artifact(
-                fetcher,
-                &app,
-                &manifest,
-                &version,
-                Target::MacUniversal,
-                ArtifactKind::AppTarGz,
-                "macOS",
-            )
-            .await?;
+    // Every platform the app declares needs a file in the release, also when the installers are
+    // not downloaded (the pull-request check of the hub repository).
+    let mut platforms = Vec::new();
+    if app.platforms.windows_x86_64.is_some() {
+        platforms.push((Target::WindowsX64, ArtifactKind::NsisSetup, "Windows"));
+    }
+    if app.platforms.darwin_universal.is_some() {
+        platforms.push((Target::MacUniversal, ArtifactKind::AppTarGz, "macOS"));
+    }
+    for (target, kind, label) in platforms {
+        // The empty architecture: only a universal build counts for macOS, so the result does
+        // not depend on the machine the catalog is built on.
+        let asset = select_asset_for_arch(&manifest, target, "")
+            .map_err(|e| format!("the release {version} has no file for {label}: {e}"))?;
+        if with_artifacts {
+            check_artifact(fetcher, &app, asset, &version, kind, label).await?;
         }
     }
     Ok(app.into_entry(version))
@@ -170,16 +164,11 @@ async fn build_app(
 async fn check_artifact(
     fetcher: &Fetcher,
     app: &SourceApp,
-    manifest: &LatestManifest,
+    asset: &PlatformAsset,
     version: &Version,
-    target: Target,
     kind: ArtifactKind,
     label: &str,
 ) -> Result<(), String> {
-    // The empty architecture: only a universal build counts for macOS, so the result does not
-    // depend on the machine the catalog is built on.
-    let asset = select_asset_for_arch(manifest, target, "")
-        .map_err(|e| format!("the release {version} has no file for {label}: {e}"))?;
     let dir = tempfile::tempdir().map_err(|e| format!("a temporary folder: {e}"))?;
     let file = dir.path().join("download");
     fetcher

@@ -890,10 +890,10 @@ fn verify_file_rejects_a_changed_file_and_another_key() {
 fn verify_file_accepts_the_three_kinds_by_their_file_names() {
     let dir = tempfile::tempdir().unwrap();
     let public = write_pub(dir.path(), catalog_key());
+    // The two kinds that the launcher's own releases are made of are signed by the tool.
     for (name, kind) in [
         ("Hedgerow_0.2.0_windows_x86_64.zip", "launcher-zip"),
         ("Hedgerow.app.tar.gz", "app"),
-        ("Fake App_0.2.0_x64-setup.exe", "nsis"),
     ] {
         let file = write_release_file(dir.path(), name);
         sign_file(&file, "0.2.0", catalog_key()).assert().success();
@@ -901,6 +901,33 @@ fn verify_file_accepts_the_three_kinds_by_their_file_names() {
             .assert()
             .success();
     }
+    // The installer of an app is signed by the app's own key (here: made by hand) and is only
+    // verified by the tool.
+    let file = write_release_file(dir.path(), "Fake App_0.2.0_x64-setup.exe");
+    let bytes = std::fs::read(&file).unwrap();
+    let sig = sign(
+        &bytes,
+        &catalog_key().secret,
+        PASSWORD,
+        "timestamp:1\tfile:Fake App_0.2.0_x64-setup.exe\tversion:0.2.0",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("Fake App_0.2.0_x64-setup.exe.sig"), sig).unwrap();
+    verify_file(&file, "0.2.0", "nsis", &public)
+        .assert()
+        .success();
+}
+
+#[test]
+fn sign_file_does_not_sign_app_installers() {
+    // The update key signs what the launcher updates itself with, and no installer of an app.
+    let dir = tempfile::tempdir().unwrap();
+    let file = write_release_file(dir.path(), "Fake App_0.2.0_x64-setup.exe");
+    sign_file(&file, "0.2.0", catalog_key())
+        .assert()
+        .failure()
+        .stderr(contains("not the name of a release file"));
+    assert!(!dir.path().join("Fake App_0.2.0_x64-setup.exe.sig").exists());
 }
 
 #[test]
@@ -1074,6 +1101,252 @@ fn keygen_makes_keys_that_the_catalog_reads() {
         .arg(dir.path().join("catalog-test.pub"))
         .assert()
         .success();
+}
+
+// ---- later review: names of variables, key files, platforms, warnings -----------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_without_artifacts_still_needs_every_declared_platform() {
+    // The pull-request check does not download installers, but a platform that the app declares
+    // and the release lacks is found there and not only when the catalog is deployed.
+    let latest = serde_json::json!({
+        "version": "0.3.0",
+        "platforms": { "windows-x86_64-nsis": {
+            "signature": win_sig(app_key(), "0.3.0"),
+            "url": "https://api.github.com/repos/Ferdinand99/Nimble-Newt/releases/assets/1" } }
+    });
+    let mut routes = release("0.3.0");
+    routes.insert(
+        LATEST_PATH.into(),
+        Reply::Ok(latest.to_string().into_bytes()),
+    );
+    let env = Env::start(routes).await;
+    let source = env.source(|_| {});
+    let mut cmd = env.build(&source);
+    cmd.arg("--no-artifacts");
+    run(cmd).await.assert().failure().stderr(contains("macOS"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_does_not_take_an_architecture_specific_mac_build_for_universal() {
+    // Only `darwin-universal` counts for a universal app; a build per architecture does not.
+    let latest = serde_json::json!({
+        "version": "0.3.0",
+        "platforms": {
+            "windows-x86_64-nsis": {
+                "signature": win_sig(app_key(), "0.3.0"),
+                "url": "https://api.github.com/repos/Ferdinand99/Nimble-Newt/releases/assets/1" },
+            "darwin-aarch64": {
+                "signature": mac_sig(app_key(), "0.3.0"),
+                "url": "https://api.github.com/repos/Ferdinand99/Nimble-Newt/releases/assets/2" },
+            "darwin-x86_64": {
+                "signature": mac_sig(app_key(), "0.3.0"),
+                "url": "https://api.github.com/repos/Ferdinand99/Nimble-Newt/releases/assets/2" }
+        }
+    });
+    let mut routes = release("0.3.0");
+    routes.insert(
+        LATEST_PATH.into(),
+        Reply::Ok(latest.to_string().into_bytes()),
+    );
+    let env = Env::start(routes).await;
+    let source = env.source(|_| {});
+    run(env.build(&source))
+        .await
+        .assert()
+        .failure()
+        .stderr(contains("macOS"));
+    assert!(!env.path("catalog.json").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_writes_generated_at_in_whole_seconds() {
+    let env = Env::start(release("0.3.0")).await;
+    let source = env.source(|_| {});
+    let mut cmd = env.tool();
+    cmd.args(["catalog", "build", "--no-artifacts", "--source"])
+        .arg(&source)
+        .arg("--out")
+        .arg(env.path("catalog.json"))
+        .args(["--now", "2026-12-13T00:00:00.123456789Z"]);
+    run(cmd).await.assert().success();
+    let c = env.built();
+    assert_eq!(c.generated_at.to_string(), "2026-12-13T00:00:00Z");
+    assert_eq!(c.expires_at.to_string(), "2027-01-12T00:00:00Z");
+    assert_eq!(c.seq, NOW_UNIX);
+}
+
+#[test]
+fn a_secret_passed_where_a_variable_name_belongs_is_never_echoed() {
+    // `--key-env "$SECRET"` is a mistake that happens; the value must not end up in the output.
+    let secret = &catalog_key().secret;
+    let dir = tempfile::tempdir().unwrap();
+    let file = write_release_file(dir.path(), ZIP_NAME);
+    let assert = tool()
+        .args(["sign-file", "--in"])
+        .arg(&file)
+        .args(["--version", "0.1.0", "--key-env", secret])
+        .assert()
+        .failure()
+        .stderr(contains("environment variable"));
+    let output = assert.get_output();
+    assert!(!String::from_utf8_lossy(&output.stderr).contains(secret.as_str()));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains(secret.as_str()));
+
+    let assert = tool()
+        .args(["keygen", "--out"])
+        .arg(dir.path().join("k"))
+        .args(["--password-env", "a made up password"])
+        .assert()
+        .failure()
+        .stderr(contains("environment variable"));
+    assert!(!String::from_utf8_lossy(&assert.get_output().stderr).contains("a made up password"));
+    assert!(!dir.path().join("k.key").exists());
+
+    let catalog = dir.path().join("catalog.json");
+    std::fs::write(&catalog, minimal_catalog()).unwrap();
+    let assert = tool()
+        .args(["catalog", "sign", "--in"])
+        .arg(&catalog)
+        .arg("--out")
+        .arg(dir.path().join("catalog.json.sig"))
+        .args(["--password-env", "hunter2 is my password"])
+        .env("CATALOG_SIGNING_KEY", secret)
+        .assert()
+        .failure();
+    assert!(!String::from_utf8_lossy(&assert.get_output().stderr).contains("hunter2"));
+}
+
+#[test]
+fn catalog_sign_reads_a_key_file_and_a_password_variable() {
+    // The offline machine: no secrets in the environment, the key from a file.
+    let dir = tempfile::tempdir().unwrap();
+    tool()
+        .args(["keygen", "--out"])
+        .arg(dir.path().join("reserve"))
+        .args(["--password-env", "OFFLINE_PASSWORD"])
+        .env("OFFLINE_PASSWORD", "offline password")
+        .assert()
+        .success();
+    let catalog = dir.path().join("catalog.json");
+    std::fs::write(&catalog, minimal_catalog()).unwrap();
+    let sig = dir.path().join("catalog.json.sig");
+    tool()
+        .args(["catalog", "sign", "--in"])
+        .arg(&catalog)
+        .arg("--out")
+        .arg(&sig)
+        .arg("--key-file")
+        .arg(dir.path().join("reserve.key"))
+        .args(["--password-env", "OFFLINE_PASSWORD"])
+        .env("OFFLINE_PASSWORD", "offline password")
+        .assert()
+        .success();
+    tool()
+        .args(["catalog", "verify", "--in"])
+        .arg(&catalog)
+        .arg("--sig")
+        .arg(&sig)
+        .arg("--pubkey-file")
+        .arg(dir.path().join("reserve.pub"))
+        .assert()
+        .success();
+    // The wrong password fails, and a missing key file does too.
+    tool()
+        .args(["catalog", "sign", "--in"])
+        .arg(&catalog)
+        .arg("--out")
+        .arg(dir.path().join("other.sig"))
+        .arg("--key-file")
+        .arg(dir.path().join("reserve.key"))
+        .args(["--password-env", "OFFLINE_PASSWORD"])
+        .env("OFFLINE_PASSWORD", "not it")
+        .assert()
+        .failure()
+        .stderr(contains("password"));
+    tool()
+        .args(["catalog", "sign", "--in"])
+        .arg(&catalog)
+        .arg("--out")
+        .arg(dir.path().join("other.sig"))
+        .arg("--key-file")
+        .arg(dir.path().join("missing.key"))
+        .args(["--password-env", "OFFLINE_PASSWORD"])
+        .env("OFFLINE_PASSWORD", "offline password")
+        .assert()
+        .failure();
+}
+
+#[test]
+fn verify_warns_when_the_active_key_signed_a_catalog_that_revokes() {
+    // Such a catalog verifies and revokes nothing: launchers only believe the reserve key.
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = dir.path().join("catalog.json");
+    let mut value: Value = serde_json::from_slice(&minimal_catalog()).unwrap();
+    value["revoked_key_ids"] = serde_json::json!(["E7620F1842B4E81F"]);
+    std::fs::write(&catalog, serde_json::to_vec(&value).unwrap()).unwrap();
+    let sig = dir.path().join("catalog.json.sig");
+    tool()
+        .args(["catalog", "sign", "--in"])
+        .arg(&catalog)
+        .arg("--out")
+        .arg(&sig)
+        .env("CATALOG_SIGNING_KEY", &catalog_key().secret)
+        .env("CATALOG_SIGNING_KEY_PASSWORD", PASSWORD)
+        .assert()
+        .success();
+    let public = write_pub(dir.path(), catalog_key());
+    tool()
+        .args(["catalog", "verify", "--in"])
+        .arg(&catalog)
+        .arg("--sig")
+        .arg(&sig)
+        .arg("--pubkey-file")
+        .arg(&public)
+        .assert()
+        .success()
+        .stderr(contains("revoked_key_ids"));
+}
+
+#[cfg(unix)]
+#[test]
+fn keygen_makes_the_secret_key_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    tool()
+        .args(["keygen", "--out"])
+        .arg(dir.path().join("generated"))
+        .args(["--password-env", "KEYGEN_PASSWORD"])
+        .env("KEYGEN_PASSWORD", "pw")
+        .assert()
+        .success();
+    let mode = std::fs::metadata(dir.path().join("generated.key"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+#[cfg(unix)]
+#[test]
+fn keygen_leaves_no_half_pair_when_the_secret_file_can_not_be_made() {
+    // A dangling link where the secret key should go: the file can not be created, and the public
+    // file that was written first is removed again, so a retry is not blocked.
+    let dir = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(dir.path().join("nowhere"), dir.path().join("generated.key"))
+        .unwrap();
+    tool()
+        .args(["keygen", "--out"])
+        .arg(dir.path().join("generated"))
+        .args(["--password-env", "KEYGEN_PASSWORD"])
+        .env("KEYGEN_PASSWORD", "pw")
+        .assert()
+        .failure();
+    assert!(!dir.path().join("generated.pub").exists());
+    assert!(
+        !dir.path().join("nowhere").exists(),
+        "the link was not followed"
+    );
 }
 
 fn contains(s: &str) -> predicates::str::ContainsPredicate {

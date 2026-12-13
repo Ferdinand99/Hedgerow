@@ -19,7 +19,9 @@ use hedgerow_core::{verify_artifact, ArtifactKind, MAX_ARTIFACT_BYTES};
 use jiff::Timestamp;
 use semver::Version;
 
-use crate::secrets::{key_from_env, password_from_env};
+use crate::secrets::{
+    ask_password, checked_env_name, key_from_env, key_from_file, password_from_env,
+};
 
 /// The environment variables that hold the key of the catalog.
 const CATALOG_KEY_VAR: &str = "CATALOG_SIGNING_KEY";
@@ -30,12 +32,9 @@ const LAUNCHER_UPDATE_KEY: &str = include_str!("../../../crates/launcher/keys/up
 /// What stands in a key file until the real key exists.
 const PLACEHOLDER_PREFIX: &str = "REPLACE_WITH_";
 
-/// The kinds of release file the tool signs and verifies.
-pub const KINDS: [ArtifactKind; 3] = [
-    ArtifactKind::NsisSetup,
-    ArtifactKind::AppTarGz,
-    ArtifactKind::LauncherZip,
-];
+/// The kinds of release file that `sign-file` signs: the files the launcher updates itself with.
+/// (The installers of the other apps are signed by their own keys and are only verified here.)
+pub const SIGNED_KINDS: [ArtifactKind; 2] = [ArtifactKind::AppTarGz, ArtifactKind::LauncherZip];
 
 fn unix_now() -> i64 {
     Timestamp::now().as_second()
@@ -56,11 +55,32 @@ fn no_key(what: &str) -> String {
 
 // ---- the catalog ---------------------------------------------------------------------------
 
-/// `catalog sign`: signs a catalog that passes the rules of the format, with the key of the
-/// environment, and writes the signature file.
-pub fn catalog_sign(input: &Path, output: &Path) -> Result<(), String> {
-    let secret = key_from_env(CATALOG_KEY_VAR)?;
-    let password = password_from_env(CATALOG_PASSWORD_VAR)?;
+/// Where `catalog sign` gets its key from. The default is the pipeline's: the key in
+/// `CATALOG_SIGNING_KEY` and its password in `CATALOG_SIGNING_KEY_PASSWORD`. On an offline
+/// machine the key is a file (the `.key` of `keygen`), and the password comes from the variable
+/// named by `password_env`, or is asked for.
+pub struct SignKey {
+    pub key_file: Option<PathBuf>,
+    pub password_env: Option<String>,
+}
+
+/// `catalog sign`: signs a catalog that passes the rules of the format, and writes the signature
+/// file.
+pub fn catalog_sign(input: &Path, output: &Path, key: &SignKey) -> Result<(), String> {
+    let (secret, password) = match &key.key_file {
+        Some(path) => {
+            let secret = key_from_file(path)?;
+            let password = match &key.password_env {
+                Some(var) => password_from_env(var)?,
+                None => ask_password("Password of the secret key: ", false)?,
+            };
+            (secret, password)
+        }
+        None => {
+            let var = key.password_env.as_deref().unwrap_or(CATALOG_PASSWORD_VAR);
+            (key_from_env(CATALOG_KEY_VAR)?, password_from_env(var)?)
+        }
+    };
     let bytes = read(input, "the catalog")?;
     // Nothing is signed that the launcher would refuse.
     let catalog = parse_and_validate(&bytes).map_err(|e| e.to_string())?;
@@ -82,7 +102,7 @@ pub fn catalog_sign(input: &Path, output: &Path) -> Result<(), String> {
 }
 
 /// What `catalog verify --embedded` makes of the keys that are built in: they must not all be
-/// placeholders, and a missing second key is worth a warning.
+/// placeholders, and fewer than two usable keys is worth a warning.
 pub fn check_embedded(keys: &TrustedKeys) -> Result<Option<String>, String> {
     match keys.ids().len() {
         0 => Err(
@@ -91,8 +111,9 @@ pub fn check_embedded(keys: &TrustedKeys) -> Result<Option<String>, String> {
                 .into(),
         ),
         1 => Ok(Some(
-            "only one embedded catalog key: the reserve key is still a placeholder, so there is \
-             no way to recover from the loss of the active key"
+            "only one embedded catalog key is usable (the other key file is still a placeholder): \
+             with both the active and the reserve key embedded the launcher can recover from a \
+             lost or leaked key, with one it can not"
                 .into(),
         )),
         _ => Ok(None),
@@ -134,6 +155,12 @@ pub fn catalog_verify(input: &Path, sig: &Path, keys: KeySource) -> Result<(), S
         &SeenState::default(),
     )
     .map_err(|e| e.to_string())?;
+    if !loaded.catalog().revoked_key_ids.is_empty() && !loaded.signed_by_reserve_key() {
+        eprintln!(
+            "warning: the catalog lists revoked_key_ids, but it is not signed with a reserve key: \
+             launchers ignore the list (only the reserve key can revoke a key)"
+        );
+    }
     let state = match loaded.freshness() {
         Freshness::Fresh => "fresh",
         Freshness::Expired => "expired",
@@ -168,6 +195,7 @@ pub fn sign_file(input: &Path, version: &str, key_env: &str) -> Result<(), Strin
     let version: Version = version
         .parse()
         .map_err(|e| format!("the version {version:?} is not a version: {e}"))?;
+    let key_env = checked_env_name(key_env)?;
     let name = input
         .file_name()
         .and_then(|n| n.to_str())
@@ -175,7 +203,7 @@ pub fn sign_file(input: &Path, version: &str, key_env: &str) -> Result<(), Strin
     // This key signs the files the launcher updates itself with, and those only: not a catalog,
     // not a text file. The name has to end the way one of the kinds requires, and it must be a
     // plain name that fits in the one-line comment.
-    let known = KINDS
+    let known = SIGNED_KINDS
         .iter()
         .any(|k| name.len() > k.file_suffix().len() && name.ends_with(k.file_suffix()));
     if !known
@@ -185,7 +213,7 @@ pub fn sign_file(input: &Path, version: &str, key_env: &str) -> Result<(), Strin
     {
         return Err(format!(
             "{name:?} is not the name of a release file (it must end in {})",
-            KINDS.map(|k| k.file_suffix()).join(", ")
+            SIGNED_KINDS.map(|k| k.file_suffix()).join(", ")
         ));
     }
     let meta = fs::metadata(input).map_err(|e| format!("{}: {e}", input.display()))?;

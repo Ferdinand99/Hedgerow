@@ -95,12 +95,20 @@ enum CatalogCommand {
         #[arg(long)]
         no_artifacts: bool,
     },
-    /// Signs catalog.json with the key in CATALOG_SIGNING_KEY (password: CATALOG_SIGNING_KEY_PASSWORD)
+    /// Signs catalog.json with the key in CATALOG_SIGNING_KEY (password: CATALOG_SIGNING_KEY_PASSWORD),
+    /// or with the secret key file given by --key-file
     Sign {
         #[arg(long = "in")]
         input: PathBuf,
         #[arg(long)]
         out: PathBuf,
+        /// Read the secret key from this file (the .key of keygen) instead of the environment;
+        /// the password is then read from --password-env, or asked for
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+        /// The environment variable with the password of the key
+        #[arg(long)]
+        password_env: Option<String>,
     },
     /// Checks the signature and the rules of a catalog
     #[command(group(ArgGroup::new("key").required(true).args(["embedded", "pubkey_file"])))]
@@ -158,7 +166,19 @@ async fn dispatch(command: Command) -> Result<(), String> {
                 })
                 .await
             }
-            CatalogCommand::Sign { input, out } => files::catalog_sign(&input, &out),
+            CatalogCommand::Sign {
+                input,
+                out,
+                key_file,
+                password_env,
+            } => files::catalog_sign(
+                &input,
+                &out,
+                &files::SignKey {
+                    key_file,
+                    password_env,
+                },
+            ),
             CatalogCommand::Verify {
                 input,
                 sig,
