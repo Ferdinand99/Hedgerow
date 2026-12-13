@@ -1,0 +1,248 @@
+# cargo-about configuration, used by scripts/notices.sh to make THIRD-PARTY-NOTICES.
+#
+# `accepted` is the allowlist of licences for everything that ships. A dependency with any other
+# licence fails the notices check in CI. Keep it equal to [licenses].allow in deny.toml (a test in
+# scripts/third-party-notices.test.mjs checks that). Copyleft licences are not on it: the program
+# is source-available under PolyForm Strict, not open source, and can not carry them.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "Zlib",
+    "MPL-2.0",
+    "CC0-1.0",
+    "Unlicense",
+    "0BSD",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+]
+
+# Every system the program is built for, so that a crate used on only one of them is listed.
+targets = [
+    "x86_64-pc-windows-msvc",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+]
+
+# Build scripts and test code are not in the binaries.
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+
+# The project's own crates (PolyForm-Strict-1.0.0, publish = false).
+private = { ignore = true }
+
+# ---------------------------------------------------------------------------------------------
+# Clarifications. Crate-specific entries must come last in this file.
+#
+# cargo-about finds no licence text for some crates, or does not recognise the one they have, and
+# then writes the bare SPDX template ("Copyright (c) <year> <copyright holders>"). That is not a
+# copyright notice, so each of these crates gets the real file instead: a file inside the
+# published crate (`files`) or the file in its upstream repository at the commit the crate was
+# published from (`git`). The checksum is the SHA-256 of that file; when a new version of a crate
+# changes the file, the checksum no longer matches, the clarification stops working, and the
+# notices check fails until someone looks.
+#
+# Crates that have no copyright notice anywhere are in notices-extra.json.
+# scripts/third-party-notices.mjs fails on any text that still has a placeholder.
+
+[windows.clarify]
+license = "MIT OR Apache-2.0"
+
+[[windows.clarify.files]]
+path = 'license-mit'
+license = 'MIT'
+checksum = 'c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383'
+
+[[windows.clarify.files]]
+path = 'license-apache-2.0'
+license = 'Apache-2.0'
+checksum = 'c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b'
+
+[windows-collections.clarify]
+license = "MIT OR Apache-2.0"
+
+[[windows-collections.clarify.files]]
+path = 'license-mit'
+license = 'MIT'
+checksum = 'c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383'
+
+[[windows-collections.clarify.files]]
+path = 'license-apache-2.0'
+license = 'Apache-2.0'
+checksum = 'c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b'
+
+[windows-core.clarify]
+license = "MIT OR Apache-2.0"
+
+[[windows-core.clarify.files]]
+path = 'license-mit'
+license = 'MIT'
+checksum = 'c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383'
+
+[[windows-core.clarify.files]]
+path = 'license-apache-2.0'
+license = 'Apache-2.0'
+checksum = 'c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b'
+
+[windows-future.clarify]
+license = "MIT OR Apache-2.0"
+
+[[windows-future.clarify.files]]
+path = 'license-mit'
+license = 'MIT'
+checksum = 'c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383'
+
+[[windows-future.clarify.files]]
+path = 'license-apache-2.0'
+license = 'Apache-2.0'
+checksum = 'c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b'
+
+[windows-implement.clarify]
+license = "MIT OR Apache-2.0"
+
+[[windows-implement.clarify.files]]
+path = 'license-mit'
+license = 'MIT'
+checksum = 'c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383'
+
+[[windows-implement.clarify.files]]
+path = 'license-apache-2.0'
+license = 'Apache-2.0'
+checksum = 'c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b'
+
+[windows-interface.clarify]
+license = "MIT OR Apache-2.0"
+
+[[windows-interface.clarify.files]]
+path = 'license-mit'
+license = 'MIT'
+checksum = 'c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383'
+
+[[windows-interface.clarify.files]]
+path = 'license-apache-2.0'
+license = 'Apache-2.0'
+checksum = 'c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b'
+
+[windows-link.clarify]
+license = "MIT OR Apache-2.0"
+
+[[windows-link.clarify.files]]
+path = 'license-mit'
+license = 'MIT'
+checksum = 'c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383'
+
+[[windows-link.clarify.files]]
+path = 'license-apache-2.0'
+license = 'Apache-2.0'
+checksum = 'c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b'
+
+[windows-numerics.clarify]
+license = "MIT OR Apache-2.0"
+
+[[windows-numerics.clarify.files]]
+path = 'license-mit'
+license = 'MIT'
+checksum = 'c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383'
+
+[[windows-numerics.clarify.files]]
+path = 'license-apache-2.0'
+license = 'Apache-2.0'
+checksum = 'c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b'
+
+[windows-registry.clarify]
+license = "MIT OR Apache-2.0"
+
+[[windows-registry.clarify.files]]
+path = 'license-mit'
+license = 'MIT'
+checksum = 'c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383'
+
+[[windows-registry.clarify.files]]
+path = 'license-apache-2.0'
+license = 'Apache-2.0'
+checksum = 'c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b'
+
+[windows-result.clarify]
+license = "MIT OR Apache-2.0"
+
+[[windows-result.clarify.files]]
+path = 'license-mit'
+license = 'MIT'
+checksum = 'c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383'
+
+[[windows-result.clarify.files]]
+path = 'license-apache-2.0'
+license = 'Apache-2.0'
+checksum = 'c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b'
+
+[windows-strings.clarify]
+license = "MIT OR Apache-2.0"
+
+[[windows-strings.clarify.files]]
+path = 'license-mit'
+license = 'MIT'
+checksum = 'c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383'
+
+[[windows-strings.clarify.files]]
+path = 'license-apache-2.0'
+license = 'Apache-2.0'
+checksum = 'c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b'
+
+[windows-sys.clarify]
+license = "MIT OR Apache-2.0"
+
+[[windows-sys.clarify.files]]
+path = 'license-mit'
+license = 'MIT'
+checksum = 'c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383'
+
+[[windows-sys.clarify.files]]
+path = 'license-apache-2.0'
+license = 'Apache-2.0'
+checksum = 'c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b'
+
+[windows-threading.clarify]
+license = "MIT OR Apache-2.0"
+
+[[windows-threading.clarify.files]]
+path = 'license-mit'
+license = 'MIT'
+checksum = 'c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383'
+
+[[windows-threading.clarify.files]]
+path = 'license-apache-2.0'
+license = 'Apache-2.0'
+checksum = 'c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b'
+
+# exr 1.74.3: the licence file of the crate is LICENSE.md.
+[exr.clarify]
+license = "BSD-3-Clause"
+
+[[exr.clarify.files]]
+path = 'LICENSE.md'
+license = 'BSD-3-Clause'
+checksum = '97e4d3aa7a9e8ac31979c16ca8bb2b628a9cb72c3362185ad2bf4ad77f43551f'
+
+# sha1_smol 1.0.1
+[sha1_smol.clarify]
+license = "BSD-3-Clause"
+
+[[sha1_smol.clarify.files]]
+path = 'LICENSE'
+license = 'BSD-3-Clause'
+checksum = '282a21b0710441c364025461a447362daf18f5798a7b72ae2f801a2aa536da51'
+
+# libm 0.2.16: LICENSE.txt is the MIT text plus the notices of the code it was ported from, which
+# cargo-about does not recognise as one licence.
+[libm.clarify]
+license = "MIT"
+
+[[libm.clarify.files]]
+path = 'LICENSE.txt'
+license = 'MIT'
+checksum = '3823dda7cf046602f4b4e77ec8e227863dc4736037cc85bb33d9f19febe16bb7'

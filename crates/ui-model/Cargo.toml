@@ -1,0 +1,10 @@
+[package]
+name = "hedgerow-ui-model"
+version = "0.0.0"
+edition = "2021"
+license = "PolyForm-Strict-1.0.0"
+publish = false
+description = "Texts, design tokens and view models of the Hedgerow launcher, without any UI framework"
+
+[dependencies]
+serde_json = "1"

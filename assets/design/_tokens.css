@@ -1,0 +1,49 @@
+/* Design tokens of Hedgerow.
+
+   Taken from the token block of Vigilant Vole (MIT, same author), which Nimble Newt shares
+   too, and cut down to what the launcher draws. The names follow the Rust palette in
+   crates/ui-model/src/theme.rs; the test crates/ui-model/tests/theme.rs keeps the two equal,
+   so a change here without a change there fails CI.
+
+   Colours use light-dark(): the first value is the light theme, the second the dark theme. */
+:root {
+  color-scheme: light dark;
+
+  /* Surfaces */
+  --bg: light-dark(#f5f5f7, #0b0b0d);
+  --surface: light-dark(#ffffff, #161618);
+  --surface-raised: light-dark(#ffffff, #1c1c1f);
+  --line: light-dark(rgba(0, 0, 0, 0.08), rgba(255, 255, 255, 0.08));
+
+  /* Text */
+  --text: light-dark(#1d1d1f, #f5f5f7);
+  --text-2: light-dark(#6e6e73, #a1a1a6);
+
+  /* Brand: links, focus, selection and the main button. Used sparingly. */
+  --brand: light-dark(#6656e8, #8b7dff);
+  --on-brand: light-dark(#ffffff, #0b0b0d);
+
+  /* Status colours: for meaning only. */
+  --ok: light-dark(#34c759, #30d158);
+  --warn: light-dark(#ffcc00, #ffd60a);
+  --bad: light-dark(#ff3b30, #ff453a);
+  --info: light-dark(#007aff, #0a84ff);
+
+  /* Spacing (rem = 16px) */
+  --sp-1: 0.25rem;
+  --sp-2: 0.5rem;
+  --sp-3: 0.75rem;
+  --sp-4: 1rem;
+  --sp-5: 1.25rem;
+  --sp-6: 1.5rem;
+
+  /* Radii */
+  --r-sm: 10px;
+  --r-md: 14px;
+  --r-lg: 18px;
+
+  /* Motion */
+  --dur-press: 120ms;
+  --dur-ui: 200ms;
+  --dur-sheet: 340ms;
+}

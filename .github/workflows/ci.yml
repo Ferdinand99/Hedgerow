@@ -1,0 +1,184 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# Pull requests are checked by the pull_request event only, so a push to a PR branch runs CI
+# once. A newer push cancels the older run. Feature branches without a PR can be checked with
+# "Run workflow".
+concurrency:
+  group: ci-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Everything that has no window: the crates without gpui and the scripts. These also run in
+  # Docker on the build server (scripts/docker-test.sh); here they run on the runner.
+  core:
+    name: Core (fmt, clippy, test, scripts)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      # The toolchain of rust-toolchain.toml (the one gpui is built with).
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --workspace --exclude hedgerow --all-targets -- -D warnings
+      - run: cargo test --locked --workspace --exclude hedgerow
+      - name: Script tests
+        run: node --test scripts/*.test.mjs
+
+  # THIRD-PARTY-NOTICES lists the licence texts of the Rust crates and the font in the program.
+  # It is made from the dependencies (scripts/notices.sh), so a changed dependency makes it
+  # stale: this job fails then. It also fails when a dependency has a licence that is not on the
+  # allowlist in about.toml, or no licence text at all.
+  notices:
+    name: Third-party notices (up to date, licences allowed)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+      # Pinned version and pinned checksum. Keep the version equal to want_version in
+      # scripts/notices.sh and to CARGO_ABOUT_VERSION in ci/test.Dockerfile.
+      - name: Install cargo-about
+        env:
+          CARGO_ABOUT_VERSION: "0.9.3"
+          CARGO_ABOUT_SHA256: "3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4"
+        run: |
+          name="cargo-about-${CARGO_ABOUT_VERSION}-x86_64-unknown-linux-musl"
+          curl -fsSL -o "$RUNNER_TEMP/cargo-about.tar.gz" \
+            "https://github.com/EmbarkStudios/cargo-about/releases/download/${CARGO_ABOUT_VERSION}/${name}.tar.gz"
+          echo "${CARGO_ABOUT_SHA256}  $RUNNER_TEMP/cargo-about.tar.gz" | sha256sum -c -
+          mkdir -p "$HOME/.local/bin"
+          tar -xzf "$RUNNER_TEMP/cargo-about.tar.gz" -C "$HOME/.local/bin" --strip-components=1 "${name}/cargo-about"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      # --fail is what makes an unreadable licence stop the check; this test proves it.
+      - name: cargo-about stops on a crate with an unreadable licence
+        run: scripts/test-notices-fail.sh
+      - name: THIRD-PARTY-NOTICES is up to date
+        run: scripts/notices.sh --check
+
+  # The window. gpui has its own Windows (Direct3D 11) and macOS (Metal) backends, and this is
+  # the gate of the whole project: the window must build, open and draw on both systems before
+  # anything else is built on it. The job
+  #   1. lints and tests the program,
+  #   2. starts it in smoke mode (a debug build with the `smoke` feature), which draws the window
+  #      into a PNG in the light and in the dark theme and checks the background colour, that
+  #      something is drawn and that the built-in font is loaded,
+  #   3. builds the release binary, packages it without signing (NSIS on Windows, .app and dmg
+  #      on macOS) and looks inside the installers for LICENSE and THIRD-PARTY-NOTICES.
+  # The screenshots and the installers are uploaded as artifacts.
+  launcher:
+    name: Launcher (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows
+            os: windows-latest
+            formats: nsis
+          - name: macos
+            os: macos-latest
+            formats: app,dmg
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install
+          if [ "$RUNNER_OS" = macOS ]; then
+            rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          fi
+          rustc --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ${{ matrix.name }}
+
+      - run: cargo clippy --locked -p hedgerow --all-targets -- -D warnings
+      - run: cargo test --locked -p hedgerow
+
+      # The gate. Each run opens the real window, waits for it to draw, and exits 0 only when
+      # the checks in crates/launcher/src/smoke.rs pass.
+      - name: Window smoke test (light theme)
+        timeout-minutes: 15
+        env:
+          HEDGEROW_SMOKE_SCREENSHOT: ${{ github.workspace }}/screenshots/${{ matrix.name }}-light.png
+          HEDGEROW_SMOKE_THEME: light
+        run: |
+          mkdir -p screenshots
+          cargo run --locked -p hedgerow --features smoke
+      - name: Window smoke test (dark theme)
+        timeout-minutes: 5
+        env:
+          HEDGEROW_SMOKE_SCREENSHOT: ${{ github.workspace }}/screenshots/${{ matrix.name }}-dark.png
+          HEDGEROW_SMOKE_THEME: dark
+        run: cargo run --locked -p hedgerow --features smoke
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ !cancelled() }}
+        with:
+          name: screenshots-${{ matrix.name }}
+          path: screenshots/*
+          if-no-files-found: error
+          retention-days: 14
+
+      # The release binary, then the installers (unsigned: signing is switched on later by
+      # adding secrets, as in the other Hedgerow apps).
+      - name: Build the release binary
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            scripts/universal-macos.sh
+          else
+            cargo build --release --locked -p hedgerow
+          fi
+      - name: Install cargo-packager
+        run: cargo install cargo-packager --locked --version 0.11.8
+      - name: Package (no signing)
+        run: cargo packager --release --formats ${{ matrix.formats }}
+      - name: Collect the installers
+        run: |
+          ls -la out
+          find out -maxdepth 1 -type f \( -name '*-setup.exe' -o -name '*.dmg' \) -print
+      - name: Unpack the installers
+        run: scripts/unpack-installer.sh ${{ matrix.name }} out "$RUNNER_TEMP/unpacked"
+      - name: The installers carry the licence texts
+        run: node scripts/check-installer-legal.mjs ${{ matrix.name }} "$RUNNER_TEMP/unpacked"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: installers-${{ matrix.name }}
+          path: |
+            out/*-setup.exe
+            out/*.dmg
+          if-no-files-found: error
+          retention-days: 7
