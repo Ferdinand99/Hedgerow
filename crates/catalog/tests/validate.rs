@@ -1,0 +1,455 @@
+mod support;
+
+use hedgerow_catalog::{
+    parse_and_validate, Catalog, CatalogError, License, Theme, MAX_CATALOG_BYTES, MAX_LIFETIME,
+    SCHEMA_VERSION,
+};
+use serde_json::{json, Value};
+use support::*;
+
+fn parse(bytes: &[u8]) -> Result<Catalog, CatalogError> {
+    parse_and_validate(bytes)
+}
+
+/// The fixture after `change`, expected to be refused for the field `field`.
+fn invalid(field: &str, change: impl FnOnce(&mut Value)) {
+    match parse(&with(change)) {
+        Err(CatalogError::Invalid { field: got, reason }) => {
+            assert_eq!(got, field, "wrong field (reason: {reason})");
+            assert!(!reason.is_empty());
+        }
+        other => panic!("expected Invalid for {field}, got {other:?}"),
+    }
+}
+
+fn app(v: &mut Value) -> &mut Value {
+    &mut v["apps"][0]
+}
+
+#[test]
+fn the_fixture_is_valid() {
+    let c = parse(&fixture_bytes()).unwrap();
+    assert_eq!(c.schema, SCHEMA_VERSION);
+    assert_eq!(c.seq, 1000);
+    assert_eq!(c.apps[0].id.as_str(), "nimble-newt");
+    assert_eq!(c.apps[0].screenshots[0].theme, Theme::Light);
+    assert_eq!(c.apps[0].license, License::Free);
+    assert!(c.apps[0].platforms.windows_x86_64.is_some());
+    assert!(c.apps[0].platforms.darwin_universal.is_some());
+    assert!(c.apps[1].platforms.darwin_universal.is_none());
+    assert_eq!(
+        c.apps[1]
+            .platforms
+            .windows_x86_64
+            .as_ref()
+            .unwrap()
+            .msix_family
+            .as_deref(),
+        Some("OplandTechNettverk.PatientPartridge_abcdefghijklmn")
+    );
+}
+
+#[test]
+fn the_limits_are_the_planned_ones() {
+    assert_eq!(SCHEMA_VERSION, 1);
+    assert_eq!(MAX_CATALOG_BYTES, 1 << 20);
+    assert_eq!(MAX_LIFETIME.as_secs(), 30 * 24 * 3600);
+    assert_eq!(
+        hedgerow_catalog::CATALOG_URL,
+        "https://hedgerow.tools/catalog/v1/catalog.json"
+    );
+    assert_eq!(
+        hedgerow_catalog::CATALOG_SIG_URL,
+        "https://hedgerow.tools/catalog/v1/catalog.json.sig"
+    );
+}
+
+#[test]
+fn unknown_fields_are_ignored() {
+    // The fixture carries unknown fields at the top and in an app.
+    assert!(parse(&fixture_bytes()).is_ok());
+    let extra = with(|v| {
+        app(v)["platforms"]["windows_x86_64"]["next_year"] = json!("x");
+        v["apps"][0]["screenshots"][0]["caption"] = json!("x");
+    });
+    assert!(parse(&extra).is_ok());
+}
+
+#[test]
+fn license_required_parses() {
+    let c = parse(&fixture_bytes()).unwrap();
+    assert_eq!(c.apps[1].license, License::Required);
+    let c = parse(&with(|v| {
+        app(v)["features"][0]["license"] = json!("required")
+    }))
+    .unwrap();
+    assert_eq!(c.apps[0].features[0].license, License::Required);
+}
+
+#[test]
+fn unknown_license_is_bad_json() {
+    assert!(matches!(
+        parse(&with(|v| app(v)["license"] = json!("premium"))),
+        Err(CatalogError::BadJson(_))
+    ));
+}
+
+#[test]
+fn schema_2_is_unsupported() {
+    // Even when the rest of the file has a shape this version does not know.
+    let bytes = serde_json::to_vec(&json!({ "schema": 2, "something": "else" })).unwrap();
+    assert!(matches!(
+        parse(&bytes),
+        Err(CatalogError::UnsupportedSchema(2))
+    ));
+    assert!(matches!(
+        parse(&with(|v| v["schema"] = json!(0))),
+        Err(CatalogError::UnsupportedSchema(0))
+    ));
+}
+
+#[test]
+fn missing_schema_or_non_json_is_bad_json() {
+    assert!(matches!(parse(b"{}"), Err(CatalogError::BadJson(_))));
+    assert!(matches!(parse(b"nope"), Err(CatalogError::BadJson(_))));
+    assert!(matches!(parse(b""), Err(CatalogError::BadJson(_))));
+    assert!(matches!(
+        parse(&with(|v| {
+            v.as_object_mut().unwrap().remove("apps");
+        })),
+        Err(CatalogError::BadJson(_))
+    ));
+}
+
+#[test]
+fn duplicate_json_keys_are_refused() {
+    let text = String::from_utf8(fixture_bytes()).unwrap();
+    let doubled = text.replacen("\"seq\": 1000,", "\"seq\": 1000, \"seq\": 1,", 1);
+    assert_ne!(text, doubled);
+    assert!(matches!(
+        parse(doubled.as_bytes()),
+        Err(CatalogError::BadJson(_))
+    ));
+}
+
+#[test]
+fn oversized_input_is_too_large() {
+    assert!(matches!(
+        parse(&vec![b' '; MAX_CATALOG_BYTES + 1]),
+        Err(CatalogError::TooLarge)
+    ));
+}
+
+#[test]
+fn lifetime_over_30_days_is_invalid() {
+    invalid("expires_at", |v| {
+        v["expires_at"] = json!("2027-01-12T00:00:01Z")
+    });
+}
+
+#[test]
+fn lifetime_of_exactly_30_days_is_valid() {
+    assert!(parse(&with(|v| v["expires_at"] = json!("2027-01-12T00:00:00Z"))).is_ok());
+}
+
+#[test]
+fn expiry_not_after_generation_is_invalid() {
+    invalid("expires_at", |v| {
+        v["expires_at"] = v["generated_at"].clone()
+    });
+    invalid("expires_at", |v| {
+        v["expires_at"] = json!("2026-12-01T00:00:00Z")
+    });
+}
+
+#[test]
+fn unparsable_time_is_bad_json() {
+    assert!(matches!(
+        parse(&with(|v| v["generated_at"] = json!("yesterday"))),
+        Err(CatalogError::BadJson(_))
+    ));
+}
+
+#[test]
+fn http_url_is_invalid() {
+    invalid("latest_json_url", |v| {
+        app(v)["latest_json_url"] =
+            json!("http://github.com/Ferdinand99/Nimble-Newt/releases/latest/download/latest.json")
+    });
+    invalid("icon_url", |v| {
+        app(v)["icon_url"] = json!("http://hedgerow.tools/catalog/v1/icons/x.png")
+    });
+    invalid("homepage", |v| {
+        app(v)["homepage"] = json!("http://hedgerow.tools/x/")
+    });
+}
+
+#[test]
+fn icon_on_foreign_host_is_invalid() {
+    invalid("icon_url", |v| {
+        app(v)["icon_url"] = json!("https://example.com/icon.png")
+    });
+}
+
+#[test]
+fn look_alike_hosts_are_invalid() {
+    for url in [
+        "https://hedgerow.tools.evil.example/i.png",
+        "https://evilhedgerow.tools/i.png",
+        "https://hedgerow.tools@evil.example/i.png",
+        "https://evil.example/hedgerow.tools/i.png",
+        "https://sub.hedgerow.tools/i.png",
+        "https://hedgerow.tools:8443/i.png",
+        "https://user:pw@hedgerow.tools/i.png",
+        "https://127.0.0.1/i.png",
+    ] {
+        invalid("icon_url", |v| app(v)["icon_url"] = json!(url));
+    }
+}
+
+#[test]
+fn host_case_and_trailing_dot_are_handled() {
+    // The URL parser lowercases the host, so the capital letters are fine ...
+    assert!(parse(&with(
+        |v| app(v)["icon_url"] = json!("https://HedgeRow.Tools/i.png")
+    ))
+    .is_ok());
+    // ... but a trailing dot is another name.
+    invalid("icon_url", |v| {
+        app(v)["icon_url"] = json!("https://hedgerow.tools./i.png")
+    });
+}
+
+#[test]
+fn screenshot_on_foreign_host_is_invalid() {
+    invalid("screenshots.url", |v| {
+        app(v)["screenshots"][0]["url"] = json!("https://example.com/s.png")
+    });
+}
+
+#[test]
+fn latest_json_outside_github_account_is_invalid() {
+    for url in [
+        "https://github.com/Someone-Else/Nimble-Newt/releases/latest/download/latest.json",
+        "https://github.com/Ferdinand99x/Nimble-Newt/releases/latest/download/latest.json",
+        "https://github.com/ferdinand99/Nimble-Newt/releases/latest/download/latest.json",
+        "https://github.com/Ferdinand99/../Evil/Repo/releases/latest/download/latest.json",
+        "https://github.com/Ferdinand99/%2e%2e/Evil/Repo/latest.json",
+        "https://github.com/Ferdinand99/%2E%2E/Evil/Repo/latest.json",
+        "https://github.com//Ferdinand99/x/latest.json",
+        "https://github.com/",
+        "https://raw.githubusercontent.com/Ferdinand99/Nimble-Newt/main/latest.json",
+        "https://github.com.evil.example/Ferdinand99/x/latest.json",
+        "https://github.com@evil.example/Ferdinand99/x/latest.json",
+        "https://api.github.com/repos/Ferdinand99/Nimble-Newt/releases/assets/1",
+    ] {
+        invalid("latest_json_url", |v| {
+            app(v)["latest_json_url"] = json!(url)
+        });
+    }
+}
+
+#[test]
+fn min_version_above_latest_is_invalid() {
+    invalid("min_version", |v| app(v)["min_version"] = json!("0.9.0"));
+}
+
+#[test]
+fn min_version_equal_to_latest_is_valid() {
+    assert!(parse(&with(|v| app(v)["min_version"] = json!("0.3.0"))).is_ok());
+}
+
+#[test]
+fn pre_release_ordering_is_semver() {
+    // 0.3.0-rc.1 < 0.3.0, so a minimum of 0.3.0 above a latest of 0.3.0-rc.1 is invalid.
+    invalid("min_version", |v| {
+        app(v)["latest_version"] = json!("0.3.0-rc.1");
+        app(v)["min_version"] = json!("0.3.0");
+    });
+}
+
+#[test]
+fn bad_version_is_bad_json() {
+    assert!(matches!(
+        parse(&with(|v| app(v)["latest_version"] = json!("v1"))),
+        Err(CatalogError::BadJson(_))
+    ));
+}
+
+#[test]
+fn duplicate_ids_are_invalid() {
+    invalid("id", |v| v["apps"][1]["id"] = v["apps"][0]["id"].clone());
+}
+
+#[test]
+fn malformed_ids_are_refused() {
+    for id in [
+        "",
+        "Nimble",
+        "has space",
+        "../x",
+        "a/b",
+        "x_y",
+        "ø",
+        &"a".repeat(41),
+    ] {
+        assert!(
+            matches!(
+                parse(&with(|v| app(v)["id"] = json!(id))),
+                Err(CatalogError::BadJson(_))
+            ),
+            "{id:?}"
+        );
+    }
+    assert!(parse(&with(|v| app(v)["id"] = json!("a".repeat(40)))).is_ok());
+    assert!(parse(&with(|v| app(v)["id"] = json!("0-9-a"))).is_ok());
+}
+
+#[test]
+fn exe_name_with_path_is_invalid() {
+    for name in [
+        "..\\evil.exe",
+        "sub\\app.exe",
+        "sub/app.exe",
+        "app.txt",
+        "app.exe.bat",
+        ".exe",
+        "",
+        "C:app.exe",
+        "app:stream.exe",
+        "a..b.exe",
+        "app\n.exe",
+    ] {
+        invalid("exe_name", |v| {
+            app(v)["platforms"]["windows_x86_64"]["exe_name"] = json!(name)
+        });
+    }
+}
+
+#[test]
+fn app_name_with_traversal_is_invalid() {
+    for name in [
+        "../Evil.app",
+        "..\\Evil.app",
+        "a/b.app",
+        "Evil.dmg",
+        ".app",
+        "",
+        "a..b.app",
+        "Evil.app/",
+    ] {
+        invalid("app_name", |v| {
+            app(v)["platforms"]["darwin_universal"]["app_name"] = json!(name)
+        });
+    }
+}
+
+#[test]
+fn bad_bundle_id_is_invalid() {
+    for id in ["", "net opland", "net/opland", "net.opland.é", "a;b"] {
+        invalid("bundle_id", |v| {
+            app(v)["platforms"]["darwin_universal"]["bundle_id"] = json!(id)
+        });
+    }
+}
+
+#[test]
+fn bad_display_name_is_invalid() {
+    invalid("display_name", |v| {
+        app(v)["platforms"]["windows_x86_64"]["display_name"] = json!("")
+    });
+    invalid("display_name", |v| {
+        app(v)["platforms"]["windows_x86_64"]["display_name"] = json!("A\\B")
+    });
+}
+
+#[test]
+fn bad_msix_family_is_invalid() {
+    invalid("msix_family", |v| {
+        v["apps"][1]["platforms"]["windows_x86_64"]["msix_family"] = json!("a b/c")
+    });
+    invalid("msix_family", |v| {
+        v["apps"][1]["platforms"]["windows_x86_64"]["msix_family"] = json!("")
+    });
+}
+
+#[test]
+fn missing_nb_text_is_invalid() {
+    invalid("summary.nb", |v| app(v)["summary"]["nb"] = json!(""));
+    invalid("summary.nb", |v| app(v)["summary"]["nb"] = json!("   "));
+}
+
+#[test]
+fn missing_en_and_description_texts_are_invalid() {
+    invalid("summary.en", |v| app(v)["summary"]["en"] = json!(""));
+    invalid("description.en", |v| {
+        app(v)["description"]["en"] = json!("")
+    });
+    invalid("description.nb", |v| {
+        app(v)["description"]["nb"] = json!("")
+    });
+    invalid("screenshots.alt.nb", |v| {
+        app(v)["screenshots"][0]["alt"]["nb"] = json!("")
+    });
+}
+
+#[test]
+fn empty_name_is_invalid() {
+    invalid("name", |v| app(v)["name"] = json!(" "));
+}
+
+#[test]
+fn a_missing_language_is_bad_json() {
+    assert!(matches!(
+        parse(&with(|v| {
+            app(v)["summary"].as_object_mut().unwrap().remove("nb");
+        })),
+        Err(CatalogError::BadJson(_))
+    ));
+}
+
+#[test]
+fn bad_update_pubkey_is_invalid() {
+    for key in [
+        "",
+        "REPLACE_WITH_APP_KEY",
+        "bm9wZQ==",
+        // A minisign key line without the file around it.
+        "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3",
+    ] {
+        invalid("update_pubkey", |v| app(v)["update_pubkey"] = json!(key));
+    }
+}
+
+#[test]
+fn no_platform_is_invalid() {
+    invalid("platforms", |v| app(v)["platforms"] = json!({}));
+}
+
+#[test]
+fn no_apps_is_valid_but_empty() {
+    assert!(parse(&with(|v| v["apps"] = json!([])))
+        .unwrap()
+        .apps
+        .is_empty());
+}
+
+#[test]
+fn revoked_key_ids_must_look_like_key_ids() {
+    for id in ["", "xyz", "123", "0123456789abcdeg", "0123456789ABCDEF0"] {
+        invalid("revoked_key_ids", |v| v["revoked_key_ids"] = json!([id]));
+    }
+    let c = parse(&with(|v| {
+        v["revoked_key_ids"] = json!(["0123456789ABCDEF", "fedcba9876543210"])
+    }))
+    .unwrap();
+    assert_eq!(c.revoked_key_ids.len(), 2);
+}
+
+#[test]
+fn catalog_round_trips_through_json() {
+    let c = parse(&fixture_bytes()).unwrap();
+    let again = serde_json::to_vec(&c).unwrap();
+    let c2 = parse(&again).unwrap();
+    assert_eq!(c, c2);
+}
