@@ -238,8 +238,8 @@ fn check_place(target: &Path, expected_id: &str) -> Result<(), PlatformError> {
                 Err(PlatformError::NotManagedByLauncher)
             }
             Ok(info) if info.bundle_id == expected_id => Ok(()),
-            Ok(info) => Err(PlatformError::IdentityMismatch {
-                expected: expected_id.to_string(),
+            Ok(info) => Err(PlatformError::NameTaken {
+                location: target.to_path_buf(),
                 found: info.bundle_id,
             }),
             Err(_) => Err(PlatformError::Io(format!(

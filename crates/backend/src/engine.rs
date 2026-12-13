@@ -16,7 +16,7 @@ use hedgerow_catalog::{freshness, AppEntry, AppId, Freshness, TrustedKeys, Verif
 use hedgerow_core::{
     parse_latest, ArtifactError, Installation, LatestManifest, Net, Target, MAX_LATEST_BYTES,
 };
-use hedgerow_platform::Platform;
+use hedgerow_platform::{Platform, PlatformError};
 use jiff::Timestamp;
 use semver::Version;
 use tokio::sync::{watch, Semaphore};
@@ -28,6 +28,7 @@ use crate::deps::AppDeps;
 use crate::errors::{OpError, OpErrorKind};
 use crate::fsutil::{clear_dir, ensure_private_dir};
 use crate::images::ImageCache;
+use crate::instance::InstanceLock;
 use crate::state::{build_state, CatalogSource, Inputs, LauncherState};
 use crate::{Command, Event};
 
@@ -47,10 +48,15 @@ pub(crate) struct Shared {
     pub last_error: Option<OpErrorKind>,
     /// What is installed, by app. An app that is not in the map has not been looked up yet.
     pub installs: HashMap<AppId, Option<Installation>>,
+    /// Apps that the system could not say anything about the last time it was asked.
+    pub detect_failed: HashSet<AppId>,
     /// What `latest.json` of each app said when it was last fetched.
     pub manifests: HashMap<AppId, Result<LatestManifest, ArtifactError>>,
     pub icons: HashMap<Url, PathBuf>,
     pub refreshing: bool,
+    /// False once the check of the folders at the start failed: nothing is installed or written
+    /// to the cache until the program is started again.
+    pub storage_ok: bool,
     /// Whether the leftovers of installs that did not finish have been cleaned up (once per run).
     pub swept: bool,
 }
@@ -69,7 +75,7 @@ pub(crate) struct Ctx {
     pub keys: TrustedKeys,
     pub platform: Arc<dyn Platform>,
     pub data_dir: PathBuf,
-    pub clock: Box<dyn Fn() -> Timestamp + Send + Sync>,
+    pub clock: Arc<dyn Fn() -> Timestamp + Send + Sync>,
     pub launcher_version: Version,
     pub target: Option<Target>,
     pub store: CatalogStore,
@@ -79,6 +85,8 @@ pub(crate) struct Ctx {
     pub busy: Mutex<Busy>,
     /// Set when the backend stops: running downloads end.
     pub shutdown: watch::Sender<bool>,
+    /// Held for as long as the backend runs.
+    _instance_lock: InstanceLock,
     #[cfg(feature = "test-support")]
     pub url_map: Option<crate::deps::UrlMap>,
 }
@@ -114,6 +122,7 @@ impl Drop for RefreshGuard {
 impl Ctx {
     fn new(deps: AppDeps, events: Sender<Event>) -> Ctx {
         let data_dir = deps.data_dir;
+        let clock: Arc<dyn Fn() -> Timestamp + Send + Sync> = Arc::from(deps.clock);
         let store = CatalogStore::new(&data_dir);
         #[cfg(feature = "test-support")]
         let store = match &deps.url_map {
@@ -125,9 +134,9 @@ impl Ctx {
             net_releases: deps.net_releases,
             keys: deps.keys,
             platform: Arc::from(deps.platform),
-            images: ImageCache::new(data_dir.join("images")),
+            images: ImageCache::new(data_dir.join("images")).with_clock(clock.clone()),
             data_dir,
-            clock: deps.clock,
+            clock,
             launcher_version: deps.launcher_version,
             target: deps.target,
             store,
@@ -137,13 +146,16 @@ impl Ctx {
                 source: CatalogSource::Cache,
                 last_error: None,
                 installs: HashMap::new(),
+                detect_failed: HashSet::new(),
                 manifests: HashMap::new(),
                 icons: HashMap::new(),
                 refreshing: false,
+                storage_ok: true,
                 swept: false,
             }),
             busy: Mutex::new(Busy::default()),
             shutdown: watch::channel(false).0,
+            _instance_lock: deps.instance_lock,
             #[cfg(feature = "test-support")]
             url_map: deps.url_map,
         }
@@ -189,6 +201,7 @@ impl Ctx {
             target: self.target,
             launcher_version: &self.launcher_version,
             installs: &shared.installs,
+            detect_failed: &shared.detect_failed,
             manifests: &shared.manifests,
             icons: &shared.icons,
             checking: shared.refreshing,
@@ -282,12 +295,19 @@ impl Ctx {
         let entry = app.clone();
         let found = self
             .blocking(DETECT_TIMEOUT, move || platform.detect(&entry))
-            .await?
-            .map_err(OpError::from)?;
-        self.lock_shared()
-            .installs
-            .insert(app.id.clone(), found.clone());
-        Ok(found)
+            .await?;
+        let mut shared = self.lock_shared();
+        match found {
+            Ok(found) => {
+                shared.detect_failed.remove(&app.id);
+                shared.installs.insert(app.id.clone(), found.clone());
+                Ok(found)
+            }
+            Err(e) => {
+                shared.detect_failed.insert(app.id.clone());
+                Err(OpError::from(e))
+            }
+        }
     }
 
     /// Whether the installed app runs now.
@@ -317,7 +337,12 @@ impl Ctx {
             .await
             .and_then(|r| r);
         if let Err(e) = prepared {
+            // The folders can not be trusted: nothing is installed, and nothing is read from or
+            // written to the cache, until the program is started again.
+            self.lock_shared().storage_ok = false;
             self.send(Event::Failed { id: None, err: e });
+            self.emit_state();
+            return;
         }
 
         let store = self.store.clone();
@@ -377,14 +402,29 @@ impl Ctx {
         let found = self
             .blocking(DETECT_TIMEOUT, move || {
                 list.iter()
-                    .map(|app| (app.id.clone(), platform.detect(app).ok().flatten()))
+                    .map(|app| (app.id.clone(), platform.detect(app)))
                     .collect::<Vec<_>>()
             })
             .await;
         if let Ok(found) = found {
             let mut shared = self.lock_shared();
-            for (id, inst) in found {
-                shared.installs.insert(id, inst);
+            for (id, result) in found {
+                match result {
+                    Ok(inst) => {
+                        shared.detect_failed.remove(&id);
+                        shared.installs.insert(id, inst);
+                    }
+                    // An app with no build for this system is not an error: it is shown as
+                    // unavailable.
+                    Err(PlatformError::NotSupported) => {
+                        shared.detect_failed.remove(&id);
+                        shared.installs.insert(id, None);
+                    }
+                    // The system could not say: the app is not shown as "not installed".
+                    Err(_) => {
+                        shared.detect_failed.insert(id);
+                    }
+                }
             }
         }
     }
@@ -408,6 +448,15 @@ impl Ctx {
     }
 
     async fn refresh_steps(self: &Arc<Self>) {
+        if !self.lock_shared().storage_ok {
+            let err = OpError::new(
+                OpErrorKind::NotWritable,
+                "the folder of the program can not be used; start the program again",
+            );
+            self.lock_shared().last_error = Some(err.kind);
+            self.send(Event::Failed { id: None, err });
+            return;
+        }
         let result = self
             .store
             .refresh(&self.net_catalog, &self.keys, self.now())
@@ -528,36 +577,40 @@ impl Ctx {
             Command::Refresh => {
                 tokio::spawn(async move { ctx.refresh().await });
             }
-            Command::Install(id) => {
-                tokio::spawn(async move {
-                    let result = ctx.install(&id).await;
-                    ctx.finish(Some(id), result, true);
-                });
-            }
-            Command::Uninstall(id) => {
-                tokio::spawn(async move {
-                    let result = ctx.uninstall(&id).await;
-                    ctx.finish(Some(id), result, true);
-                });
-            }
-            Command::Open(id) => {
-                tokio::spawn(async move {
-                    let result = ctx.open(&id).await;
-                    ctx.finish(Some(id), result, false);
-                });
-            }
-            Command::OpenHomepage(id) => {
-                tokio::spawn(async move {
-                    let result = ctx.open_homepage(&id).await;
-                    ctx.finish(Some(id), result, false);
-                });
-            }
+            Command::Install(id) => Self::run_op(ctx, id, Op::Install),
+            Command::Uninstall(id) => Self::run_op(ctx, id, Op::Uninstall),
+            Command::Open(id) => Self::run_op(ctx, id, Op::Open),
+            Command::OpenHomepage(id) => Self::run_op(ctx, id, Op::OpenHomepage),
             Command::Cancel(id) => {
                 if let Some(cancel) = self.lock_busy().cancels.get(&id) {
                     let _ = cancel.send(true);
                 }
             }
         }
+    }
+
+    /// Runs an operation in a task of its own, so that one that panics still ends with a
+    /// `Failed` and not with a window that waits for ever.
+    fn run_op(ctx: Arc<Ctx>, id: AppId, op: Op) {
+        tokio::spawn(async move {
+            let inner = {
+                let (ctx, id) = (ctx.clone(), id.clone());
+                tokio::spawn(async move {
+                    match op {
+                        Op::Install => ctx.install(&id).await,
+                        Op::Uninstall => ctx.uninstall(&id).await,
+                        Op::Open => ctx.open(&id).await,
+                        Op::OpenHomepage => ctx.open_homepage(&id).await,
+                    }
+                })
+            };
+            let result = inner.await.unwrap_or_else(|e| {
+                Err(OpError::other(format!(
+                    "the operation failed unexpectedly: {e}"
+                )))
+            });
+            ctx.finish(Some(id), result, matches!(op, Op::Install | Op::Uninstall));
+        });
     }
 
     /// Tells the window how an operation ended. After a success the state comes first, so that
@@ -576,6 +629,14 @@ impl Ctx {
             }
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum Op {
+    Install,
+    Uninstall,
+    Open,
+    OpenHomepage,
 }
 
 /// Runs the backend until the window drops its end of the commands.
@@ -602,5 +663,5 @@ pub(crate) async fn run(deps: AppDeps, commands: Receiver<Command>, events: Send
         }
     }
     // The window is gone: downloads that are running end, and take their partial files with them.
-    let _ = ctx.shutdown.send(true);
+    ctx.shutdown.send_replace(true);
 }

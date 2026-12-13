@@ -23,8 +23,10 @@
 //!   ([`Installation`], [`Managed`], [`InstallKind`]), which the platform code fills in.
 //! - [`license`]: the place for licences, which version 1 does not support (the store is empty).
 //!
-//! The crate does not read the catalog. It is given the public key and the version as plain
-//! values, so that what is verified here is exactly what the caller chose to trust.
+//! Only [`status`] looks at catalog entries (to say what may be done with an app). What is
+//! verified and downloaded does not read the catalog: [`verify_artifact`] is given the public key
+//! and the version as plain values, so that what is verified is exactly what the caller chose to
+//! trust.
 
 // The test hooks (a client that trusts a test root, a policy for a local server) must never be
 // in a program that is shipped.

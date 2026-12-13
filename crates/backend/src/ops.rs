@@ -86,13 +86,19 @@ async fn cancelled(mut op: watch::Receiver<bool>, mut all: watch::Receiver<bool>
 }
 
 /// Whether `url` is an address that `OpenHomepage` may open: `https://hedgerow.tools/...`, on the
-/// default port, without a user name.
+/// default port, without a user name, and made only of characters that no program that is given
+/// the address as an argument reads as anything else (`explorer.exe` takes a comma for the
+/// separator of switches, for one): letters, digits and `-._~:/?#=&%+@`.
 pub fn is_homepage_url(url: &Url) -> bool {
     url.scheme() == "https"
         && url.host_str() == Some("hedgerow.tools")
         && url.username().is_empty()
         && url.password().is_none()
         && url.port().is_none()
+        && url
+            .as_str()
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-._~:/?#=&%+@".contains(c))
 }
 
 /// Opens the address in the browser of the user with the program of the system, without a shell.
@@ -134,6 +140,15 @@ impl Ctx {
     /// Installs the newest release of the app, or updates it to that.
     pub(crate) async fn install(self: &Arc<Self>, id: &AppId) -> Result<(), OpError> {
         let (guard, cancel) = self.acquire(id, true)?;
+        // The folders were checked at the start; a failed check stays failed, and they are
+        // looked at again now, since they are what everything below is written to.
+        if !self.lock_shared().storage_ok {
+            return Err(OpError::new(
+                OpErrorKind::NotWritable,
+                "the folder of the program can not be used; start the program again",
+            ));
+        }
+        ensure_private_dir(&self.data_dir)?;
         let (app, freshness) = self.app_entry(id)?;
         if freshness != Freshness::Fresh {
             return Err(outdated(freshness));
@@ -174,6 +189,14 @@ impl Ctx {
                 return Err(OpError::new(
                     OpErrorKind::ManagedElsewhere,
                     "the app is installed in a way that updates itself, or that a store looks after",
+                ));
+            }
+            if inst.version.is_none() {
+                // Nothing to compare the offer with: an old copy of `latest.json` could take an
+                // app that updated itself back to an older release.
+                return Err(OpError::new(
+                    OpErrorKind::VersionRejected,
+                    "the installed version can not be read, so no update is made: remove the app and install it again",
                 ));
             }
             if self.is_running(inst).await {
@@ -256,6 +279,18 @@ impl Ctx {
                 return Err(app_running());
             }
         }
+        // The catalog may have been replaced while the file came down (it takes up to 45 minutes):
+        // the app must still be in a fresh catalog, with the key the file was verified with.
+        let (current, now_fresh) = self.app_entry(id)?;
+        if now_fresh != Freshness::Fresh {
+            return Err(outdated(now_fresh));
+        }
+        if !same_install_entry(&current, &app) {
+            return Err(OpError::new(
+                OpErrorKind::CatalogInvalid,
+                "the catalog changed while the file was downloaded; nothing was installed, try again",
+            ));
+        }
         let platform = self.platform.clone();
         let entry = app.clone();
         let installed = self
@@ -316,7 +351,10 @@ impl Ctx {
                 }
             },
             () = cancelled(cancel, self.shutdown.subscribe()) => {
-                return Err(OpError::other("the download was cancelled"));
+                return Err(OpError::new(
+                    OpErrorKind::Cancelled,
+                    "the download was cancelled",
+                ));
             }
         };
         // The last piece may have been left out above: the window should see the end.
@@ -397,6 +435,18 @@ impl Ctx {
         self.blocking(OPEN_TIMEOUT, move || open_in_browser(&url))
             .await?
     }
+}
+
+/// Whether two catalog entries ask for the same install: the same key, the same place to look,
+/// the same way to find and start the app, the same requirements.
+fn same_install_entry(a: &hedgerow_catalog::AppEntry, b: &hedgerow_catalog::AppEntry) -> bool {
+    a.id == b.id
+        && a.update_pubkey == b.update_pubkey
+        && a.latest_json_url == b.latest_json_url
+        && a.min_version == b.min_version
+        && a.min_launcher_version == b.min_launcher_version
+        && a.platforms == b.platforms
+        && a.license == b.license
 }
 
 fn app_running() -> OpError {

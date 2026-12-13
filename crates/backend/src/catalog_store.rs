@@ -10,7 +10,8 @@
 //!   again, also after a restart.
 //!
 //! Files are written all at once (a temporary file, flushed, renamed) and only after the catalog
-//! has been verified. `seen.json` is never silently reset: if it is lost or broken while a
+//! has been verified, and `seen.json` before the catalog files: a catalog is never kept without the
+//! floor and the revocations that go with it, and a refresh stops if they can not be written. `seen.json` is never silently reset: if it is lost or broken while a
 //! catalog is cached, the floor is rebuilt from that catalog (and the revocations it carries), so
 //! deleting the file does not make a rollback possible. (With neither file the launcher has
 //! nothing to compare with, as on a first start.)
@@ -87,6 +88,18 @@ impl CatalogStore {
     /// state of now. `None` for no file, a file that was changed, or one signed with a key that
     /// has been revoked since.
     pub fn load_cached(&self, keys: &TrustedKeys, now: Timestamp) -> Option<VerifiedCatalog> {
+        self.load_cached_with_seen(keys, now)
+            .map(|(verified, _)| verified)
+    }
+
+    /// [`CatalogStore::load_cached`], with the state that was worked out from `seen.json` and
+    /// the cached catalog: what the next catalog is judged against, whether or not `seen.json`
+    /// could be read or written.
+    fn load_cached_with_seen(
+        &self,
+        keys: &TrustedKeys,
+        now: Timestamp,
+    ) -> Option<(VerifiedCatalog, SeenState)> {
         let bytes = read_limited(&self.dir.join(CATALOG_FILE), MAX_CATALOG_BYTES as u64).ok()?;
         let sig = read_limited(&self.dir.join(SIGNATURE_FILE), MAX_SIGNATURE_BYTES as u64).ok()?;
         let sig = String::from_utf8(sig).ok()?;
@@ -105,7 +118,7 @@ impl CatalogStore {
             // Not a reason to stop: the catalog itself is good.
             let _ = self.write_seen(&seen);
         }
-        Some(verified)
+        Some((verified, seen))
     }
 
     /// Downloads the catalog and its signature, checks them and, only if they check out, keeps
@@ -116,9 +129,13 @@ impl CatalogStore {
         keys: &TrustedKeys,
         now: Timestamp,
     ) -> Result<VerifiedCatalog, OpError> {
-        // Restores the floor first if `seen.json` was lost (see the module documentation).
-        let _ = self.load_cached(keys, now);
-        let mut seen = self.read_seen().unwrap_or_default();
+        // What was seen: `seen.json`, or, when it is lost or broken, what the cached catalog
+        // proves (see the module documentation). It is never worked out again from a file that
+        // could not be read just now.
+        let mut seen = match self.load_cached_with_seen(keys, now) {
+            Some((_, seen)) => seen,
+            None => self.read_seen().unwrap_or_default(),
+        };
 
         let catalog_url = self.url(CATALOG_URL);
         let sig_url = self.url(CATALOG_SIG_URL);
@@ -139,6 +156,15 @@ impl CatalogStore {
 
         seen.observe(&verified);
         crate::fsutil::ensure_private_dir(&self.dir)?;
+        // The state first: a catalog is only kept once the floor and the revocations that go with
+        // it are on the disk. If they can not be written, the cache is not touched, and the next
+        // catalog can not be one that was kept without them.
+        self.write_seen(&seen).map_err(|e| {
+            OpError::new(
+                OpErrorKind::NotWritable,
+                format!("seen.json can not be written: {e}"),
+            )
+        })?;
         let write = |name: &str, content: &[u8]| {
             write_atomic(&self.dir.join(name), content).map_err(|e| {
                 let e = OpError::from(e);
@@ -151,7 +177,6 @@ impl CatalogStore {
         };
         write(CATALOG_FILE, &bytes)?;
         write(SIGNATURE_FILE, sig.as_bytes())?;
-        self.write_seen(&seen).map_err(OpError::from)?;
         Ok(verified)
     }
 }

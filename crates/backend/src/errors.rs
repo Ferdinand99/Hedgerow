@@ -41,6 +41,13 @@ pub enum OpErrorKind {
     /// The app needs a licence, which this version does not support yet.
     LicenseRequired,
     DiskFull,
+    /// GitHub (or the server) refused the request because there were too many: try again later.
+    RateLimited,
+    /// The user stopped it. Not a failure to show as one.
+    Cancelled,
+    /// Another program with the same name is where the app would be installed, and is never
+    /// replaced.
+    NameTaken,
     /// Another operation on the same app, or another install, is running.
     Busy,
     /// A folder the launcher keeps its files in can not be written to or is not a plain folder.
@@ -71,10 +78,13 @@ impl OpError {
     /// limit for requests without sign-in, and the text says so. The launcher never sends a token.
     pub(crate) fn from_release_net(e: NetError) -> OpError {
         match e {
-            NetError::Status(code @ (403 | 429)) => OpError::other(format!(
-                "GitHub refused the request (status {code}), probably the rate limit for requests \
-                 without sign-in; try again later."
-            )),
+            NetError::Status(code @ (403 | 429)) => OpError::new(
+                OpErrorKind::RateLimited,
+                format!(
+                    "GitHub refused the request (status {code}), probably the rate limit for \
+                     requests without sign-in; try again later."
+                ),
+            ),
             NetError::Status(404) => OpError::new(
                 OpErrorKind::NotAvailable,
                 "the release was not found (status 404)",
@@ -175,6 +185,7 @@ impl From<PlatformError> for OpError {
             PlatformError::NotManagedByLauncher => OpErrorKind::ManagedElsewhere,
             PlatformError::AppRunning => OpErrorKind::AppRunning,
             PlatformError::PermissionDenied(_) => OpErrorKind::PermissionDenied,
+            PlatformError::NameTaken { .. } => OpErrorKind::NameTaken,
             PlatformError::Io(why) if says_disk_full(why) => OpErrorKind::DiskFull,
             PlatformError::Archive(inner) if says_disk_full(&inner.to_string()) => {
                 OpErrorKind::DiskFull

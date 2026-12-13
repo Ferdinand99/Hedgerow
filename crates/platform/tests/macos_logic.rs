@@ -360,10 +360,7 @@ fn install_bundle_does_not_replace_another_app_of_the_same_name() {
     make_bundle(&apps, NN_APP, "com.someone.else", "9.0.0");
     let artifact = verified_app(&dl, NN_APP, NN_ID, "2.0.0");
     let r = install_bundle(artifact, &apps.join(NN_APP), NN_ID);
-    assert!(
-        matches!(r, Err(PlatformError::IdentityMismatch { .. })),
-        "{r:?}"
-    );
+    assert!(matches!(r, Err(PlatformError::NameTaken { .. })), "{r:?}");
     assert_eq!(
         read_bundle_info(&apps.join(NN_APP)).unwrap().bundle_id,
         "com.someone.else"
@@ -521,10 +518,7 @@ fn install_is_refused_when_both_folders_hold_another_app_of_that_name() {
     let (dl, _) = dirs(d.path());
     let artifact = verified_app(&dl, NN_APP, NN_ID, "2.0.0");
     let r = p.install_impl(&nn_app(), artifact, None);
-    assert!(
-        matches!(r, Err(PlatformError::IdentityMismatch { .. })),
-        "{r:?}"
-    );
+    assert!(matches!(r, Err(PlatformError::NameTaken { .. })), "{r:?}");
 }
 
 #[test]

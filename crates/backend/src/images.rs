@@ -8,9 +8,11 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::sync::Arc;
+use std::time::SystemTime;
 
 use hedgerow_core::Net;
+use jiff::{SignedDuration, Timestamp};
 use sha2::{Digest, Sha256};
 use url::Url;
 
@@ -21,7 +23,7 @@ use crate::fsutil::{ensure_private_dir, write_atomic};
 pub const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 /// A picture on the disk is used as it is for this long; after that it is fetched again (and the
 /// old one is used if that fails), so a changed icon arrives in the end.
-const FRESH_FOR: Duration = Duration::from_secs(24 * 3600);
+const FRESH_FOR: SignedDuration = SignedDuration::from_hours(24);
 
 const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
 
@@ -41,9 +43,19 @@ impl Format {
 }
 
 /// The pictures on the disk.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ImageCache {
     dir: PathBuf,
+    /// The clock the age of a file is judged by (the one the backend was given).
+    clock: Arc<dyn Fn() -> Timestamp + Send + Sync>,
+}
+
+impl std::fmt::Debug for ImageCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImageCache")
+            .field("dir", &self.dir)
+            .finish()
+    }
 }
 
 /// The kind of picture these bytes are, from the bytes themselves and not from what the server
@@ -102,8 +114,18 @@ fn hash_name(url: &Url) -> String {
 }
 
 impl ImageCache {
+    /// A cache in `dir` that goes by the clock of the computer.
     pub fn new(dir: impl Into<PathBuf>) -> ImageCache {
-        ImageCache { dir: dir.into() }
+        ImageCache {
+            dir: dir.into(),
+            clock: Arc::new(Timestamp::now),
+        }
+    }
+
+    /// The same, going by `clock` (the one of the backend, so that a test clock is honoured).
+    pub fn with_clock(mut self, clock: Arc<dyn Fn() -> Timestamp + Send + Sync>) -> ImageCache {
+        self.clock = clock;
+        self
     }
 
     pub fn dir(&self) -> &Path {
@@ -128,10 +150,11 @@ impl ImageCache {
     pub async fn get(&self, net: &Net, url: &Url) -> Result<PathBuf, OpError> {
         let old = self.cached(url);
         if let Some((path, modified)) = &old {
-            let age = SystemTime::now()
-                .duration_since(*modified)
-                .unwrap_or(Duration::ZERO);
-            if age < FRESH_FOR {
+            // A file from the future of the clock counts as new.
+            let fresh = Timestamp::try_from(*modified)
+                .map(|made| (self.clock)().duration_since(made) < FRESH_FOR)
+                .unwrap_or(false);
+            if fresh {
                 return Ok(path.clone());
             }
         }

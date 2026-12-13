@@ -13,6 +13,7 @@ use jiff::Timestamp;
 use semver::Version;
 
 use crate::errors::OpError;
+use crate::instance::InstanceLock;
 
 /// Changes an address before it is fetched. Only the tests have one: it sends the addresses of
 /// the catalog and of the releases to a local server. What it gives is still checked against the
@@ -37,6 +38,10 @@ pub struct AppDeps {
     /// The system the program runs on, `None` when it is not supported. (Not in the first list of
     /// fields of the plan: the tests run on Linux and have to say which system they stand in for.)
     pub target: Option<Target>,
+    /// The lock that keeps a second launcher from starting. The backend cleans up downloads and
+    /// unfinished installs when it starts, which is only right while no other launcher runs, so it
+    /// can not be started without the lock; it keeps it until it stops.
+    pub instance_lock: InstanceLock,
     /// Test hook, see [`UrlMap`].
     #[cfg(feature = "test-support")]
     pub url_map: Option<UrlMap>,
@@ -46,7 +51,7 @@ impl AppDeps {
     /// The dependencies of the program as it is shipped: the keys that are built into it, the
     /// network clients for the catalog and for GitHub, the platform of this system and the clock
     /// of the computer. This is the only way to the embedded keys: the tests make their own.
-    pub fn production(data_dir: PathBuf) -> Result<AppDeps, OpError> {
+    pub fn production(data_dir: PathBuf, instance_lock: InstanceLock) -> Result<AppDeps, OpError> {
         if !data_dir.is_absolute() {
             // The installers are started from a path in this folder, and the platform code only
             // starts a file that it is given an absolute path to.
@@ -68,6 +73,7 @@ impl AppDeps {
             clock: Box::new(Timestamp::now),
             launcher_version,
             target: current_target(),
+            instance_lock,
             #[cfg(feature = "test-support")]
             url_map: None,
         })

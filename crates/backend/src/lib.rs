@@ -13,9 +13,9 @@
 //!   from a fresh catalog, only with a file that [`hedgerow_core::verify_artifact`] has checked.
 //! - [`acquire_instance_lock`]: one launcher at a time.
 //!
-//! The launcher must hold the instance lock before it starts the backend: the backend cleans up
-//! downloads and unfinished installs when it starts, which is only right while no other launcher
-//! runs.
+//! The backend can not be started without the instance lock ([`AppDeps::instance_lock`]): it
+//! cleans up downloads and unfinished installs when it starts, which is only right while no other
+//! launcher runs.
 
 // The test hooks (a way to send the catalog and the releases to a local server) must never be in
 // a program that is shipped.

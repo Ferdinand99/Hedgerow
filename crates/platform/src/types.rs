@@ -50,6 +50,12 @@ pub enum PlatformError {
         expected: String,
         found: String,
     },
+    /// Another program of the same name is where the app would be installed. It is never
+    /// replaced. `found` is what it calls itself (its bundle id).
+    NameTaken {
+        location: std::path::PathBuf,
+        found: String,
+    },
     /// The installer of the app ended with this exit code.
     InstallerFailed(i32),
     Archive(ArchiveError),
@@ -68,6 +74,11 @@ impl fmt::Display for PlatformError {
             PlatformError::IdentityMismatch { expected, found } => {
                 write!(f, "expected {expected:?}, found {found:?}")
             }
+            PlatformError::NameTaken { location, found } => write!(
+                f,
+                "another program of the same name ({found:?}) is at {}",
+                location.display()
+            ),
             PlatformError::InstallerFailed(code) => {
                 write!(f, "the installer ended with the code {code}")
             }

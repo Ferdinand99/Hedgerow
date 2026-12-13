@@ -4,7 +4,7 @@
 //! (which freshness, which status, which buttons) are the ones of `hedgerow_core::app_view` and
 //! nothing else.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use hedgerow_catalog::{freshness, AppEntry, AppId, Freshness, VerifiedCatalog};
@@ -88,6 +88,8 @@ pub(crate) struct Inputs<'a> {
     pub target: Option<Target>,
     pub launcher_version: &'a Version,
     pub installs: &'a HashMap<AppId, Option<Installation>>,
+    /// Apps that the system could not say anything about.
+    pub detect_failed: &'a HashSet<AppId>,
     pub manifests: &'a HashMap<AppId, Result<LatestManifest, ArtifactError>>,
     pub icons: &'a HashMap<Url, PathBuf>,
     /// Whether the releases are being asked for what they offer now.
@@ -131,6 +133,12 @@ pub(crate) fn build_state(i: &Inputs<'_>) -> LauncherState {
                 fresh,
                 i.launcher_version,
             );
+            if i.detect_failed.contains(&app.id)
+                && !matches!(view.status, hedgerow_core::AppStatus::Unavailable(_))
+            {
+                view.status = hedgerow_core::AppStatus::DetectionFailed;
+                view.actions = hedgerow_core::Actions::NONE;
+            }
             // Waiting for the answer of the release: shown as such, and not as a final status.
             if i.checking && manifest.is_none() && fresh == Freshness::Fresh {
                 use hedgerow_core::AppStatus;

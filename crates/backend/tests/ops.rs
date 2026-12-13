@@ -210,7 +210,7 @@ async fn second_install_same_app_is_busy() {
     w.expect_error(PP, OpErrorKind::Busy).await;
     // The first one is still the one that runs: stop it.
     w.send(Command::Cancel(id(NN)));
-    let err = w.error_of(NN).await;
+    let err = w.expect_error(NN, OpErrorKind::Cancelled).await;
     assert!(err.detail.contains("cancelled"), "{err}");
     assert!(w.fake.installed_versions().is_empty());
 }
@@ -232,7 +232,7 @@ async fn cancelled_download_leaves_no_file_and_frees_the_app() {
     })
     .await;
     w.send(Command::Cancel(id(NN)));
-    w.error_of(NN).await;
+    w.expect_error(NN, OpErrorKind::Cancelled).await;
     assert_eq!(names(&w.downloads()), Vec::<String>::new());
     // The slot is free: a new try works.
     publish_release(&w.routes, w.server.port, NN, "1.2.3", app_key());
@@ -490,7 +490,7 @@ async fn a_refusal_by_github_is_explained() {
         Reply::Status(403),
     );
     w.send(Command::Install(id(NN)));
-    let err = w.expect_error(NN, OpErrorKind::Other).await;
+    let err = w.expect_error(NN, OpErrorKind::RateLimited).await;
     assert!(err.detail.contains("rate limit"), "{err}");
     assert!(err.detail.contains("try again later"), "{err}");
     w.routes.set(
@@ -498,8 +498,7 @@ async fn a_refusal_by_github_is_explained() {
         Reply::Status(429),
     );
     w.send(Command::Install(id(NN)));
-    let err = w.expect_error(NN, OpErrorKind::Other).await;
-    assert!(err.detail.contains("rate limit"), "{err}");
+    w.expect_error(NN, OpErrorKind::RateLimited).await;
 }
 
 #[tokio::test]
@@ -588,6 +587,12 @@ fn only_pages_on_hedgerow_tools_are_opened() {
     assert!(!ok("https://example.org/hedgerow.tools"));
     assert!(!ok("https://user@hedgerow.tools/x"));
     assert!(!ok("https://hedgerow.tools:8443/x"));
+    // Characters that a program that is given the address could read as something else.
+    assert!(!ok("https://hedgerow.tools/a,b"));
+    assert!(!ok("https://hedgerow.tools/it's"));
+    assert!(!ok("https://hedgerow.tools/a;b"));
+    assert!(!ok("https://hedgerow.tools/a|b"));
+    assert!(ok("https://hedgerow.tools/a-b_c.d/e?f=g&h=i#j"));
     assert!(!ok("file:///C:/Windows/System32/calc.exe"));
     assert!(!ok("javascript:alert(1)"));
 }
@@ -607,7 +612,6 @@ async fn dropping_the_commands_stops_the_backend() {
     assert!(closed.is_ok(), "the backend did not stop");
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn a_downloads_folder_that_is_a_link_is_never_used() {
     let target = tempfile::tempdir().unwrap();
@@ -615,7 +619,7 @@ async fn a_downloads_folder_that_is_a_link_is_never_used() {
     let w = World::start(Options {
         before_start: Some(Box::new({
             let target = target.path().to_path_buf();
-            move |data| std::os::unix::fs::symlink(&target, data.join("downloads")).unwrap()
+            move |data| make_dir_link(&data.join("downloads"), &target)
         })),
         ..Options::default()
     })
@@ -626,5 +630,145 @@ async fn a_downloads_folder_that_is_a_link_is_never_used() {
         unreachable!()
     };
     assert_eq!(err.kind, OpErrorKind::NotWritable, "{err}");
-    assert!(target.path().join("keep.txt").exists());
+    // And it stays so until the program is started again: nothing is installed, and the cache
+    // is neither read nor written.
+    w.send(Command::Install(id(NN)));
+    w.expect_error(NN, OpErrorKind::NotWritable).await;
+    assert_eq!(w.download_hits(), 0);
+    assert!(w.fake.installed_versions().is_empty());
+    assert_eq!(names(target.path()), ["keep.txt"]);
+    assert!(!w.data().join("catalog.json").exists());
+    assert!(!w.data().join("seen.json").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_data_folder_that_becomes_a_link_while_the_program_runs_is_not_installed_into() {
+    let w = World::start(Options::default()).await;
+    w.ready().await;
+    let moved = w.dir.path().join("moved");
+    std::fs::rename(w.data(), &moved).unwrap();
+    make_dir_link(&w.data(), &moved);
+    w.send(Command::Install(id(NN)));
+    w.expect_error(NN, OpErrorKind::NotWritable).await;
+    assert_eq!(w.download_hits(), 0);
+    assert!(w.fake.installed_versions().is_empty());
+}
+
+#[tokio::test]
+async fn the_catalog_expiring_during_the_install_stops_it() {
+    let w = World::start(Options {
+        installed: Some(nsis_user("1.0.0")),
+        ..Options::default()
+    })
+    .await;
+    w.ready().await;
+    // The second look at the process list is the one right before the installer: the catalog
+    // expires between the download and that.
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let clock = w.clock.clone();
+    *w.fake.0.running_hook.lock().unwrap() = Some(std::sync::Arc::new(move || {
+        if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            *clock.lock().unwrap() = "2027-02-01T00:00:00Z".parse().unwrap();
+        }
+    }));
+    w.send(Command::Install(id(NN)));
+    w.expect_error(NN, OpErrorKind::CatalogOutdated).await;
+    assert_eq!(w.download_hits(), 1);
+    assert!(w.fake.installed_versions().is_empty());
+    assert_eq!(names(&w.downloads()), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_catalog_that_changed_the_key_during_the_install_stops_it() {
+    let w = World::start(Options {
+        installed: Some(nsis_user("1.0.0")),
+        ..Options::default()
+    })
+    .await;
+    w.ready().await;
+    // Between the download and the installer a new catalog arrives, in which the app has
+    // another key: the file was checked against a key that is no longer the one of the app.
+    let mut rotated = catalog(1001);
+    rotated["apps"][0]["update_pubkey"] = stranger().public.clone().into();
+    let bytes = bytes_of(&rotated);
+    let signature = sign_catalog(&bytes, primary()).into_bytes();
+    let (routes, commands, data) = (w.routes.clone(), w.handle.commands.clone(), w.data());
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    *w.fake.0.running_hook.lock().unwrap() = Some(std::sync::Arc::new(move || {
+        if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) != 1 {
+            return;
+        }
+        routes.set(
+            "/hedgerow.tools/catalog/v1/catalog.json",
+            Reply::Ok(bytes.clone()),
+        );
+        routes.set(
+            "/hedgerow.tools/catalog/v1/catalog.json.sig",
+            Reply::Ok(signature.clone()),
+        );
+        // A refresh that is already running ignores the command: ask until it is taken.
+        for _ in 0..100 {
+            let _ = commands.try_send(Command::Refresh);
+            std::thread::sleep(Duration::from_millis(200));
+            let cached = std::fs::read(data.join("catalog.json")).unwrap_or_default();
+            if cached == bytes {
+                std::thread::sleep(Duration::from_millis(300));
+                return;
+            }
+        }
+    }));
+    w.send(Command::Install(id(NN)));
+    w.expect_error(NN, OpErrorKind::CatalogInvalid).await;
+    assert!(w.fake.installed_versions().is_empty());
+    assert_eq!(names(&w.downloads()), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn an_installed_version_that_can_not_be_read_is_not_updated() {
+    let w = World::start(Options {
+        installed: Some(nsis_user_unknown()),
+        ..Options::default()
+    })
+    .await;
+    let state = w.ready().await;
+    assert!(matches!(
+        state.apps[0].view.status,
+        AppStatus::Installed { version: None, .. }
+    ));
+    assert!(!state.apps[0].view.actions.update);
+    assert!(state.apps[0].view.actions.open && state.apps[0].view.actions.uninstall);
+    w.send(Command::Install(id(NN)));
+    w.expect_error(NN, OpErrorKind::VersionRejected).await;
+    assert_eq!(w.download_hits(), 0);
+    assert!(w.fake.installed_versions().is_empty());
+}
+
+#[tokio::test]
+async fn another_program_of_the_same_name_is_told_apart() {
+    let w = World::start(Options::default()).await;
+    w.ready().await;
+    w.fake
+        .0
+        .name_taken
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    w.send(Command::Install(id(NN)));
+    let err = w.expect_error(NN, OpErrorKind::NameTaken).await;
+    assert!(err.detail.contains("same name"), "{err}");
+    assert_eq!(names(&w.downloads()), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn an_app_the_system_can_not_look_up_is_not_shown_as_not_installed() {
+    let w = World::start(Options {
+        fail_detect: true,
+        ..Options::default()
+    })
+    .await;
+    let state = w.ready().await;
+    assert_eq!(state.apps[0].view.status, AppStatus::DetectionFailed);
+    assert_eq!(state.apps[0].view.actions, hedgerow_core::Actions::NONE);
+    w.send(Command::Install(id(NN)));
+    w.error_of(NN).await;
+    assert!(w.fake.installed_versions().is_empty());
 }

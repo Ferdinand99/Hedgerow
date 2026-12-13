@@ -18,7 +18,8 @@
 //! 4. A catalog that is not [`Freshness::Fresh`] (expired, or a clock that is wrong) blocks
 //!    install and update. Open, and uninstall of what the launcher installed, keep working.
 //! 5. An installed version at or above the offered one is [`AppStatus::Installed`]: the launcher
-//!    never goes back to an older release, not even when `latest.json` is an old copy.
+//!    never goes back to an older release, not even when `latest.json` is an old copy. An
+//!    installed version that can not be read is never updated either.
 
 use std::cmp::Ordering;
 use std::path::PathBuf;
@@ -88,6 +89,9 @@ pub enum AppStatus {
     /// What the release offers is being fetched. [`app_view`] never gives this: the backend sets
     /// it while the answer is on its way.
     Checking,
+    /// The system could not say whether the app is installed. [`app_view`] never gives this
+    /// either: the backend sets it, and nothing can be done with the app until it can say.
+    DetectionFailed,
 }
 
 /// Which buttons are live.
@@ -238,13 +242,12 @@ pub fn app_view(
         }
         _ => None,
     };
-    // An installed version that can not be read can not be compared: the offer is allowed as a
-    // reinstall of the newest release (it is signed like any other).
-    let reinstall_unknown =
-        installed_version.is_none() && matches!(offer, Some(Ok(Offer::Available(_))));
+    // An installed version that can not be read can not be compared with the offer, so there is
+    // no update: an old copy of `latest.json` would take an app that updated itself back to an
+    // older release. (Uninstall and install again.)
     let actions = Actions {
         install: false,
-        update: fresh && (update_to.is_some() || reinstall_unknown),
+        update: fresh && update_to.is_some(),
         open: true,
         uninstall: true,
     };

@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use hedgerow_backend::{
-    spawn_backend, AppDeps, BackendHandle, Command, Event, LauncherState, OpError, OpErrorKind,
-    UrlMap,
+    acquire_instance_lock, spawn_backend, AppDeps, BackendHandle, Command, Event, LauncherState,
+    OpError, OpErrorKind, UrlMap,
 };
 use hedgerow_catalog::{generate_keypair, sign, AppId, TrustedKeys};
 use hedgerow_core::{
@@ -264,6 +264,10 @@ pub struct FakeInner {
     pub keep_after_uninstall: AtomicBool,
     pub sweeps: Mutex<Vec<Vec<(String, String)>>>,
     pub detect_calls: AtomicUsize,
+    pub fail_detect: AtomicBool,
+    pub name_taken: AtomicBool,
+    /// Called every time the platform is asked whether the app runs.
+    pub running_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 /// A platform that records what it is asked to do. It only ever installs a `VerifiedArtifact`,
@@ -314,6 +318,14 @@ pub fn nsis_user(version: &str) -> Installation {
     }
 }
 
+/// Installed by the launcher, but its version can not be read.
+pub fn nsis_user_unknown() -> Installation {
+    Installation {
+        version: None,
+        ..nsis_user("0.0.0")
+    }
+}
+
 pub fn msi(version: &str) -> Installation {
     Installation {
         kind: InstallKind::Msi,
@@ -329,6 +341,9 @@ impl Platform for Fake {
         app: &hedgerow_catalog::AppEntry,
     ) -> Result<Option<Installation>, PlatformError> {
         self.0.detect_calls.fetch_add(1, Ordering::SeqCst);
+        if self.0.fail_detect.load(Ordering::SeqCst) {
+            return Err(PlatformError::Io("the registry could not be read".into()));
+        }
         // Only the first app is ever installed in these tests.
         if app.id.as_str() != "nimble-newt" {
             return Ok(None);
@@ -337,6 +352,10 @@ impl Platform for Fake {
     }
 
     fn is_running(&self, _inst: &Installation) -> bool {
+        let hook = self.0.running_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
         self.0.running.load(Ordering::SeqCst)
     }
 
@@ -364,6 +383,12 @@ impl Platform for Fake {
             .lock()
             .unwrap()
             .push(artifact.file_name().to_string());
+        if self.0.name_taken.load(Ordering::SeqCst) {
+            return Err(PlatformError::NameTaken {
+                location: PathBuf::from("/Applications/Nimble Newt.app"),
+                found: "com.example.other".into(),
+            });
+        }
         if self.0.fail_install.load(Ordering::SeqCst) {
             return Err(PlatformError::InstallerFailed(1));
         }
@@ -423,6 +448,8 @@ pub struct Options {
     pub before_start: Option<Prepare>,
     pub target: Option<Target>,
     pub catalog_seq: u64,
+    /// The platform can not say what is installed.
+    pub fail_detect: bool,
     /// The clock when the backend starts.
     pub clock: &'static str,
 }
@@ -437,6 +464,7 @@ impl Default for Options {
             before_start: None,
             target: Some(Target::WindowsX64),
             catalog_seq: 1000,
+            fail_detect: false,
             clock: "2026-12-14T00:00:00Z",
         }
     }
@@ -475,8 +503,15 @@ impl World {
             std::fs::create_dir_all(&data).unwrap();
             prepare(&data);
         }
+        let instance_lock = {
+            std::fs::create_dir_all(&data).unwrap();
+            acquire_instance_lock(&data).unwrap()
+        };
         let fake = Fake::default();
         fake.set_installation(options.installed);
+        fake.0
+            .fail_detect
+            .store(options.fail_detect, Ordering::SeqCst);
         let clock = Arc::new(Mutex::new(options.clock.parse::<Timestamp>().unwrap()));
         let deps = AppDeps {
             net_catalog: net_for(&server, 0),
@@ -490,6 +525,7 @@ impl World {
             },
             launcher_version: ver(options.launcher),
             target: options.target,
+            instance_lock,
             url_map: Some(url_map(port)),
         };
         let handle = spawn_backend(deps);
@@ -681,4 +717,25 @@ pub async fn store_world(routes: &Routes) -> (TlsServer, Net, UrlMap) {
     let net = net_for(&server, 0);
     let map = url_map(server.port);
     (server, net, map)
+}
+
+/// Makes `link` a link to the folder `target`: a symbolic link on Unix, a junction on Windows
+/// (which needs no rights). Either is a way for a folder of the launcher to lead somewhere else.
+pub fn make_dir_link(link: &Path, target: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let output = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "mklink: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
 }

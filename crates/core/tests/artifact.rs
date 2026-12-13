@@ -478,6 +478,15 @@ fn a_signed_file_name_that_is_not_a_plain_name_gives_no_hint() {
         "bad\"-setup.exe",
         "bad|-setup.exe",
         "-setup.exe",
+        // Names that Windows reserves for devices, in any case, with any extension.
+        "NUL.-setup.exe",
+        "con.-setup.exe",
+        "COM1.-setup.exe",
+        "LPT9 .-setup.exe",
+        // Invisible format characters (a right-to-left override, a zero width space).
+        "evil\u{202e}-setup.exe",
+        "evil\u{200b}-setup.exe",
+        "\u{feff}evil-setup.exe",
     ] {
         let sig = sign_with(key(), b"x", &comment(name, "1.2.3"));
         assert_eq!(
@@ -492,5 +501,20 @@ fn a_signed_file_name_that_is_not_a_plain_name_gives_no_hint() {
         b"x",
         &format!("timestamp:1\tfile:{SETUP_NAME}\tfile:other-setup.exe\tversion:1.2.3"),
     );
+    assert_eq!(signed_file_name_hint(&sig, ArtifactKind::NsisSetup), None);
+}
+
+#[test]
+fn a_signed_file_name_that_does_not_leave_room_for_partial_gives_no_hint() {
+    use hedgerow_core::signed_file_name_hint;
+    let long_enough = format!("{}-setup.exe", "a".repeat(237));
+    assert_eq!(long_enough.len(), 247);
+    let sig = sign_with(key(), b"x", &comment(&long_enough, "1.2.3"));
+    assert_eq!(
+        signed_file_name_hint(&sig, ArtifactKind::NsisSetup).as_deref(),
+        Some(long_enough.as_str())
+    );
+    let too_long = format!("{}-setup.exe", "a".repeat(238));
+    let sig = sign_with(key(), b"x", &comment(&too_long, "1.2.3"));
     assert_eq!(signed_file_name_hint(&sig, ArtifactKind::NsisSetup), None);
 }

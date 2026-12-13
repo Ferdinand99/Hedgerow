@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime};
 
 use hedgerow_backend::{acquire_instance_lock, ImageCache, OpErrorKind, MAX_IMAGE_BYTES};
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 use support::tls_server::Reply;
 use support::*;
 
@@ -172,14 +173,13 @@ fn second_instance_is_busy() {
     let _again = acquire_instance_lock(&d).unwrap();
 }
 
-#[cfg(unix)]
 #[test]
 fn a_data_folder_that_is_a_link_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let real = dir.path().join("real");
     std::fs::create_dir(&real).unwrap();
     let link = dir.path().join("link");
-    std::os::unix::fs::symlink(&real, &link).unwrap();
+    make_dir_link(&link, &real);
     let err = acquire_instance_lock(&link).unwrap_err();
     assert_eq!(err.kind, OpErrorKind::NotWritable, "{err}");
     assert!(names(&real).is_empty());
@@ -194,4 +194,27 @@ fn the_data_folder_is_private_to_the_user() {
     let _lock = acquire_instance_lock(&d).unwrap();
     let mode = std::fs::metadata(&d).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o700);
+}
+
+#[tokio::test]
+async fn the_age_of_a_picture_is_judged_by_the_clock_that_was_given() {
+    let routes = Routes::default();
+    routes.set("/a.png", Reply::Ok(PNG.to_vec()));
+    let server = server(&routes).await;
+    let net = net_for(&server, 0);
+    let dir = tempfile::tempdir().unwrap();
+    let url = server.url("/a.png");
+
+    // A day later by the clock of the program, though the file was written just now.
+    let later = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(30);
+    let cache = ImageCache::new(dir.path().join("images")).with_clock(Arc::new(move || later));
+    cache.get(&net, &url).await.unwrap();
+    let hits = server.hits();
+    cache.get(&net, &url).await.unwrap();
+    assert_eq!(server.hits(), hits + 1);
+
+    // By the clock of the computer the same file is new.
+    let cache = ImageCache::new(dir.path().join("images"));
+    cache.get(&net, &url).await.unwrap();
+    assert_eq!(server.hits(), hits + 1);
 }

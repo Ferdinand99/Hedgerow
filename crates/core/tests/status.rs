@@ -314,7 +314,7 @@ fn not_installed_can_be_installed_when_the_catalog_is_fresh() {
 }
 
 #[test]
-fn an_installed_version_that_can_not_be_read_can_be_reinstalled() {
+fn an_installed_version_that_can_not_be_read_is_never_updated() {
     let unknown = installation(InstallKind::NsisUser, Managed::ByLauncher, None);
     let v = view(
         &app(),
@@ -329,15 +329,10 @@ fn an_installed_version_that_can_not_be_read_can_be_reinstalled() {
             managed: Managed::ByLauncher
         }
     );
-    assert!(v.actions.update && v.actions.open && v.actions.uninstall);
-    // Not while the catalog is not fresh.
-    let v = view(
-        &app(),
-        Some(&unknown),
-        Some(&available("2.0.0")),
-        Freshness::Expired,
-    );
-    assert!(!v.actions.update);
+    // An old copy of latest.json could take an app that updated itself back to an older release:
+    // it can be opened and removed, and nothing more.
+    assert!(!v.actions.update && !v.actions.install);
+    assert!(v.actions.open && v.actions.uninstall);
 }
 
 #[test]

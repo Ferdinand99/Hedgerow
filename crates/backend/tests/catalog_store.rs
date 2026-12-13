@@ -96,6 +96,48 @@ async fn a_failed_refresh_leaves_the_cache_as_it_was() {
     );
 }
 
+#[tokio::test]
+async fn a_seen_json_that_can_not_be_written_stops_the_refresh_and_keeps_the_floor() {
+    let routes = Routes::default();
+    let (server, net, _) = store_world(&routes).await;
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = serve(&routes, &catalog(2000), primary());
+    store(dir.path(), server.port)
+        .refresh(&net, &keys(), now())
+        .await
+        .unwrap();
+    // The file is replaced by a folder: it can neither be read nor written.
+    std::fs::remove_file(dir.path().join("seen.json")).unwrap();
+    std::fs::create_dir(dir.path().join("seen.json")).unwrap();
+
+    // The floor is still the one of the cached catalog: an older catalog is refused.
+    serve(&routes, &catalog(1000), primary());
+    let err = store(dir.path(), server.port)
+        .refresh(&net, &keys(), now())
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, OpErrorKind::CatalogInvalid, "{err}");
+    // A newer one is not kept without the state that goes with it: the cache stays as it was.
+    serve(&routes, &catalog(2001), primary());
+    let err = store(dir.path(), server.port)
+        .refresh(&net, &keys(), now())
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, OpErrorKind::NotWritable, "{err}");
+    assert_eq!(
+        std::fs::read(dir.path().join("catalog.json")).unwrap(),
+        bytes
+    );
+    assert_eq!(
+        store(dir.path(), server.port)
+            .load_cached(&keys(), now())
+            .unwrap()
+            .catalog()
+            .seq,
+        2000
+    );
+}
+
 #[test]
 fn cached_catalog_is_reverified_on_load() {
     let dir = tempfile::tempdir().unwrap();
@@ -167,6 +209,7 @@ async fn offline_start_uses_cache() {
         clock: Box::new(now),
         launcher_version: ver("1.0.0"),
         target: Some(hedgerow_core::Target::WindowsX64),
+        instance_lock: hedgerow_backend::acquire_instance_lock(&data).unwrap(),
         // The addresses lead to a port where nobody listens.
         url_map: Some(url_map(port)),
     };
