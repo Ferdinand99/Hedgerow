@@ -544,7 +544,7 @@ impl MacPlatform {
                 // Nothing of ours is installed (`present` is empty), so whatever is at that
                 // place is another program that has the same name: it is never replaced, and
                 // the app goes to the folder of the user instead. If that place is taken too,
-                // the install is refused below, as an identity mismatch.
+                // the install is refused below with `NameTaken`.
                 if chosen != *user && fs::symlink_metadata(chosen.join(&mac.app_name)).is_ok() {
                     user.clone()
                 } else {

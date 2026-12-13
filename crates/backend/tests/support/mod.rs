@@ -611,7 +611,15 @@ pub fn publish(routes: &Routes, port: u16, options: &Options) {
         app_json("nimble-newt", options.min_launcher),
         app_json("patient-partridge", options.min_launcher),
     ];
-    let value = catalog_value(options.catalog_seq, GENERATED, EXPIRES, apps);
+    let mut value = catalog_value(options.catalog_seq, GENERATED, EXPIRES, apps);
+    value["news"] = json!([{
+        "id": "family-news",
+        "app_name": "Vigilant Vole",
+        "title": { "en": "News", "nb": "Nytt" },
+        "text": { "en": "Something happened.", "nb": "Noe skjedde." },
+        "published_at": "2026-12-12T00:00:00Z",
+        "link": "https://hedgerow.tools/news/family-news/"
+    }]);
     let bytes = bytes_of(&value);
     routes.set(
         "/hedgerow.tools/catalog/v1/catalog.json",
