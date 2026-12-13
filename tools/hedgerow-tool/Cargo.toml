@@ -1,0 +1,40 @@
+[package]
+name = "hedgerow-tool"
+version = "0.0.0"
+edition = "2021"
+license = "PolyForm-Strict-1.0.0"
+publish = false
+description = "Builds, signs and verifies the Hedgerow catalog and the release files of the launcher"
+
+[features]
+# What the tests need: the network code trusts a test root certificate and talks to a local
+# server (HEDGEROW_TOOL_TEST_ROOT, HEDGEROW_TOOL_TEST_PORT). Never enabled in a tool that is
+# installed or run for real; CI checks that the shipped binary does not contain it.
+test-support = ["hedgerow-core/test-support"]
+
+[dependencies]
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+hedgerow-catalog = { path = "../../crates/catalog", features = ["sign"] }
+hedgerow-core = { path = "../../crates/core" }
+jiff = "1"
+# Asks for the password of a new key without showing it.
+rpassword = "7"
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "macros", "fs"] }
+url = "2"
+zeroize = "1"
+
+[dev-dependencies]
+assert_cmd = "2"
+# The tests turn on test-support for this package (as hedgerow-core does for itself).
+hedgerow-tool = { path = ".", features = ["test-support"] }
+predicates = "3"
+# The local HTTPS server of the tests (crates/core/tests/support/tls_server.rs is included).
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "fs", "io-util", "net", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }

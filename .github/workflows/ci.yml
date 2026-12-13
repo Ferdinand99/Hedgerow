@@ -43,6 +43,10 @@ jobs:
       - run: cargo test --locked --workspace --exclude hedgerow
       - name: Script tests
         run: node --test scripts/*.test.mjs
+      # The launcher only verifies; the signing code (minisign) belongs to hedgerow-tool. And the
+      # tool built for use has no test hooks.
+      - name: The launcher does not link the signing code, the tool has no test hooks
+        run: scripts/check-dependencies.sh
 
   # The network code and the check of downloaded files depend on the system: file locking on
   # Windows, certificate and socket handling everywhere. The tests of hedgerow-core also run on

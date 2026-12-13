@@ -1,0 +1,43 @@
+{
+  "version": "0.5.0",
+  "notes": "## [0.5.0](https://github.com/Ferdinand99/Nimble-Newt/compare/v0.4.1...v0.5.0) (2026-12-07)\n\n\n### Features\n\n* **compare:** compare a tab with its saved version ([#71](https://github.com/Ferdinand99/Nimble-Newt/issues/71)) ([73c5606](https://github.com/Ferdinand99/Nimble-Newt/commit/73c56069252356580e7b2453a6e855dceb519592))\n* **editorconfig:** follow the project's .editorconfig ([#70](https://github.com/Ferdinand99/Nimble-Newt/issues/70)) ([5d0cae3](https://github.com/Ferdinand99/Nimble-Newt/commit/5d0cae3794e54372eb28eddc1d8ff8b395063b4d))\n* **extensions:** browse and install from a signed catalogue ([#77](https://github.com/Ferdinand99/Nimble-Newt/issues/77)) ([a5712fc](https://github.com/Ferdinand99/Nimble-Newt/commit/a5712fccec627029a888165a44ba58a8a151913a))\n* **extensions:** sandboxed panels that run no extension script ([#76](https://github.com/Ferdinand99/Nimble-Newt/issues/76)) ([0084b21](https://github.com/Ferdinand99/Nimble-Newt/commit/0084b21a08e206058e7fed16afa5524b84b86916))\n* **extensions:** ship the real catalogue public key ([#80](https://github.com/Ferdinand99/Nimble-Newt/issues/80)) ([94ccb2b](https://github.com/Ferdinand99/Nimble-Newt/commit/94ccb2bc231f9aa2008fde1c996d1df8a34f8c32))\n* **git:** show changes against HEAD in the gutter and the branch in the status bar ([#72](https://github.com/Ferdinand99/Nimble-Newt/issues/72)) ([8d3c15e](https://github.com/Ferdinand99/Nimble-Newt/commit/8d3c15e22fe506210a536e4370f1bc0ae7ca59ab))\n* **large-files:** edit files above 256 MB without loading them ([#75](https://github.com/Ferdinand99/Nimble-Newt/issues/75)) ([e3f2d93](https://github.com/Ferdinand99/Nimble-Newt/commit/e3f2d93e99273bd08a52e61e07f05428e61f23f7))\n* **spellcheck:** check spelling in prose, comments and strings ([#73](https://github.com/Ferdinand99/Nimble-Newt/issues/73)) ([ecfb485](https://github.com/Ferdinand99/Nimble-Newt/commit/ecfb485c39c9525c7ac37b8af287f25c15d1234a))\n* **split:** show two different tabs side by side, both editable ([#74](https://github.com/Ferdinand99/Nimble-Newt/issues/74)) ([7a38d93](https://github.com/Ferdinand99/Nimble-Newt/commit/7a38d93ff98dfcda2138eaaca8e1c250934c796f))\n\n\n### Bug Fixes\n\n* 0.5 release review fixes ([#78](https://github.com/Ferdinand99/Nimble-Newt/issues/78)) ([1cbaafb](https://github.com/Ferdinand99/Nimble-Newt/commit/1cbaafb54193477bb0cdbb2c7a49dcca291d1c19))\n* ask again after any change to dropped large-file edits; compare extension names without case ([#79](https://github.com/Ferdinand99/Nimble-Newt/issues/79)) ([6359069](https://github.com/Ferdinand99/Nimble-Newt/commit/635906943e123abcdc1ec41b2b4d707149ec560a))\n* **deps:** update serde_json to 1.0.157 for RUSTSEC-2026-0649 ([#82](https://github.com/Ferdinand99/Nimble-Newt/issues/82)) ([629738e](https://github.com/Ferdinand99/Nimble-Newt/commit/629738ea5456efb0ff8b01cb694439fcc6113372))",
+  "pub_date": "2026-12-07T15:34:19.256Z",
+  "platforms": {
+    "darwin-aarch64": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRclBDNWt0SmdRb2FZSnBNd245ZlpTMzl5R1Nla2UxNDdmeEpHWGYvVWc4K3IyYndFZjRoNTdET05UQkl2WWRGbjFrSWNpT1p5bjN2UkN6QmlIYy82RXVKMU4zTUZRSWdFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NjU3NDk5CWZpbGU6TmltYmxlIE5ld3QuYXBwLnRhci5negl2ZXJzaW9uOjAuNS4wCmQ1NVBJVmxNVThWdzFKVE5hNUl3V1RORzEvWUhZd1BKaFBuTzN1em9QTDVHMmVnd2VsdVloVGM4c0FoZWUxeXZRektOdWZWSGVNeDcyNlFLbmRDZkFRPT0K",
+      "url": "https://api.github.com/repos/Ferdinand99/Nimble-Newt/releases/assets/846175152"
+    },
+    "darwin-x86_64": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRclBDNWt0SmdRb2FZSnBNd245ZlpTMzl5R1Nla2UxNDdmeEpHWGYvVWc4K3IyYndFZjRoNTdET05UQkl2WWRGbjFrSWNpT1p5bjN2UkN6QmlIYy82RXVKMU4zTUZRSWdFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NjU3NDk5CWZpbGU6TmltYmxlIE5ld3QuYXBwLnRhci5negl2ZXJzaW9uOjAuNS4wCmQ1NVBJVmxNVThWdzFKVE5hNUl3V1RORzEvWUhZd1BKaFBuTzN1em9QTDVHMmVnd2VsdVloVGM4c0FoZWUxeXZRektOdWZWSGVNeDcyNlFLbmRDZkFRPT0K",
+      "url": "https://api.github.com/repos/Ferdinand99/Nimble-Newt/releases/assets/846175152"
+    },
+    "darwin-universal": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRclBDNWt0SmdRb2FZSnBNd245ZlpTMzl5R1Nla2UxNDdmeEpHWGYvVWc4K3IyYndFZjRoNTdET05UQkl2WWRGbjFrSWNpT1p5bjN2UkN6QmlIYy82RXVKMU4zTUZRSWdFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NjU3NDk5CWZpbGU6TmltYmxlIE5ld3QuYXBwLnRhci5negl2ZXJzaW9uOjAuNS4wCmQ1NVBJVmxNVThWdzFKVE5hNUl3V1RORzEvWUhZd1BKaFBuTzN1em9QTDVHMmVnd2VsdVloVGM4c0FoZWUxeXZRektOdWZWSGVNeDcyNlFLbmRDZkFRPT0K",
+      "url": "https://api.github.com/repos/Ferdinand99/Nimble-Newt/releases/assets/846175152"
+    },
+    "darwin-aarch64-app": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRclBDNWt0SmdRb2FZSnBNd245ZlpTMzl5R1Nla2UxNDdmeEpHWGYvVWc4K3IyYndFZjRoNTdET05UQkl2WWRGbjFrSWNpT1p5bjN2UkN6QmlIYy82RXVKMU4zTUZRSWdFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NjU3NDk5CWZpbGU6TmltYmxlIE5ld3QuYXBwLnRhci5negl2ZXJzaW9uOjAuNS4wCmQ1NVBJVmxNVThWdzFKVE5hNUl3V1RORzEvWUhZd1BKaFBuTzN1em9QTDVHMmVnd2VsdVloVGM4c0FoZWUxeXZRektOdWZWSGVNeDcyNlFLbmRDZkFRPT0K",
+      "url": "https://api.github.com/repos/Ferdinand99/Nimble-Newt/releases/assets/846175152"
+    },
+    "darwin-x86_64-app": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRclBDNWt0SmdRb2FZSnBNd245ZlpTMzl5R1Nla2UxNDdmeEpHWGYvVWc4K3IyYndFZjRoNTdET05UQkl2WWRGbjFrSWNpT1p5bjN2UkN6QmlIYy82RXVKMU4zTUZRSWdFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NjU3NDk5CWZpbGU6TmltYmxlIE5ld3QuYXBwLnRhci5negl2ZXJzaW9uOjAuNS4wCmQ1NVBJVmxNVThWdzFKVE5hNUl3V1RORzEvWUhZd1BKaFBuTzN1em9QTDVHMmVnd2VsdVloVGM4c0FoZWUxeXZRektOdWZWSGVNeDcyNlFLbmRDZkFRPT0K",
+      "url": "https://api.github.com/repos/Ferdinand99/Nimble-Newt/releases/assets/846175152"
+    },
+    "darwin-universal-app": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRclBDNWt0SmdRb2FZSnBNd245ZlpTMzl5R1Nla2UxNDdmeEpHWGYvVWc4K3IyYndFZjRoNTdET05UQkl2WWRGbjFrSWNpT1p5bjN2UkN6QmlIYy82RXVKMU4zTUZRSWdFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NjU3NDk5CWZpbGU6TmltYmxlIE5ld3QuYXBwLnRhci5negl2ZXJzaW9uOjAuNS4wCmQ1NVBJVmxNVThWdzFKVE5hNUl3V1RORzEvWUhZd1BKaFBuTzN1em9QTDVHMmVnd2VsdVloVGM4c0FoZWUxeXZRektOdWZWSGVNeDcyNlFLbmRDZkFRPT0K",
+      "url": "https://api.github.com/repos/Ferdinand99/Nimble-Newt/releases/assets/846175152"
+    },
+    "windows-x86_64": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRclBDNWt0SmdRb2YzcGpkQUE4VFdkNXBOd3RleG1UQ0gzOVRaQ2NqM0ZFQ0JCUXFSNkE3dnlhN1o4ekkvMWxKb1hWOHFCc2lwY2hiTldsaUVlVThZb2tyc0dyUE5XM0F3PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NjU3NjU0CWZpbGU6TmltYmxlIE5ld3RfMC41LjBfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuNS4wCi96K0Y0SUVQc244ektOSUZNSEhkRGZENm1rY1NDV3F2Y3I4STRpQXlIR0FjMDhxZG5HUkdhdkdaRm9FTEhsZE1VeTQ5U09iTmVEL3FvZHR4dDhwSUF3PT0K",
+      "url": "https://api.github.com/repos/Ferdinand99/Nimble-Newt/releases/assets/846185330"
+    },
+    "windows-x86_64-nsis": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRclBDNWt0SmdRb2YzcGpkQUE4VFdkNXBOd3RleG1UQ0gzOVRaQ2NqM0ZFQ0JCUXFSNkE3dnlhN1o4ekkvMWxKb1hWOHFCc2lwY2hiTldsaUVlVThZb2tyc0dyUE5XM0F3PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NjU3NjU0CWZpbGU6TmltYmxlIE5ld3RfMC41LjBfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuNS4wCi96K0Y0SUVQc244ektOSUZNSEhkRGZENm1rY1NDV3F2Y3I4STRpQXlIR0FjMDhxZG5HUkdhdkdaRm9FTEhsZE1VeTQ5U09iTmVEL3FvZHR4dDhwSUF3PT0K",
+      "url": "https://api.github.com/repos/Ferdinand99/Nimble-Newt/releases/assets/846185330"
+    },
+    "windows-x86_64-msi": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRclBDNWt0SmdRb2Q4ZmN0eHdnb1k3cnJOTGd2VFk4M2NORmhML2lSTG52dnJ4NnBiTkJ1cS83SUIrRGE3VEEyUWEyWm9IM29Rb2swc1pjM2FNd3FiSDFma0JjMjdoRXc4PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NjU3NjU0CWZpbGU6TmltYmxlIE5ld3RfMC41LjBfeDY0X2VuLVVTLm1zaQl2ZXJzaW9uOjAuNS4wCk4yWTU0eDBHQyt1QjkxL21mODdqZG11UTd3QkFGTzl4Z2JqK2c4cEVhMWRrUU5VbmZmb0NyZ0QzZm9LdVJodlJTUURER0JHQ0pQNzZGajZnWmYvZ0NBPT0K",
+      "url": "https://api.github.com/repos/Ferdinand99/Nimble-Newt/releases/assets/846185217"
+    }
+  }
+}
