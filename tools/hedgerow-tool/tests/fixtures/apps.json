@@ -1,0 +1,30 @@
+{
+  "revoked_key_ids": [],
+  "apps": [
+    {
+      "id": "nimble-newt",
+      "name": "Nimble Newt",
+      "summary": { "en": "A small example app", "nb": "En liten eksempelapp" },
+      "description": { "en": "Longer text in English.", "nb": "Lengre tekst på norsk." },
+      "icon_url": "https://hedgerow.tools/assets/apps/nimble-newt.svg",
+      "screenshots": [
+        {
+          "url": "https://hedgerow.tools/assets/apps/screens/nimble-newt/light.png",
+          "alt": { "en": "The main window", "nb": "Hovedvinduet" },
+          "theme": "light"
+        }
+      ],
+      "homepage": "https://hedgerow.tools/Nimble-Newt/",
+      "latest_json_url": "https://github.com/Ferdinand99/Nimble-Newt/releases/latest/download/latest.json",
+      "update_pubkey": "__APP_PUBKEY__",
+      "min_version": "0.1.0",
+      "min_launcher_version": "0.1.0",
+      "platforms": {
+        "windows_x86_64": { "display_name": "Nimble Newt", "exe_name": "nimble-newt.exe" },
+        "darwin_universal": { "bundle_id": "com.example.nimblenewt", "app_name": "Nimble Newt.app" }
+      },
+      "license": "free",
+      "features": []
+    }
+  ]
+}

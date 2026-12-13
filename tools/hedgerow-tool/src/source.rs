@@ -1,0 +1,116 @@
+//! The source file of the catalog (`apps.json` in the hub repository).
+//!
+//! It is the catalog without what the tool fills in: `schema`, `seq`, `generated_at`,
+//! `expires_at` and, per app, `latest_version`. Everything else is written by hand. The source is
+//! read strictly (a field that is not known is an error, so a typo does not silently drop a
+//! setting), and what the tool makes of it is checked again by the rules of the catalog format
+//! before it is written.
+
+use hedgerow_catalog::{
+    AppEntry, AppId, Feature, License, Localized, Platforms, Screenshot, MAX_CATALOG_BYTES,
+};
+use semver::Version;
+use serde::Deserialize;
+use url::Url;
+
+/// The source file as a whole.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceFile {
+    /// Keys that must not be trusted any more (only a catalog signed with the reserve key can
+    /// revoke, see docs/catalog.md).
+    #[serde(default)]
+    pub revoked_key_ids: Vec<String>,
+    pub apps: Vec<SourceApp>,
+}
+
+/// An app of the source: an [`AppEntry`] without `latest_version`, which is read from the release.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceApp {
+    pub id: AppId,
+    pub name: String,
+    pub summary: Localized,
+    pub description: Localized,
+    pub icon_url: Url,
+    #[serde(default)]
+    pub screenshots: Vec<Screenshot>,
+    pub homepage: Url,
+    pub latest_json_url: Url,
+    pub update_pubkey: String,
+    pub min_version: Version,
+    pub min_launcher_version: Version,
+    pub platforms: Platforms,
+    pub license: License,
+    #[serde(default)]
+    pub features: Vec<Feature>,
+}
+
+impl SourceApp {
+    /// The catalog entry for the version the release announces.
+    pub fn into_entry(self, latest_version: Version) -> AppEntry {
+        AppEntry {
+            id: self.id,
+            name: self.name,
+            summary: self.summary,
+            description: self.description,
+            icon_url: self.icon_url,
+            screenshots: self.screenshots,
+            homepage: self.homepage,
+            latest_json_url: self.latest_json_url,
+            update_pubkey: self.update_pubkey,
+            latest_version,
+            min_version: self.min_version,
+            min_launcher_version: self.min_launcher_version,
+            platforms: self.platforms,
+            license: self.license,
+            features: self.features,
+        }
+    }
+}
+
+/// Reads a source file.
+pub fn parse_source(bytes: &[u8]) -> Result<SourceFile, String> {
+    if bytes.len() > MAX_CATALOG_BYTES {
+        return Err("the source file is too large".into());
+    }
+    // The version of an app comes from its release and from nowhere else. Said plainly, because
+    // the generic message of an unknown field would not explain why.
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|e| format!("the source is not JSON: {e}"))?;
+    if let Some(apps) = value.get("apps").and_then(|a| a.as_array()) {
+        for app in apps {
+            if app.get("latest_version").is_some() {
+                let id = app.get("id").and_then(|i| i.as_str()).unwrap_or("?");
+                return Err(format!(
+                    "app {id}: the source must not set latest_version (it is read from the release)"
+                ));
+            }
+        }
+    }
+    serde_json::from_slice(bytes).map_err(|e| format!("the source is not valid: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_source_with_only_revoked_keys_and_no_apps_is_readable() {
+        let source = parse_source(br#"{"apps": []}"#).unwrap();
+        assert!(source.apps.is_empty() && source.revoked_key_ids.is_empty());
+    }
+
+    #[test]
+    fn latest_version_in_the_source_is_refused_by_name() {
+        let err =
+            parse_source(br#"{"apps": [{"id": "x", "latest_version": "1.0.0"}]}"#).unwrap_err();
+        assert!(err.contains("latest_version") && err.contains('x'), "{err}");
+    }
+
+    #[test]
+    fn an_unknown_top_level_field_is_refused() {
+        let err = parse_source(br#"{"apps": [], "seq": 5}"#).unwrap_err();
+        assert!(err.contains("seq"), "{err}");
+    }
+}
