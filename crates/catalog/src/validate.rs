@@ -1,7 +1,8 @@
 //! Reading a catalog and the rules it has to follow.
 //!
 //! The rules keep a signed catalog from pointing the launcher at places it should never go: files
-//! only from `hedgerow.tools`, releases only from the author's GitHub account, names that cannot
+//! only from `hedgerow.tools`, releases only from the app repositories of the author (the list
+//! [`APP_RELEASE_REPOS`], which never holds the hub repository), names that cannot
 //! leave their folder. A signature proves who wrote the catalog; these rules limit what even the
 //! right author can say by mistake.
 
@@ -20,9 +21,15 @@ use crate::{
 const MAX_SEQ_AHEAD_SECONDS: u64 = 7 * 24 * 3600;
 /// The only host that icons, screenshots and homepages may be on.
 const ASSET_HOST: &str = "hedgerow.tools";
-/// The only host that `latest.json` may be on, and the only account on it.
+/// The only host that `latest.json` may be on (the account and repositories: see below).
 const RELEASE_HOST: &str = "github.com";
-const RELEASE_PATH_PREFIX: &str = "/Ferdinand99/";
+/// The GitHub account that publishes the releases of the apps.
+pub const APP_RELEASE_ACCOUNT: &str = "Ferdinand99";
+/// The repositories whose releases a catalog entry may point `latest_json_url` at: one per app.
+/// Adding an app to the catalog means adding its repository here (and nothing else in this
+/// file). The hub repository (`Ferdinand99.github.io`, which publishes the catalog itself) and
+/// the launcher repository are deliberately not on the list.
+pub const APP_RELEASE_REPOS: &[&str] = &["Nimble-Newt", "Patient-Partridge"];
 
 /// Reads the bytes as a catalog and checks every rule of the format. The bytes must already have
 /// been verified (see [`crate::load_verified`]); this function does not look at signatures.
@@ -114,10 +121,10 @@ fn validate_app(app: &AppEntry) -> Result<(), CatalogError> {
         localized("screenshots.alt", &screenshot.alt, id)?;
     }
     check_url("latest_json_url", &app.latest_json_url, RELEASE_HOST, id)?;
-    if !app.latest_json_url.path().starts_with(RELEASE_PATH_PREFIX) {
+    if !is_app_release_path(app.latest_json_url.path()) {
         return Err(app_invalid(
             "latest_json_url",
-            "must be a release of the Hedgerow author's GitHub account",
+            "must be a release of one of the app repositories (APP_RELEASE_REPOS)",
         ));
     }
 
@@ -155,6 +162,22 @@ fn validate_app(app: &AppEntry) -> Result<(), CatalogError> {
         validate_mac(m, id)?;
     }
     Ok(())
+}
+
+/// Whether the path is `/<account>/<repository>/releases/<something>` with the account of the
+/// apps and a repository on [`APP_RELEASE_REPOS`], compared exactly (case and all).
+fn is_app_release_path(path: &str) -> bool {
+    let mut parts = path.split('/');
+    let (Some(""), Some(account), Some(repo), Some("releases"), Some(first)) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    account == APP_RELEASE_ACCOUNT && APP_RELEASE_REPOS.contains(&repo) && !first.is_empty()
 }
 
 fn localized(field: &str, text: &Localized, id: &str) -> Result<(), CatalogError> {

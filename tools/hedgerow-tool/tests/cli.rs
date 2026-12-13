@@ -370,17 +370,18 @@ async fn build_fails_when_one_app_fails() {
     let env = Env::start(release("0.3.0")).await;
     let source = env.source(|v| {
         let mut second = v["apps"][0].clone();
-        second["id"] = "ghost-app".into();
-        second["name"] = "Ghost App".into();
+        second["id"] = "patient-partridge".into();
+        second["name"] = "Patient Partridge".into();
         second["latest_json_url"] =
-            "https://github.com/Ferdinand99/Ghost-App/releases/latest/download/latest.json".into();
+            "https://github.com/Ferdinand99/Patient-Partridge/releases/latest/download/latest.json"
+                .into();
         v["apps"].as_array_mut().unwrap().push(second);
     });
     run(env.build(&source))
         .await
         .assert()
         .failure()
-        .stderr(contains("ghost-app"));
+        .stderr(contains("patient-partridge"));
     assert!(!env.path("catalog.json").exists());
 }
 

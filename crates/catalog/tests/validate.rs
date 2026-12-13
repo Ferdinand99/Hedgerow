@@ -1,8 +1,8 @@
 mod support;
 
 use hedgerow_catalog::{
-    parse_and_validate, Catalog, CatalogError, License, Theme, MAX_CATALOG_BYTES, MAX_LIFETIME,
-    SCHEMA_VERSION,
+    parse_and_validate, Catalog, CatalogError, License, Theme, APP_RELEASE_ACCOUNT,
+    APP_RELEASE_REPOS, MAX_CATALOG_BYTES, MAX_LIFETIME, SCHEMA_VERSION,
 };
 use serde_json::{json, Value};
 use support::*;
@@ -248,6 +248,54 @@ fn latest_json_outside_github_account_is_invalid() {
         invalid("latest_json_url", |v| {
             app(v)["latest_json_url"] = json!(url)
         });
+    }
+}
+
+#[test]
+fn latest_json_must_be_in_an_allowlisted_app_repository() {
+    // The hub repository publishes the catalog and the site; it is not an app. The launcher
+    // repository is not an app either (its own releases are found by the self-update, not here).
+    for url in [
+        "https://github.com/Ferdinand99/Ferdinand99.github.io/releases/latest/download/latest.json",
+        "https://github.com/Ferdinand99/Hedgerow/releases/latest/download/latest.json",
+        "https://github.com/Ferdinand99/Unknown-App/releases/latest/download/latest.json",
+        // The repository name is compared as a whole and exactly.
+        "https://github.com/Ferdinand99/nimble-newt/releases/latest/download/latest.json",
+        "https://github.com/Ferdinand99/Nimble-Newt2/releases/latest/download/latest.json",
+        "https://github.com/Ferdinand99/Nimble-Newt.git/releases/latest/download/latest.json",
+        // Only the releases of a repository, not its files, pages or archives.
+        "https://github.com/Ferdinand99/Nimble-Newt/raw/main/latest.json",
+        "https://github.com/Ferdinand99/Nimble-Newt/blob/main/latest.json",
+        "https://github.com/Ferdinand99/Nimble-Newt/archive/refs/heads/main.zip",
+        "https://github.com/Ferdinand99/Nimble-Newt/releases",
+        "https://github.com/Ferdinand99/Nimble-Newt/releases/",
+        "https://github.com/Ferdinand99/Nimble-Newt",
+        "https://github.com/Ferdinand99/releases/latest/download/latest.json",
+    ] {
+        invalid("latest_json_url", |v| {
+            app(v)["latest_json_url"] = json!(url)
+        });
+    }
+}
+
+#[test]
+fn latest_json_of_every_allowlisted_repository_is_valid() {
+    assert!(!APP_RELEASE_REPOS.is_empty());
+    for repo in APP_RELEASE_REPOS {
+        for tail in ["latest/download/latest.json", "download/v1.2.3/latest.json"] {
+            let url = format!("https://github.com/{APP_RELEASE_ACCOUNT}/{repo}/releases/{tail}");
+            let bytes = with(|v| app(v)["latest_json_url"] = json!(url));
+            assert!(parse(&bytes).is_ok(), "{url}");
+        }
+    }
+}
+
+#[test]
+fn the_allowlist_is_the_planned_one_and_has_no_hub_or_launcher_repository() {
+    assert_eq!(APP_RELEASE_ACCOUNT, "Ferdinand99");
+    assert_eq!(APP_RELEASE_REPOS, ["Nimble-Newt", "Patient-Partridge"]);
+    for not_an_app in ["Ferdinand99.github.io", "Hedgerow"] {
+        assert!(!APP_RELEASE_REPOS.contains(&not_an_app));
     }
 }
 

@@ -55,7 +55,7 @@ pub use model::{
     AppEntry, AppId, Catalog, Feature, InvalidAppId, KeyId, License, Localized, MacTarget,
     Platforms, Screenshot, Theme, WindowsTarget,
 };
-pub use validate::parse_and_validate;
+pub use validate::{parse_and_validate, APP_RELEASE_ACCOUNT, APP_RELEASE_REPOS};
 pub use verify::{
     embedded_keys, load_verified, verify_signature, SeenState, TrustedKeys, VerifiedCatalog,
 };
