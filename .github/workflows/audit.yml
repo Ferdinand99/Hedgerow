@@ -5,10 +5,10 @@ name: Audit
 
 on:
   pull_request:
-    paths: ["**/Cargo.lock", "**/Cargo.toml", ".github/workflows/audit.yml"]
+    paths: ["**/Cargo.lock", "**/Cargo.toml", "deny.toml", ".github/workflows/audit.yml"]
   push:
     branches: [main]
-    paths: ["**/Cargo.lock", "**/Cargo.toml", ".github/workflows/audit.yml"]
+    paths: ["**/Cargo.lock", "**/Cargo.toml", "deny.toml", ".github/workflows/audit.yml"]
   schedule:
     - cron: "17 6 * * 1"
   workflow_dispatch:
