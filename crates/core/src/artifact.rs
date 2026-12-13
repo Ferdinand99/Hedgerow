@@ -242,6 +242,84 @@ fn plain_file_name(name: &str, suffix: &str) -> bool {
             .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':'))
 }
 
+/// The longest file name that is used for a download: the download is first written as
+/// `<name>.partial`, and a file name has at most 255 bytes.
+const MAX_HINT_BYTES: usize = 247;
+
+/// Characters of the Unicode category Cf (format): invisible, and able to make one name look like
+/// another (a right-to-left override can make `exe.fdp` read as `pdf.exe`).
+fn is_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{00AD}' | '\u{0600}'..='\u{0605}' | '\u{061C}' | '\u{06DD}' | '\u{070F}' | '\u{180E}'
+        | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{206F}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}' | '\u{E0001}'
+        | '\u{E0020}'..='\u{E007F}')
+}
+
+/// Whether Windows reserves the name for a device: `CON`, `NUL`, `COM1`, ... in any case, with
+/// any extension (`nul.txt`), and trailing spaces do not help.
+fn is_device_name(name: &str) -> bool {
+    let base = name.split('.').next().unwrap_or("").trim_end_matches(' ');
+    let upper = base.to_uppercase();
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    ["COM", "LPT"].iter().any(|prefix| {
+        upper.strip_prefix(prefix).is_some_and(|n| {
+            matches!(
+                n,
+                "0" | "1"
+                    | "2"
+                    | "3"
+                    | "4"
+                    | "5"
+                    | "6"
+                    | "7"
+                    | "8"
+                    | "9"
+                    | "\u{b9}"
+                    | "\u{b2}"
+                    | "\u{b3}"
+            )
+        })
+    })
+}
+
+/// The file name that a signature says it signed, read WITHOUT checking the signature.
+///
+/// Only for choosing the name under which a download is saved: the platform code runs an installer
+/// only when its file name is the signed one, and the name is in the signature, which can only be
+/// checked once the file is there. The name is accepted only when it is a plain name of the kind of
+/// file that is asked for (see [`ArtifactKind::file_suffix`]) that can also be made on Windows: no
+/// characters that Windows refuses, no trailing dot or space, no device name (`NUL`, `COM1`, ...),
+/// no invisible format characters, and short enough for `<name>.partial` to fit. A name that fails
+/// any of this gives no hint, and nothing is downloaded. [`verify_artifact`] reads the same field
+/// again after the signature has checked out, and that is the name that counts.
+pub fn signed_file_name_hint(sig_b64: &str, kind: ArtifactKind) -> Option<String> {
+    let text = decode_text(sig_b64, MAX_SIGNATURE_B64)?;
+    let signature = Signature::decode(&text).ok()?;
+    let mut found: Option<&str> = None;
+    for field in signature.trusted_comment().split('\t') {
+        if let Some(value) = field.strip_prefix("file:") {
+            if found.replace(value).is_some() {
+                return None;
+            }
+        }
+    }
+    let name = found?;
+    let usable = name.len() <= MAX_HINT_BYTES
+        && plain_file_name(name, kind.file_suffix())
+        && !name
+            .chars()
+            .any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*') || is_format_char(c))
+        && !name.ends_with(['.', ' '])
+        && !is_device_name(name);
+    usable.then(|| name.to_string())
+}
+
 /// Checks `path` against the signature and the public key, and against the signed file name and
 /// version. `sig_b64` and `pubkey_b64` are in the form that Tauri uses (base64 of the minisign
 /// file); `expect` is the version that was offered and `kind` the kind of file that was asked for.

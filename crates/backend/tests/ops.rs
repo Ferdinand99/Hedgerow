@@ -1,0 +1,774 @@
+//! Install, update, uninstall and open, driven through the commands and events of the backend,
+//! against a local HTTPS server and a platform that records what it is asked to do.
+
+mod support;
+
+use std::time::Duration;
+
+use hedgerow_backend::{is_homepage_url, CatalogSource, Command, Event, OpErrorKind, OpEvent};
+use hedgerow_catalog::Freshness;
+use hedgerow_core::{AppStatus, Managed, UnavailableReason};
+use support::tls_server::Reply;
+use support::*;
+use url::Url;
+
+const NN: &str = "nimble-newt";
+const PP: &str = "patient-partridge";
+
+fn progress_of(events: &[Event]) -> Vec<OpEvent> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Progress { ev, .. } => Some(*ev),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn install_runs_platform_only_with_verified_artifact() {
+    let w = World::start(Options::default()).await;
+    let state = w.ready().await;
+    assert_eq!(state.apps[0].view.status, AppStatus::NotInstalled);
+    assert!(state.apps[0].view.actions.install);
+
+    w.send(Command::Install(id(NN)));
+    let events = w.until_end(NN).await;
+    assert!(
+        matches!(events.last(), Some(Event::Done { .. })),
+        "{events:?}"
+    );
+    assert_eq!(w.fake.installed_versions(), [ver("1.2.3")]);
+    // The file carries the name the signature gives (with its space), not the name of the URL.
+    assert_eq!(w.fake.installed_names(), [setup_name("1.2.3")]);
+    // The state that goes with `Done` came first and shows the app as installed.
+    let state = events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            Event::State(s) => Some(s.clone()),
+            _ => None,
+        })
+        .expect("a state before Done");
+    assert!(matches!(
+        state.apps[0].view.status,
+        AppStatus::Installed { .. }
+    ));
+    assert_eq!(w.download_hits(), 1);
+}
+
+#[tokio::test]
+async fn progress_events_arrive_in_order() {
+    let w = World::start(Options::default()).await;
+    w.ready().await;
+    w.send(Command::Install(id(NN)));
+    let events = w.until_end(NN).await;
+    let progress = progress_of(&events);
+    let verifying = progress
+        .iter()
+        .position(|p| *p == OpEvent::Verifying)
+        .expect("Verifying");
+    let installing = progress
+        .iter()
+        .position(|p| *p == OpEvent::Installing)
+        .expect("Installing");
+    assert!(verifying < installing);
+    assert!(progress[..verifying]
+        .iter()
+        .all(|p| matches!(p, OpEvent::Downloading { .. })));
+    assert!(matches!(
+        progress[0],
+        OpEvent::Downloading { received: 0, .. }
+    ));
+    // The last piece is always reported, so the window ends at the full size.
+    assert_eq!(
+        progress[verifying - 1],
+        OpEvent::Downloading {
+            received: payload().len() as u64,
+            total: Some(payload().len() as u64)
+        }
+    );
+    assert_eq!(progress.len() - 1, installing);
+    assert!(matches!(events.last(), Some(Event::Done { .. })));
+}
+
+#[tokio::test]
+async fn bad_artifact_signature_never_reaches_platform() {
+    let w = World::start(Options::default()).await;
+    w.ready().await;
+    // The file is signed with a key that is not the key of the app.
+    publish_release(&w.routes, w.server.port, NN, "1.2.3", stranger());
+    w.send(Command::Install(id(NN)));
+    w.expect_error(NN, OpErrorKind::SignatureInvalid).await;
+    assert!(w.fake.installed_versions().is_empty());
+    assert_eq!(names(&w.downloads()), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_signature_for_another_version_is_rejected_before_the_platform() {
+    let w = World::start(Options::default()).await;
+    w.ready().await;
+    // latest.json says 1.2.3, the signature (correctly made with the key of the app) is of 1.2.2.
+    let file = payload();
+    let sig = sign_app_file(&file, app_key(), &setup_name("1.2.3"), "1.2.2");
+    let latest = serde_json::json!({
+        "version": "1.2.3",
+        "platforms": { "windows-x86_64": {
+            "signature": sig,
+            "url": format!("https://localhost:{}/dl/{NN}/setup.exe", w.server.port),
+        }},
+    });
+    w.routes.set(
+        "/github.com/Ferdinand99/Nimble-Newt/releases/latest/download/latest.json",
+        Reply::Ok(bytes_of(&latest)),
+    );
+    w.send(Command::Install(id(NN)));
+    w.expect_error(NN, OpErrorKind::VersionRejected).await;
+    assert!(w.fake.installed_versions().is_empty());
+}
+
+#[tokio::test]
+async fn install_refused_while_app_runs() {
+    let w = World::start(Options {
+        installed: Some(nsis_user("1.0.0")),
+        ..Options::default()
+    })
+    .await;
+    let state = w.ready().await;
+    assert!(matches!(
+        state.apps[0].view.status,
+        AppStatus::UpdateAvailable { .. }
+    ));
+    w.fake.set_running(true);
+    w.send(Command::Install(id(NN)));
+    w.expect_error(NN, OpErrorKind::AppRunning).await;
+    assert_eq!(w.download_hits(), 0);
+    assert!(w.fake.installed_versions().is_empty());
+    // The same for removing it.
+    w.send(Command::Uninstall(id(NN)));
+    w.expect_error(NN, OpErrorKind::AppRunning).await;
+    assert_eq!(w.fake.uninstalls(), 0);
+    // Nothing was closed: closed by the user, the update goes through.
+    w.fake.set_running(false);
+    w.send(Command::Install(id(NN)));
+    let events = w.until_end(NN).await;
+    assert!(
+        matches!(events.last(), Some(Event::Done { .. })),
+        "{events:?}"
+    );
+    assert_eq!(w.fake.installed_versions(), [ver("1.2.3")]);
+}
+
+#[tokio::test]
+async fn install_refused_on_outdated_catalog() {
+    let w = World::start(Options::default()).await;
+    w.ready().await;
+    // The catalog expires while the program runs.
+    w.set_clock("2027-02-01T00:00:00Z");
+    w.send(Command::Install(id(NN)));
+    let err = w.expect_error(NN, OpErrorKind::CatalogOutdated).await;
+    assert!(err.detail.contains("date and time"), "{err}");
+    assert_eq!(w.download_hits(), 0);
+    assert!(w.fake.installed_versions().is_empty());
+}
+
+#[tokio::test]
+async fn install_refused_when_the_clock_is_behind_the_catalog() {
+    let w = World::start(Options::default()).await;
+    w.ready().await;
+    w.set_clock("2026-06-01T00:00:00Z");
+    w.send(Command::Install(id(NN)));
+    let err = w.expect_error(NN, OpErrorKind::CatalogOutdated).await;
+    assert!(err.detail.contains("clock"), "{err}");
+    assert!(w.fake.installed_versions().is_empty());
+}
+
+#[tokio::test]
+async fn second_install_same_app_is_busy() {
+    let w = World::start(Options::default()).await;
+    w.ready().await;
+    // A download that goes on for ten seconds.
+    w.routes.set(&format!("/dl/{NN}/setup.exe"), Reply::Drip);
+    w.send(Command::Install(id(NN)));
+    collect_until(&w.handle, |e| {
+        matches!(
+            e,
+            Event::Progress {
+                ev: OpEvent::Downloading { .. },
+                ..
+            }
+        )
+    })
+    .await;
+    w.send(Command::Install(id(NN)));
+    w.expect_error(NN, OpErrorKind::Busy).await;
+    // Neither an uninstall nor an open gets in between.
+    w.send(Command::Uninstall(id(NN)));
+    w.expect_error(NN, OpErrorKind::Busy).await;
+    // And one install at a time, whatever the app.
+    w.send(Command::Install(id(PP)));
+    w.expect_error(PP, OpErrorKind::Busy).await;
+    // The first one is still the one that runs: stop it.
+    w.send(Command::Cancel(id(NN)));
+    let err = w.expect_error(NN, OpErrorKind::Cancelled).await;
+    assert!(err.detail.contains("cancelled"), "{err}");
+    assert!(w.fake.installed_versions().is_empty());
+}
+
+#[tokio::test]
+async fn cancelled_download_leaves_no_file_and_frees_the_app() {
+    let w = World::start(Options::default()).await;
+    w.ready().await;
+    w.routes.set(&format!("/dl/{NN}/setup.exe"), Reply::Drip);
+    w.send(Command::Install(id(NN)));
+    collect_until(&w.handle, |e| {
+        matches!(
+            e,
+            Event::Progress {
+                ev: OpEvent::Downloading { .. },
+                ..
+            }
+        )
+    })
+    .await;
+    w.send(Command::Cancel(id(NN)));
+    w.expect_error(NN, OpErrorKind::Cancelled).await;
+    assert_eq!(names(&w.downloads()), Vec::<String>::new());
+    // The slot is free: a new try works.
+    publish_release(&w.routes, w.server.port, NN, "1.2.3", app_key());
+    w.send(Command::Install(id(NN)));
+    let events = w.until_end(NN).await;
+    assert!(
+        matches!(events.last(), Some(Event::Done { .. })),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn failed_install_releases_busy_lock() {
+    let w = World::start(Options::default()).await;
+    w.ready().await;
+    publish_release(&w.routes, w.server.port, NN, "1.2.3", stranger());
+    w.send(Command::Install(id(NN)));
+    w.expect_error(NN, OpErrorKind::SignatureInvalid).await;
+    // The same app, and any other: nothing is held.
+    publish_release(&w.routes, w.server.port, NN, "1.2.3", app_key());
+    w.send(Command::Install(id(NN)));
+    let events = w.until_end(NN).await;
+    assert!(
+        matches!(events.last(), Some(Event::Done { .. })),
+        "{events:?}"
+    );
+    assert_eq!(w.fake.installed_versions(), [ver("1.2.3")]);
+}
+
+#[tokio::test]
+async fn a_failing_installer_releases_the_lock_and_removes_the_download() {
+    let w = World::start(Options::default()).await;
+    w.ready().await;
+    w.fake
+        .0
+        .fail_install
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    w.send(Command::Install(id(NN)));
+    w.expect_error(NN, OpErrorKind::Other).await;
+    assert_eq!(w.fake.installed_versions(), [ver("1.2.3")]);
+    assert_eq!(names(&w.downloads()), Vec::<String>::new());
+    w.fake
+        .0
+        .fail_install
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    w.send(Command::Install(id(NN)));
+    let events = w.until_end(NN).await;
+    assert!(
+        matches!(events.last(), Some(Event::Done { .. })),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn download_file_is_removed_after_install() {
+    let w = World::start(Options::default()).await;
+    w.ready().await;
+    w.send(Command::Install(id(NN)));
+    let events = w.until_end(NN).await;
+    assert!(matches!(events.last(), Some(Event::Done { .. })));
+    // The folder is there (the backend made it) and nothing is in it.
+    assert!(std::fs::read_dir(w.downloads()).unwrap().next().is_none());
+}
+
+#[tokio::test]
+async fn a_download_that_is_cut_off_leaves_nothing_and_can_be_tried_again() {
+    let w = World::start(Options::default()).await;
+    w.ready().await;
+    w.routes.set(
+        &format!("/dl/{NN}/setup.exe"),
+        Reply::Cut {
+            declared: 200_000,
+            sent: vec![7; 1000],
+        },
+    );
+    w.send(Command::Install(id(NN)));
+    w.error_of(NN).await;
+    assert_eq!(names(&w.downloads()), Vec::<String>::new());
+    assert!(w.fake.installed_versions().is_empty());
+    publish_release(&w.routes, w.server.port, NN, "1.2.3", app_key());
+    w.send(Command::Install(id(NN)));
+    let events = w.until_end(NN).await;
+    assert!(
+        matches!(events.last(), Some(Event::Done { .. })),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn uninstall_of_msi_is_refused() {
+    let w = World::start(Options {
+        installed: Some(msi("1.0.0")),
+        ..Options::default()
+    })
+    .await;
+    let state = w.ready().await;
+    // Shown as installed, and only to be opened.
+    assert_eq!(
+        state.apps[0].view.status,
+        AppStatus::Installed {
+            version: Some(ver("1.0.0")),
+            managed: Managed::ByApp
+        }
+    );
+    assert!(state.apps[0].view.actions.open && !state.apps[0].view.actions.uninstall);
+    w.send(Command::Uninstall(id(NN)));
+    w.expect_error(NN, OpErrorKind::ManagedElsewhere).await;
+    assert_eq!(w.fake.uninstalls(), 0);
+    // Nor is it installed over.
+    w.send(Command::Install(id(NN)));
+    w.expect_error(NN, OpErrorKind::ManagedElsewhere).await;
+    assert_eq!(w.download_hits(), 0);
+}
+
+#[tokio::test]
+async fn uninstall_removes_the_app_and_reports_it() {
+    let w = World::start(Options {
+        installed: Some(nsis_user("1.0.0")),
+        ..Options::default()
+    })
+    .await;
+    w.ready().await;
+    w.send(Command::Uninstall(id(NN)));
+    let events = w.until_end(NN).await;
+    assert!(
+        matches!(events.last(), Some(Event::Done { .. })),
+        "{events:?}"
+    );
+    assert_eq!(w.fake.uninstalls(), 1);
+    let state = events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            Event::State(s) => Some(s.clone()),
+            _ => None,
+        })
+        .expect("a state before Done");
+    assert_eq!(state.apps[0].view.status, AppStatus::NotInstalled);
+    assert!(state.apps[0].view.actions.install);
+}
+
+#[tokio::test]
+async fn an_uninstaller_that_leaves_the_app_is_an_error() {
+    let w = World::start(Options {
+        installed: Some(nsis_user("1.0.0")),
+        ..Options::default()
+    })
+    .await;
+    w.ready().await;
+    w.fake
+        .0
+        .keep_after_uninstall
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    w.send(Command::Uninstall(id(NN)));
+    let err = w.expect_error(NN, OpErrorKind::Other).await;
+    assert!(err.detail.contains("still on the disk"), "{err}");
+}
+
+#[tokio::test]
+async fn uninstall_still_works_when_the_catalog_has_expired() {
+    let w = World::start(Options {
+        installed: Some(nsis_user("1.0.0")),
+        ..Options::default()
+    })
+    .await;
+    w.ready().await;
+    w.set_clock("2027-02-01T00:00:00Z");
+    w.send(Command::Uninstall(id(NN)));
+    let events = w.until_end(NN).await;
+    assert!(
+        matches!(events.last(), Some(Event::Done { .. })),
+        "{events:?}"
+    );
+    assert_eq!(w.fake.uninstalls(), 1);
+}
+
+#[tokio::test]
+async fn open_starts_the_app_and_needs_it_installed() {
+    let w = World::start(Options::default()).await;
+    w.ready().await;
+    w.send(Command::Open(id(NN)));
+    w.expect_error(NN, OpErrorKind::NotAvailable).await;
+    w.fake.set_installation(Some(nsis_user("1.0.0")));
+    w.send(Command::Open(id(NN)));
+    for _ in 0..200 {
+        if w.fake.opens() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(w.fake.opens(), 1);
+}
+
+#[tokio::test]
+async fn an_installed_version_newer_than_latest_is_left_alone() {
+    let w = World::start(Options {
+        installed: Some(nsis_user("3.0.0")),
+        ..Options::default()
+    })
+    .await;
+    let state = w.ready().await;
+    assert!(matches!(
+        state.apps[0].view.status,
+        AppStatus::Installed { .. }
+    ));
+    assert!(!state.apps[0].view.actions.update);
+    // A command that arrives anyway is refused, not obeyed.
+    w.send(Command::Install(id(NN)));
+    w.expect_error(NN, OpErrorKind::VersionRejected).await;
+    assert!(w.fake.installed_versions().is_empty());
+    assert_eq!(w.download_hits(), 0);
+}
+
+#[tokio::test]
+async fn an_app_that_needs_a_newer_launcher_is_not_installed() {
+    let w = World::start(Options {
+        min_launcher: "2.0.0",
+        ..Options::default()
+    })
+    .await;
+    let state = w.ready().await;
+    assert!(matches!(
+        state.apps[0].view.status,
+        AppStatus::Unavailable(UnavailableReason::LauncherTooOld { .. })
+    ));
+    w.send(Command::Install(id(NN)));
+    w.expect_error(NN, OpErrorKind::LauncherTooOld).await;
+    assert_eq!(w.download_hits(), 0);
+}
+
+#[tokio::test]
+async fn an_app_for_another_system_is_not_installed() {
+    // A Mac-only target, on a catalog whose apps have both.
+    let w = World::start(Options {
+        target: Some(hedgerow_core::Target::MacUniversal),
+        ..Options::default()
+    })
+    .await;
+    // `latest.json` of the tests only has a Windows file.
+    let state = w.ready().await;
+    assert!(matches!(
+        state.apps[0].view.status,
+        AppStatus::Unavailable(UnavailableReason::Platform)
+    ));
+    w.send(Command::Install(id(NN)));
+    w.expect_error(NN, OpErrorKind::NotAvailable).await;
+}
+
+#[tokio::test]
+async fn a_refusal_by_github_is_explained() {
+    let w = World::start(Options::default()).await;
+    w.ready().await;
+    w.routes.set(
+        "/github.com/Ferdinand99/Nimble-Newt/releases/latest/download/latest.json",
+        Reply::Status(403),
+    );
+    w.send(Command::Install(id(NN)));
+    let err = w.expect_error(NN, OpErrorKind::RateLimited).await;
+    assert!(err.detail.contains("rate limit"), "{err}");
+    assert!(err.detail.contains("try again later"), "{err}");
+    w.routes.set(
+        "/github.com/Ferdinand99/Nimble-Newt/releases/latest/download/latest.json",
+        Reply::Status(429),
+    );
+    w.send(Command::Install(id(NN)));
+    w.expect_error(NN, OpErrorKind::RateLimited).await;
+}
+
+#[tokio::test]
+async fn an_unknown_app_is_not_available() {
+    let w = World::start(Options::default()).await;
+    w.ready().await;
+    w.send(Command::Install(id("no-such-app")));
+    w.expect_error("no-such-app", OpErrorKind::NotAvailable)
+        .await;
+}
+
+#[tokio::test]
+async fn leftovers_in_downloads_are_removed_at_start_and_the_platform_sweeps_once() {
+    let w = World::start(Options {
+        before_start: Some(Box::new(|data| {
+            let downloads = data.join("downloads");
+            std::fs::create_dir_all(downloads.join("nimble-newt-0.9.0")).unwrap();
+            std::fs::write(downloads.join("nimble-newt-0.9.0/old-setup.exe"), b"x").unwrap();
+            std::fs::write(downloads.join("x.partial"), b"x").unwrap();
+            // A catalog from the last run, so that the apps are known to the sweep.
+            let bytes = bytes_of(&catalog(900));
+            std::fs::write(data.join("catalog.json"), &bytes).unwrap();
+            std::fs::write(
+                data.join("catalog.json.sig"),
+                sign_catalog(&bytes, primary()),
+            )
+            .unwrap();
+        })),
+        ..Options::default()
+    })
+    .await;
+    w.ready().await;
+    assert_eq!(names(&w.downloads()), Vec::<String>::new());
+    // Once, with the bundle names and ids of the catalog (a Mac sweeps with them), after the
+    // catalog from the disk was known: the network catalog did not make it a second time.
+    let sweeps = w.fake.sweeps();
+    assert_eq!(sweeps.len(), 1, "{sweeps:?}");
+    assert_eq!(
+        sweeps[0],
+        [
+            (
+                "Nimble Newt.app".to_string(),
+                "net.opland.nimblenewt".to_string()
+            ),
+            (
+                "Nimble Newt.app".to_string(),
+                "net.opland.patientpartridge".to_string()
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn catalog_from_the_future_is_clock_suspect() {
+    let w = World::start(Options {
+        clock: "2026-10-01T00:00:00Z",
+        ..Options::default()
+    })
+    .await;
+    let state = w.ready().await;
+    let info = state.catalog.expect("the catalog is shown");
+    assert_eq!(info.freshness, Freshness::ClockSuspect);
+    // Installed apps can still be opened; nothing can be installed.
+    assert!(!state.apps[0].view.actions.install);
+    assert_eq!(info.source, CatalogSource::Network);
+}
+
+#[tokio::test]
+async fn an_expired_catalog_is_told_apart_from_a_clock_that_is_wrong() {
+    let w = World::start(Options {
+        clock: "2027-03-01T00:00:00Z",
+        ..Options::default()
+    })
+    .await;
+    let state = w.ready().await;
+    assert_eq!(state.catalog.unwrap().freshness, Freshness::Expired);
+}
+
+#[test]
+fn only_pages_on_hedgerow_tools_are_opened() {
+    let ok = |s: &str| is_homepage_url(&Url::parse(s).unwrap());
+    assert!(ok("https://hedgerow.tools/nimble-newt/"));
+    assert!(ok("https://hedgerow.tools/"));
+    assert!(!ok("http://hedgerow.tools/x"));
+    assert!(!ok("https://hedgerow.tools.example.org/x"));
+    assert!(!ok("https://example.org/hedgerow.tools"));
+    assert!(!ok("https://user@hedgerow.tools/x"));
+    assert!(!ok("https://hedgerow.tools:8443/x"));
+    // Characters that a program that is given the address could read as something else.
+    assert!(!ok("https://hedgerow.tools/a,b"));
+    assert!(!ok("https://hedgerow.tools/it's"));
+    assert!(!ok("https://hedgerow.tools/a;b"));
+    assert!(!ok("https://hedgerow.tools/a|b"));
+    assert!(ok("https://hedgerow.tools/a-b_c.d/e?f=g&h=i#j"));
+    assert!(!ok("file:///C:/Windows/System32/calc.exe"));
+    assert!(!ok("javascript:alert(1)"));
+}
+
+#[tokio::test]
+async fn dropping_the_commands_stops_the_backend() {
+    let w = World::start(Options::default()).await;
+    w.ready().await;
+    let World { handle, .. } = w;
+    let events = handle.events.clone();
+    drop(handle);
+    // The channel closes once the backend has seen that nobody is listening for it.
+    let closed = tokio::time::timeout(Duration::from_secs(30), async {
+        while events.recv().await.is_ok() {}
+    })
+    .await;
+    assert!(closed.is_ok(), "the backend did not stop");
+}
+
+#[tokio::test]
+async fn a_downloads_folder_that_is_a_link_is_never_used() {
+    let target = tempfile::tempdir().unwrap();
+    std::fs::write(target.path().join("keep.txt"), b"mine").unwrap();
+    let w = World::start(Options {
+        before_start: Some(Box::new({
+            let target = target.path().to_path_buf();
+            move |data| make_dir_link(&data.join("downloads"), &target)
+        })),
+        ..Options::default()
+    })
+    .await;
+    // The backend says so, and does not touch what the link points to.
+    let failure = collect_until(&w.handle, |e| matches!(e, Event::Failed { id: None, .. })).await;
+    let Some(Event::Failed { err, .. }) = failure.last() else {
+        unreachable!()
+    };
+    assert_eq!(err.kind, OpErrorKind::NotWritable, "{err}");
+    // And it stays so until the program is started again: nothing is installed, and the cache
+    // is neither read nor written.
+    w.send(Command::Install(id(NN)));
+    w.expect_error(NN, OpErrorKind::NotWritable).await;
+    assert_eq!(w.download_hits(), 0);
+    assert!(w.fake.installed_versions().is_empty());
+    assert_eq!(names(target.path()), ["keep.txt"]);
+    assert!(!w.data().join("catalog.json").exists());
+    assert!(!w.data().join("seen.json").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_data_folder_that_becomes_a_link_while_the_program_runs_is_not_installed_into() {
+    let w = World::start(Options::default()).await;
+    w.ready().await;
+    let moved = w.dir.path().join("moved");
+    std::fs::rename(w.data(), &moved).unwrap();
+    make_dir_link(&w.data(), &moved);
+    w.send(Command::Install(id(NN)));
+    w.expect_error(NN, OpErrorKind::NotWritable).await;
+    assert_eq!(w.download_hits(), 0);
+    assert!(w.fake.installed_versions().is_empty());
+}
+
+#[tokio::test]
+async fn the_catalog_expiring_during_the_install_stops_it() {
+    let w = World::start(Options {
+        installed: Some(nsis_user("1.0.0")),
+        ..Options::default()
+    })
+    .await;
+    w.ready().await;
+    // The second look at the process list is the one right before the installer: the catalog
+    // expires between the download and that.
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let clock = w.clock.clone();
+    *w.fake.0.running_hook.lock().unwrap() = Some(std::sync::Arc::new(move || {
+        if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            *clock.lock().unwrap() = "2027-02-01T00:00:00Z".parse().unwrap();
+        }
+    }));
+    w.send(Command::Install(id(NN)));
+    w.expect_error(NN, OpErrorKind::CatalogOutdated).await;
+    assert_eq!(w.download_hits(), 1);
+    assert!(w.fake.installed_versions().is_empty());
+    assert_eq!(names(&w.downloads()), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_catalog_that_changed_the_key_during_the_install_stops_it() {
+    let w = World::start(Options {
+        installed: Some(nsis_user("1.0.0")),
+        ..Options::default()
+    })
+    .await;
+    w.ready().await;
+    // Between the download and the installer a new catalog arrives, in which the app has
+    // another key: the file was checked against a key that is no longer the one of the app.
+    let mut rotated = catalog(1001);
+    rotated["apps"][0]["update_pubkey"] = stranger().public.clone().into();
+    let bytes = bytes_of(&rotated);
+    let signature = sign_catalog(&bytes, primary()).into_bytes();
+    let (routes, commands, data) = (w.routes.clone(), w.handle.commands.clone(), w.data());
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    *w.fake.0.running_hook.lock().unwrap() = Some(std::sync::Arc::new(move || {
+        if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) != 1 {
+            return;
+        }
+        routes.set(
+            "/hedgerow.tools/catalog/v1/catalog.json",
+            Reply::Ok(bytes.clone()),
+        );
+        routes.set(
+            "/hedgerow.tools/catalog/v1/catalog.json.sig",
+            Reply::Ok(signature.clone()),
+        );
+        // A refresh that is already running ignores the command: ask until it is taken.
+        for _ in 0..100 {
+            let _ = commands.try_send(Command::Refresh);
+            std::thread::sleep(Duration::from_millis(200));
+            let cached = std::fs::read(data.join("catalog.json")).unwrap_or_default();
+            if cached == bytes {
+                std::thread::sleep(Duration::from_millis(300));
+                return;
+            }
+        }
+    }));
+    w.send(Command::Install(id(NN)));
+    w.expect_error(NN, OpErrorKind::CatalogInvalid).await;
+    assert!(w.fake.installed_versions().is_empty());
+    assert_eq!(names(&w.downloads()), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn an_installed_version_that_can_not_be_read_is_not_updated() {
+    let w = World::start(Options {
+        installed: Some(nsis_user_unknown()),
+        ..Options::default()
+    })
+    .await;
+    let state = w.ready().await;
+    assert!(matches!(
+        state.apps[0].view.status,
+        AppStatus::Installed { version: None, .. }
+    ));
+    assert!(!state.apps[0].view.actions.update);
+    assert!(state.apps[0].view.actions.open && state.apps[0].view.actions.uninstall);
+    w.send(Command::Install(id(NN)));
+    w.expect_error(NN, OpErrorKind::VersionRejected).await;
+    assert_eq!(w.download_hits(), 0);
+    assert!(w.fake.installed_versions().is_empty());
+}
+
+#[tokio::test]
+async fn another_program_of_the_same_name_is_told_apart() {
+    let w = World::start(Options::default()).await;
+    w.ready().await;
+    w.fake
+        .0
+        .name_taken
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    w.send(Command::Install(id(NN)));
+    let err = w.expect_error(NN, OpErrorKind::NameTaken).await;
+    assert!(err.detail.contains("same name"), "{err}");
+    assert_eq!(names(&w.downloads()), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn an_app_the_system_can_not_look_up_is_not_shown_as_not_installed() {
+    let w = World::start(Options {
+        fail_detect: true,
+        ..Options::default()
+    })
+    .await;
+    let state = w.ready().await;
+    assert_eq!(state.apps[0].view.status, AppStatus::DetectionFailed);
+    assert_eq!(state.apps[0].view.actions, hedgerow_core::Actions::NONE);
+    w.send(Command::Install(id(NN)));
+    w.error_of(NN).await;
+    assert!(w.fake.installed_versions().is_empty());
+}

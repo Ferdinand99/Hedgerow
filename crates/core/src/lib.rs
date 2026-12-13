@@ -18,20 +18,39 @@
 //!   refuses paths and links that lead out of the bundle, special files, setuid bits and archives
 //!   that are too big.
 //!
-//! The crate does not read the catalog. It is given the public key and the version as plain
-//! values, so that what is verified here is exactly what the caller chose to trust.
+//! - [`status`]: what the launcher shows and allows for an app ([`app_view`]), from the catalog
+//!   entry, what is installed and what `latest.json` offers. Also the words for an installed app
+//!   ([`Installation`], [`Managed`], [`InstallKind`]), which the platform code fills in.
+//! - [`license`]: the place for licences, which version 1 does not support (the store is empty).
+//!
+//! Only [`status`] looks at catalog entries (to say what may be done with an app). What is
+//! verified and downloaded does not read the catalog: [`verify_artifact`] is given the public key
+//! and the version as plain values, so that what is verified is exactly what the caller chose to
+//! trust.
+
+// The test hooks (a client that trusts a test root, a policy for a local server) must never be
+// in a program that is shipped.
+#[cfg(all(feature = "test-support", not(debug_assertions)))]
+compile_error!("test-support must never be in a release build");
 
 pub mod archive;
 pub mod artifact;
 pub mod latest;
+pub mod license;
 pub mod net;
+pub mod status;
 
 pub use archive::{extract_app_bundle, ArchiveError, ExtractLimits};
 pub use artifact::{
-    verify_artifact, ArtifactError, ArtifactKind, VerifiedArtifact, MAX_ARTIFACT_BYTES,
+    signed_file_name_hint, verify_artifact, ArtifactError, ArtifactKind, VerifiedArtifact,
+    MAX_ARTIFACT_BYTES,
 };
 pub use latest::{
     check_offer, current_target, parse_latest, select_asset, select_asset_for_arch, LatestManifest,
     Offer, PlatformAsset, Target, MAX_LATEST_BYTES,
 };
+pub use license::{verify_license, LicenseError, LicenseStore, VerifiedLicense};
 pub use net::{net_error_from_io, Net, NetError, NetPolicy, MAX_SIGNATURE_BYTES};
+pub use status::{
+    app_view, Actions, AppStatus, AppView, InstallKind, Installation, Managed, UnavailableReason,
+};

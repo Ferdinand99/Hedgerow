@@ -238,8 +238,8 @@ fn check_place(target: &Path, expected_id: &str) -> Result<(), PlatformError> {
                 Err(PlatformError::NotManagedByLauncher)
             }
             Ok(info) if info.bundle_id == expected_id => Ok(()),
-            Ok(info) => Err(PlatformError::IdentityMismatch {
-                expected: expected_id.to_string(),
+            Ok(info) => Err(PlatformError::NameTaken {
+                location: target.to_path_buf(),
                 found: info.bundle_id,
             }),
             Err(_) => Err(PlatformError::Io(format!(
@@ -540,7 +540,16 @@ impl MacPlatform {
                     .first()
                     .ok_or(PlatformError::NotSupported)?;
                 let user = self.search_dirs.last().ok_or(PlatformError::NotSupported)?;
-                choose_install_dir(None, system, user)
+                let chosen = choose_install_dir(None, system, user);
+                // Nothing of ours is installed (`present` is empty), so whatever is at that
+                // place is another program that has the same name: it is never replaced, and
+                // the app goes to the folder of the user instead. If that place is taken too,
+                // the install is refused below, as an identity mismatch.
+                if chosen != *user && fs::symlink_metadata(chosen.join(&mac.app_name)).is_ok() {
+                    user.clone()
+                } else {
+                    chosen
+                }
             }
         };
         let location = folder.join(&mac.app_name);
@@ -628,6 +637,12 @@ impl crate::types::Platform for MacPlatform {
 
     fn uninstall(&self, app: &AppEntry, inst: &Installation) -> Result<(), PlatformError> {
         self.uninstall_impl(app, inst, move_to_trash)
+    }
+
+    fn sweep_leftovers(&self, apps: &[(&str, &str)]) {
+        for dir in &self.search_dirs {
+            sweep_leftovers(dir, apps);
+        }
     }
 
     /// Starts the app with `open <bundle>` (no shell; the path is absolute, so it can not be read

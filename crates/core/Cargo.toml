@@ -14,6 +14,7 @@ test-support = []
 
 [dependencies]
 base64 = "0.22"
+hedgerow-catalog = { path = "../catalog" }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 minisign-verify = "0.2.5"
 # TLS is rustls only (no native-tls, no OpenSSL). The roots are the Mozilla list built into the

@@ -445,3 +445,76 @@ fn verified_file_cannot_be_rewritten_while_held() {
     drop(a);
     assert!(std::fs::remove_file(&c.path).is_ok());
 }
+
+// ---- the file name in the signature, before the file is checked -----------------------------
+
+#[test]
+fn the_signed_file_name_can_be_read_before_the_file_is_checked() {
+    use hedgerow_core::signed_file_name_hint;
+    let sig = sign_with(key(), b"x", &comment(SETUP_NAME, "1.2.3"));
+    assert_eq!(
+        signed_file_name_hint(&sig, ArtifactKind::NsisSetup).as_deref(),
+        Some(SETUP_NAME)
+    );
+    // The wrong kind of file.
+    assert_eq!(signed_file_name_hint(&sig, ArtifactKind::AppTarGz), None);
+    // Not a signature.
+    assert_eq!(
+        signed_file_name_hint("not base64!", ArtifactKind::NsisSetup),
+        None
+    );
+}
+
+#[test]
+fn a_signed_file_name_that_is_not_a_plain_name_gives_no_hint() {
+    use hedgerow_core::signed_file_name_hint;
+    for name in [
+        "../evil-setup.exe",
+        "a/b-setup.exe",
+        "a\\b-setup.exe",
+        "C:evil-setup.exe",
+        "bad?-setup.exe",
+        "bad*-setup.exe",
+        "bad\"-setup.exe",
+        "bad|-setup.exe",
+        "-setup.exe",
+        // Names that Windows reserves for devices, in any case, with any extension.
+        "NUL.-setup.exe",
+        "con.-setup.exe",
+        "COM1.-setup.exe",
+        "LPT9 .-setup.exe",
+        // Invisible format characters (a right-to-left override, a zero width space).
+        "evil\u{202e}-setup.exe",
+        "evil\u{200b}-setup.exe",
+        "\u{feff}evil-setup.exe",
+    ] {
+        let sig = sign_with(key(), b"x", &comment(name, "1.2.3"));
+        assert_eq!(
+            signed_file_name_hint(&sig, ArtifactKind::NsisSetup),
+            None,
+            "{name}"
+        );
+    }
+    // Two names are no name.
+    let sig = sign_with(
+        key(),
+        b"x",
+        &format!("timestamp:1\tfile:{SETUP_NAME}\tfile:other-setup.exe\tversion:1.2.3"),
+    );
+    assert_eq!(signed_file_name_hint(&sig, ArtifactKind::NsisSetup), None);
+}
+
+#[test]
+fn a_signed_file_name_that_does_not_leave_room_for_partial_gives_no_hint() {
+    use hedgerow_core::signed_file_name_hint;
+    let long_enough = format!("{}-setup.exe", "a".repeat(237));
+    assert_eq!(long_enough.len(), 247);
+    let sig = sign_with(key(), b"x", &comment(&long_enough, "1.2.3"));
+    assert_eq!(
+        signed_file_name_hint(&sig, ArtifactKind::NsisSetup).as_deref(),
+        Some(long_enough.as_str())
+    );
+    let too_long = format!("{}-setup.exe", "a".repeat(238));
+    let sig = sign_with(key(), b"x", &comment(&too_long, "1.2.3"));
+    assert_eq!(signed_file_name_hint(&sig, ArtifactKind::NsisSetup), None);
+}

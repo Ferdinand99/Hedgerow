@@ -1,0 +1,38 @@
+[package]
+name = "hedgerow-backend"
+version = "0.0.0"
+edition = "2021"
+license = "PolyForm-Strict-1.0.0"
+publish = false
+description = "Everything the launcher does besides drawing: the catalog cache, the status of the apps, install, update and uninstall, and the image cache"
+
+[features]
+# What the tests need: a way to point the catalog and the releases at a local server (the network
+# code itself trusts a test root, see hedgerow-core). Never enabled in the launcher.
+test-support = ["hedgerow-core/test-support"]
+
+[dependencies]
+# The commands in and the events out: a channel that the window side can await without a runtime.
+async-channel = "2"
+hedgerow-catalog = { path = "../catalog" }
+hedgerow-core = { path = "../core" }
+hedgerow-platform = { path = "../platform" }
+jiff = "1"
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The name of a cached image: the SHA-256 of its address.
+sha2 = "0.11"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"] }
+url = "2"
+
+[dev-dependencies]
+# The tests sign with synthetic keys, and use the test-only parts of this crate and of the core.
+hedgerow-backend = { path = ".", features = ["test-support"] }
+hedgerow-catalog = { path = "../catalog", features = ["sign"] }
+# The local HTTPS server of the tests (crates/core/tests/support/tls_server.rs is included).
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }

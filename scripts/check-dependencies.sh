@@ -8,7 +8,8 @@
 #     the signing code. It can not see what a build of the whole workspace would do: features are
 #     unified across the packages of one build (`cargo build --workspace` does link minisign into
 #     hedgerow-catalog), so the release of the launcher must be built with `-p hedgerow` only.
-#     The test hooks of hedgerow-core (feature `test-support`) must not be on in that tree either.
+#     The test hooks of hedgerow-core and hedgerow-backend (feature `test-support`) must not be on
+#     in that tree either.
 #  2. The tool, built for use, has no test hooks: HEDGEROW_TOOL_TEST_ROOT (which lets it trust a
 #     test certificate) is compiled in only with the feature `test-support`.
 #
@@ -39,12 +40,14 @@ for crate in minisign scrypt; do
 done
 # The launcher as it is built: normal and build dependencies only, so that a test-support
 # dev-dependency (for its own tests) is not mistaken for the real thing. `-i` fails while the
-# launcher does not depend on hedgerow-core at all, which is fine here.
-if cargo tree --locked -p hedgerow -e features,normal,build --target all -i hedgerow-core 2>/dev/null \
-  | grep -q 'feature "test-support"'; then
-  echo "ERROR: hedgerow-core is built with test-support in the launcher's tree." >&2
-  status=1
-fi
+# launcher does not depend on the crate at all, which is fine here.
+for crate in hedgerow-core hedgerow-backend; do
+  if cargo tree --locked -p hedgerow -e features,normal,build --target all -i "$crate" 2>/dev/null \
+    | grep -q 'feature "test-support"'; then
+    echo "ERROR: $crate is built with test-support in the launcher's tree." >&2
+    status=1
+  fi
+done
 # The bearer token of Net is for the tool only. The method is public on the crate that the launcher
 # shares, so nothing but this check keeps the launcher from calling it. Searched in the files, not
 # with git, because the script also runs on an exported copy without a .git folder.

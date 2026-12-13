@@ -1,0 +1,667 @@
+//! The loop that runs on the thread of the backend: it takes the commands of the window, keeps the
+//! picture of the world (catalog, what is installed, what the releases offer, the pictures) and
+//! tells the window what changed.
+//!
+//! Everything that blocks (the registry, the process list, the installers, hashing a big file)
+//! runs on blocking threads of the runtime with a time limit; nothing here ever runs on the thread
+//! of the window.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use async_channel::{Receiver, Sender};
+use hedgerow_catalog::{freshness, AppEntry, AppId, Freshness, TrustedKeys, VerifiedCatalog};
+use hedgerow_core::{
+    parse_latest, ArtifactError, Installation, LatestManifest, Net, Target, MAX_LATEST_BYTES,
+};
+use hedgerow_platform::{Platform, PlatformError};
+use jiff::Timestamp;
+use semver::Version;
+use tokio::sync::{watch, Semaphore};
+use tokio::task::JoinSet;
+use url::Url;
+
+use crate::catalog_store::CatalogStore;
+use crate::deps::AppDeps;
+use crate::errors::{OpError, OpErrorKind};
+use crate::fsutil::{clear_dir, ensure_private_dir};
+use crate::images::ImageCache;
+use crate::instance::InstanceLock;
+use crate::state::{build_state, CatalogSource, Inputs, LauncherState};
+use crate::{Command, Event};
+
+/// How often the catalog is fetched again while the program runs.
+const REFRESH_EVERY: Duration = Duration::from_secs(6 * 3600);
+/// How many requests for `latest.json` or for pictures are in flight at once.
+const PARALLEL_FETCHES: usize = 4;
+/// How long finding what is installed may take (it asks the registry, the store and the disk).
+const DETECT_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long the check of the process list may take.
+const RUNNING_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// What is known, behind one lock that is never held across an `await`.
+pub(crate) struct Shared {
+    pub catalog: Option<VerifiedCatalog>,
+    pub source: CatalogSource,
+    pub last_error: Option<OpErrorKind>,
+    /// What is installed, by app. An app that is not in the map has not been looked up yet.
+    pub installs: HashMap<AppId, Option<Installation>>,
+    /// Apps that the system could not say anything about the last time it was asked.
+    pub detect_failed: HashSet<AppId>,
+    /// What `latest.json` of each app said when it was last fetched.
+    pub manifests: HashMap<AppId, Result<LatestManifest, ArtifactError>>,
+    pub icons: HashMap<Url, PathBuf>,
+    pub refreshing: bool,
+    /// False once the check of the folders at the start failed: nothing is installed or written
+    /// to the cache until the program is started again.
+    pub storage_ok: bool,
+    /// Whether the leftovers of installs that did not finish have been cleaned up (once per run).
+    pub swept: bool,
+}
+
+/// Which operations are running.
+#[derive(Default)]
+pub(crate) struct Busy {
+    pub apps: HashSet<AppId>,
+    pub installing: Option<AppId>,
+    pub cancels: HashMap<AppId, watch::Sender<bool>>,
+}
+
+pub(crate) struct Ctx {
+    pub net_catalog: Net,
+    pub net_releases: Net,
+    pub keys: TrustedKeys,
+    pub platform: Arc<dyn Platform>,
+    pub data_dir: PathBuf,
+    pub clock: Arc<dyn Fn() -> Timestamp + Send + Sync>,
+    pub launcher_version: Version,
+    pub target: Option<Target>,
+    pub store: CatalogStore,
+    pub images: ImageCache,
+    pub events: Sender<Event>,
+    pub shared: Mutex<Shared>,
+    pub busy: Mutex<Busy>,
+    /// Set when the backend stops: running downloads end.
+    pub shutdown: watch::Sender<bool>,
+    /// Held for as long as the backend runs.
+    _instance_lock: InstanceLock,
+    #[cfg(feature = "test-support")]
+    pub url_map: Option<crate::deps::UrlMap>,
+}
+
+/// The slot of one operation on one app. Dropping it, however the operation ended, frees the app
+/// (and the one place for an install) again.
+pub(crate) struct OpGuard {
+    ctx: Arc<Ctx>,
+    id: AppId,
+    installing: bool,
+}
+
+impl Drop for OpGuard {
+    fn drop(&mut self) {
+        let mut busy = self.ctx.lock_busy();
+        busy.apps.remove(&self.id);
+        busy.cancels.remove(&self.id);
+        if self.installing && busy.installing.as_ref() == Some(&self.id) {
+            busy.installing = None;
+        }
+    }
+}
+
+/// Ends the refresh flag when the refresh ends, however it ends.
+struct RefreshGuard(Arc<Ctx>);
+
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        self.0.lock_shared().refreshing = false;
+    }
+}
+
+impl Ctx {
+    fn new(deps: AppDeps, events: Sender<Event>) -> Ctx {
+        let data_dir = deps.data_dir;
+        let clock: Arc<dyn Fn() -> Timestamp + Send + Sync> = Arc::from(deps.clock);
+        let store = CatalogStore::new(&data_dir);
+        #[cfg(feature = "test-support")]
+        let store = match &deps.url_map {
+            Some(map) => store.with_url_map(map.clone()),
+            None => store,
+        };
+        Ctx {
+            net_catalog: deps.net_catalog,
+            net_releases: deps.net_releases,
+            keys: deps.keys,
+            platform: Arc::from(deps.platform),
+            images: ImageCache::new(data_dir.join("images")).with_clock(clock.clone()),
+            data_dir,
+            clock,
+            launcher_version: deps.launcher_version,
+            target: deps.target,
+            store,
+            events,
+            shared: Mutex::new(Shared {
+                catalog: None,
+                source: CatalogSource::Cache,
+                last_error: None,
+                installs: HashMap::new(),
+                detect_failed: HashSet::new(),
+                manifests: HashMap::new(),
+                icons: HashMap::new(),
+                refreshing: false,
+                storage_ok: true,
+                swept: false,
+            }),
+            busy: Mutex::new(Busy::default()),
+            shutdown: watch::channel(false).0,
+            _instance_lock: deps.instance_lock,
+            #[cfg(feature = "test-support")]
+            url_map: deps.url_map,
+        }
+    }
+
+    pub(crate) fn lock_shared(&self) -> MutexGuard<'_, Shared> {
+        self.shared.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn lock_busy(&self) -> MutexGuard<'_, Busy> {
+        self.busy.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn now(&self) -> Timestamp {
+        (self.clock)()
+    }
+
+    pub(crate) fn downloads_dir(&self) -> PathBuf {
+        self.data_dir.join("downloads")
+    }
+
+    /// An address from the catalog, as it is fetched (the tests send them to a local server).
+    pub(crate) fn map_url(&self, url: &Url) -> Url {
+        #[cfg(feature = "test-support")]
+        if let Some(map) = &self.url_map {
+            return map(url);
+        }
+        url.clone()
+    }
+
+    pub(crate) fn send(&self, event: Event) {
+        // The channel has no limit, so this only fails when the window is gone.
+        let _ = self.events.try_send(event);
+    }
+
+    pub(crate) fn state(&self) -> LauncherState {
+        let shared = self.lock_shared();
+        build_state(&Inputs {
+            catalog: shared.catalog.as_ref(),
+            source: shared.source,
+            last_error: shared.last_error,
+            now: self.now(),
+            target: self.target,
+            launcher_version: &self.launcher_version,
+            installs: &shared.installs,
+            detect_failed: &shared.detect_failed,
+            manifests: &shared.manifests,
+            icons: &shared.icons,
+            checking: shared.refreshing,
+        })
+    }
+
+    pub(crate) fn emit_state(&self) {
+        let state = self.state();
+        self.send(Event::State(state));
+    }
+
+    /// Runs `f` on a blocking thread and waits for it, at most `limit`. When the time is up the
+    /// call is given up on, but the thread goes on to the end (whatever it holds is released
+    /// when it is done).
+    pub(crate) async fn blocking<T: Send + 'static>(
+        &self,
+        limit: Duration,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, OpError> {
+        match tokio::time::timeout(limit, tokio::task::spawn_blocking(f)).await {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(e)) => Err(OpError::other(format!("a task of the program failed: {e}"))),
+            Err(_) => Err(OpError::other("it took too long")),
+        }
+    }
+
+    /// The app of the catalog and how fresh the catalog is now.
+    pub(crate) fn app_entry(&self, id: &AppId) -> Result<(AppEntry, Freshness), OpError> {
+        let shared = self.lock_shared();
+        let verified = shared.catalog.as_ref().ok_or_else(|| {
+            OpError::new(OpErrorKind::CatalogOutdated, "there is no catalog to go by")
+        })?;
+        let app = verified
+            .catalog()
+            .apps
+            .iter()
+            .find(|a| &a.id == id)
+            .cloned()
+            .ok_or_else(|| {
+                OpError::new(
+                    OpErrorKind::NotAvailable,
+                    format!("{id} is not in the catalog"),
+                )
+            })?;
+        Ok((app, freshness(verified.catalog(), self.now())))
+    }
+
+    /// Takes the place of an operation on `id` (and, for an install, the one place for an
+    /// install), or says [`OpErrorKind::Busy`].
+    pub(crate) fn acquire(
+        self: &Arc<Self>,
+        id: &AppId,
+        installing: bool,
+    ) -> Result<(OpGuard, watch::Receiver<bool>), OpError> {
+        let mut busy = self.lock_busy();
+        if busy.apps.contains(id) {
+            return Err(OpError::new(
+                OpErrorKind::Busy,
+                format!("something is already being done with {id}"),
+            ));
+        }
+        if installing {
+            if let Some(other) = &busy.installing {
+                return Err(OpError::new(
+                    OpErrorKind::Busy,
+                    format!("{other} is being installed; one install at a time"),
+                ));
+            }
+            busy.installing = Some(id.clone());
+        }
+        busy.apps.insert(id.clone());
+        let (tx, rx) = watch::channel(false);
+        busy.cancels.insert(id.clone(), tx);
+        Ok((
+            OpGuard {
+                ctx: self.clone(),
+                id: id.clone(),
+                installing,
+            },
+            rx,
+        ))
+    }
+
+    /// Looks the app up on the system and keeps what it finds. A platform that can not say
+    /// counts as not installed.
+    pub(crate) async fn detect_one(
+        self: &Arc<Self>,
+        app: &AppEntry,
+    ) -> Result<Option<Installation>, OpError> {
+        let platform = self.platform.clone();
+        let entry = app.clone();
+        let found = self
+            .blocking(DETECT_TIMEOUT, move || platform.detect(&entry))
+            .await?;
+        let mut shared = self.lock_shared();
+        match found {
+            Ok(found) => {
+                shared.detect_failed.remove(&app.id);
+                shared.installs.insert(app.id.clone(), found.clone());
+                Ok(found)
+            }
+            Err(e) => {
+                shared.detect_failed.insert(app.id.clone());
+                Err(OpError::from(e))
+            }
+        }
+    }
+
+    /// Whether the installed app runs now.
+    pub(crate) async fn is_running(self: &Arc<Self>, inst: &Installation) -> bool {
+        let platform = self.platform.clone();
+        let inst = inst.clone();
+        // An answer that does not come is taken as "not running": the platform checks again
+        // itself when it installs.
+        self.blocking(RUNNING_TIMEOUT, move || platform.is_running(&inst))
+            .await
+            .unwrap_or(false)
+    }
+
+    // ---- start, refresh -------------------------------------------------------------------
+
+    async fn startup(self: &Arc<Self>) {
+        let data = self.data_dir.clone();
+        let downloads = self.downloads_dir();
+        let prepared = self
+            .blocking(Duration::from_secs(60), move || {
+                ensure_private_dir(&data)?;
+                ensure_private_dir(&downloads)?;
+                // Whatever an earlier run left (a download that was cut off, an installer that
+                // was not removed) is gone before anything new is downloaded.
+                clear_dir(&downloads).map_err(OpError::from)
+            })
+            .await
+            .and_then(|r| r);
+        if let Err(e) = prepared {
+            // The folders can not be trusted: nothing is installed, and nothing is read from or
+            // written to the cache, until the program is started again.
+            self.lock_shared().storage_ok = false;
+            self.send(Event::Failed { id: None, err: e });
+            self.emit_state();
+            return;
+        }
+
+        let store = self.store.clone();
+        let keys = self.keys.clone();
+        let now = self.now();
+        let cached = self
+            .blocking(Duration::from_secs(60), move || {
+                store.load_cached(&keys, now)
+            })
+            .await
+            .ok()
+            .flatten();
+        if let Some(verified) = cached {
+            let mut shared = self.lock_shared();
+            shared.catalog = Some(verified);
+            shared.source = CatalogSource::Cache;
+        }
+        self.after_catalog_known().await;
+        self.emit_state();
+    }
+
+    /// What follows once there is a catalog: clean up after unfinished installs (once), and look
+    /// at what is installed.
+    async fn after_catalog_known(self: &Arc<Self>) {
+        let apps: Vec<AppEntry> = match &self.lock_shared().catalog {
+            Some(v) => v.catalog().apps.clone(),
+            None => return,
+        };
+        let sweep = {
+            let mut shared = self.lock_shared();
+            !std::mem::replace(&mut shared.swept, true)
+        };
+        if sweep {
+            // Every app the launcher manages on a Mac: its bundle name and bundle id.
+            let managed: Vec<(String, String)> = apps
+                .iter()
+                .filter_map(|a| a.platforms.darwin_universal.as_ref())
+                .map(|m| (m.app_name.clone(), m.bundle_id.clone()))
+                .collect();
+            let platform = self.platform.clone();
+            let _ = self
+                .blocking(DETECT_TIMEOUT, move || {
+                    let refs: Vec<(&str, &str)> = managed
+                        .iter()
+                        .map(|(a, b)| (a.as_str(), b.as_str()))
+                        .collect();
+                    platform.sweep_leftovers(&refs);
+                })
+                .await;
+        }
+        self.detect_all(&apps).await;
+    }
+
+    async fn detect_all(self: &Arc<Self>, apps: &[AppEntry]) {
+        let platform = self.platform.clone();
+        let list = apps.to_vec();
+        let found = self
+            .blocking(DETECT_TIMEOUT, move || {
+                list.iter()
+                    .map(|app| (app.id.clone(), platform.detect(app)))
+                    .collect::<Vec<_>>()
+            })
+            .await;
+        if let Ok(found) = found {
+            let mut shared = self.lock_shared();
+            for (id, result) in found {
+                match result {
+                    Ok(inst) => {
+                        shared.detect_failed.remove(&id);
+                        shared.installs.insert(id, inst);
+                    }
+                    // An app with no build for this system is not an error: it is shown as
+                    // unavailable.
+                    Err(PlatformError::NotSupported) => {
+                        shared.detect_failed.remove(&id);
+                        shared.installs.insert(id, None);
+                    }
+                    // The system could not say: the app is not shown as "not installed".
+                    Err(_) => {
+                        shared.detect_failed.insert(id);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Fetches the catalog and what follows from it. Does nothing when a refresh is running.
+    pub(crate) async fn refresh(self: &Arc<Self>) {
+        {
+            let mut shared = self.lock_shared();
+            if shared.refreshing {
+                return;
+            }
+            shared.refreshing = true;
+        }
+        let flag = RefreshGuard(self.clone());
+        self.emit_state();
+        self.refresh_steps().await;
+        // The flag is down before the last state is sent, so that nothing is shown as "being
+        // checked" any longer.
+        drop(flag);
+        self.emit_state();
+    }
+
+    async fn refresh_steps(self: &Arc<Self>) {
+        if !self.lock_shared().storage_ok {
+            let err = OpError::new(
+                OpErrorKind::NotWritable,
+                "the folder of the program can not be used; start the program again",
+            );
+            self.lock_shared().last_error = Some(err.kind);
+            self.send(Event::Failed { id: None, err });
+            return;
+        }
+        let result = self
+            .store
+            .refresh(&self.net_catalog, &self.keys, self.now())
+            .await;
+        match result {
+            Ok(verified) => {
+                let mut shared = self.lock_shared();
+                shared.catalog = Some(verified);
+                shared.source = CatalogSource::Network;
+                shared.last_error = None;
+            }
+            Err(e) => {
+                self.lock_shared().last_error = Some(e.kind);
+                self.send(Event::Failed { id: None, err: e });
+            }
+        }
+        if self.lock_shared().catalog.is_none() {
+            return;
+        }
+        self.after_catalog_known().await;
+        self.emit_state();
+        self.fetch_offers().await;
+        self.emit_state();
+        self.load_images().await;
+    }
+
+    /// `latest.json` of every app that has a build for this system, a few at a time.
+    async fn fetch_offers(self: &Arc<Self>) {
+        let apps: Vec<AppEntry> = {
+            let shared = self.lock_shared();
+            let Some(verified) = shared.catalog.as_ref() else {
+                return;
+            };
+            if freshness(verified.catalog(), self.now()) != Freshness::Fresh {
+                return;
+            }
+            verified
+                .catalog()
+                .apps
+                .iter()
+                .filter(|a| match self.target {
+                    Some(Target::WindowsX64) => a.platforms.windows_x86_64.is_some(),
+                    Some(Target::MacUniversal) => a.platforms.darwin_universal.is_some(),
+                    None => false,
+                })
+                .cloned()
+                .collect()
+        };
+        let gate = Arc::new(Semaphore::new(PARALLEL_FETCHES));
+        let mut tasks = JoinSet::new();
+        for app in apps {
+            let net = self.net_releases.clone();
+            let url = self.map_url(&app.latest_json_url);
+            let gate = gate.clone();
+            tasks.spawn(async move {
+                let _permit = gate.acquire().await;
+                (app.id, net.get_small(&url, MAX_LATEST_BYTES).await)
+            });
+        }
+        while let Some(done) = tasks.join_next().await {
+            let Ok((id, fetched)) = done else { continue };
+            // A release that can not be asked now keeps what it said the last time.
+            if let Ok(bytes) = fetched {
+                let manifest = parse_latest(&bytes);
+                self.lock_shared().manifests.insert(id, manifest);
+            }
+        }
+    }
+
+    /// The icons first, then the screenshots, from the cache or the network.
+    async fn load_images(self: &Arc<Self>) {
+        let (icons, shots): (Vec<Url>, Vec<Url>) = {
+            let shared = self.lock_shared();
+            let Some(verified) = shared.catalog.as_ref() else {
+                return;
+            };
+            let apps = &verified.catalog().apps;
+            (
+                apps.iter().map(|a| a.icon_url.clone()).collect(),
+                apps.iter()
+                    .flat_map(|a| a.screenshots.iter().map(|s| s.url.clone()))
+                    .collect(),
+            )
+        };
+        self.fetch_images(icons).await;
+        self.emit_state();
+        self.fetch_images(shots).await;
+    }
+
+    async fn fetch_images(self: &Arc<Self>, urls: Vec<Url>) {
+        let gate = Arc::new(Semaphore::new(PARALLEL_FETCHES));
+        let mut tasks = JoinSet::new();
+        for url in urls {
+            let net = self.net_catalog.clone();
+            let cache = self.images.clone();
+            let fetch_url = self.map_url(&url);
+            let gate = gate.clone();
+            tasks.spawn(async move {
+                let _permit = gate.acquire().await;
+                (url, cache.get(&net, &fetch_url).await)
+            });
+        }
+        while let Some(done) = tasks.join_next().await {
+            let Ok((url, result)) = done else { continue };
+            // A picture that does not come is left out; the window draws a placeholder.
+            if let Ok(path) = result {
+                self.lock_shared().icons.insert(url.clone(), path.clone());
+                self.send(Event::ImageReady { url, path });
+            }
+        }
+    }
+
+    // ---- commands -------------------------------------------------------------------------
+
+    fn dispatch(self: &Arc<Self>, command: Command) {
+        let ctx = self.clone();
+        match command {
+            Command::Refresh => {
+                tokio::spawn(async move { ctx.refresh().await });
+            }
+            Command::Install(id) => Self::run_op(ctx, id, Op::Install),
+            Command::Uninstall(id) => Self::run_op(ctx, id, Op::Uninstall),
+            Command::Open(id) => Self::run_op(ctx, id, Op::Open),
+            Command::OpenHomepage(id) => Self::run_op(ctx, id, Op::OpenHomepage),
+            Command::Cancel(id) => {
+                if let Some(cancel) = self.lock_busy().cancels.get(&id) {
+                    let _ = cancel.send(true);
+                }
+            }
+        }
+    }
+
+    /// Runs an operation in a task of its own, so that one that panics still ends with a
+    /// `Failed` and not with a window that waits for ever.
+    fn run_op(ctx: Arc<Ctx>, id: AppId, op: Op) {
+        tokio::spawn(async move {
+            let inner = {
+                let (ctx, id) = (ctx.clone(), id.clone());
+                tokio::spawn(async move {
+                    match op {
+                        Op::Install => ctx.install(&id).await,
+                        Op::Uninstall => ctx.uninstall(&id).await,
+                        Op::Open => ctx.open(&id).await,
+                        Op::OpenHomepage => ctx.open_homepage(&id).await,
+                    }
+                })
+            };
+            let result = inner.await.unwrap_or_else(|e| {
+                Err(OpError::other(format!(
+                    "the operation failed unexpectedly: {e}"
+                )))
+            });
+            ctx.finish(Some(id), result, matches!(op, Op::Install | Op::Uninstall));
+        });
+    }
+
+    /// Tells the window how an operation ended. After a success the state comes first, so that
+    /// the window that hears `Done` already has the new status.
+    fn finish(&self, id: Option<AppId>, result: Result<(), OpError>, report_done: bool) {
+        match result {
+            Ok(()) => {
+                self.emit_state();
+                if let (Some(id), true) = (id, report_done) {
+                    self.send(Event::Done { id });
+                }
+            }
+            Err(err) => {
+                self.emit_state();
+                self.send(Event::Failed { id, err });
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Op {
+    Install,
+    Uninstall,
+    Open,
+    OpenHomepage,
+}
+
+/// Runs the backend until the window drops its end of the commands.
+pub(crate) async fn run(deps: AppDeps, commands: Receiver<Command>, events: Sender<Event>) {
+    let ctx = Arc::new(Ctx::new(deps, events));
+    ctx.startup().await;
+    let mut ticker =
+        tokio::time::interval_at(tokio::time::Instant::now() + REFRESH_EVERY, REFRESH_EVERY);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    {
+        let ctx = ctx.clone();
+        tokio::spawn(async move { ctx.refresh().await });
+    }
+    loop {
+        tokio::select! {
+            command = commands.recv() => match command {
+                Ok(command) => ctx.dispatch(command),
+                Err(_) => break,
+            },
+            _ = ticker.tick() => {
+                let ctx = ctx.clone();
+                tokio::spawn(async move { ctx.refresh().await });
+            }
+        }
+    }
+    // The window is gone: downloads that are running end, and take their partial files with them.
+    ctx.shutdown.send_replace(true);
+}
