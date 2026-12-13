@@ -128,7 +128,13 @@ async fn build_app(
     let bytes = fetcher
         .latest_json(&app.latest_json_url)
         .await
-        .map_err(|e| format!("latest.json ({}): {e}", app.latest_json_url))?;
+        .map_err(|e| {
+            format!(
+                "latest.json ({}): {}",
+                app.latest_json_url,
+                fetcher.explain(&app.latest_json_url, &e)
+            )
+        })?;
     let manifest = parse_latest(&bytes).map_err(|e| e.to_string())?;
     let version = manifest.version.clone();
     // Compared by precedence, like the launcher does, so build metadata makes no difference.
@@ -171,10 +177,13 @@ async fn check_artifact(
 ) -> Result<(), String> {
     let dir = tempfile::tempdir().map_err(|e| format!("a temporary folder: {e}"))?;
     let file = dir.path().join("download");
-    fetcher
-        .download(&asset.url, &file)
-        .await
-        .map_err(|e| format!("the {label} file {}: {e}", asset.url))?;
+    fetcher.download(&asset.url, &file).await.map_err(|e| {
+        format!(
+            "the {label} file {}: {}",
+            asset.url,
+            fetcher.explain(&asset.url, &e)
+        )
+    })?;
     let verified =
         hedgerow_core::verify_artifact(&file, &asset.signature, &app.update_pubkey, version, kind)
             .map_err(|e| format!("the {label} file {} is not accepted: {e}", asset.url))?;
