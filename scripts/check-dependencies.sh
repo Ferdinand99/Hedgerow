@@ -37,8 +37,10 @@ for crate in minisign scrypt; do
     status=1
   fi
 done
-# `-i` fails while the launcher does not depend on hedgerow-core at all, which is fine here.
-if cargo tree --locked -p hedgerow -e features --target all -i hedgerow-core 2>/dev/null \
+# The launcher as it is built: normal and build dependencies only, so that a test-support
+# dev-dependency (for its own tests) is not mistaken for the real thing. `-i` fails while the
+# launcher does not depend on hedgerow-core at all, which is fine here.
+if cargo tree --locked -p hedgerow -e features,normal,build --target all -i hedgerow-core 2>/dev/null \
   | grep -q 'feature "test-support"'; then
   echo "ERROR: hedgerow-core is built with test-support in the launcher's tree." >&2
   status=1
