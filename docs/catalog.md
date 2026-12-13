@@ -48,7 +48,7 @@ Per app:
 | `summary`, `description` | `{ "en": ..., "nb": ... }`; both languages must be filled in. |
 | `icon_url`, `homepage`, `screenshots[].url` | `https` on `hedgerow.tools`, no port, no escapes. |
 | `screenshots[]` | `{ url, alt: {en, nb}, theme: "light" or "dark" }` |
-| `latest_json_url` | The `latest.json` of the app's releases: `https` on `github.com`, a path under `/Ferdinand99/`. |
+| `latest_json_url` | The `latest.json` of the app's releases: `https` on `github.com`, path `/Ferdinand99/<repository>/releases/...` where `<repository>` is on the list `APP_RELEASE_REPOS` in `crates/catalog/src/validate.rs` (one entry per app; add the repository when an app is added). The hub repository is never on it. |
 | `update_pubkey` | The key that the app's release files are signed with, as in the app's `tauri.conf.json` (base64 of the minisign `.pub` file). |
 | `latest_version` | Filled in by the tool from `latest.json`. |
 | `min_version` | Versions below this are never offered. Not above `latest_version`. |

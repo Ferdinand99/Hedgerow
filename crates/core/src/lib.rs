@@ -1,7 +1,7 @@
 //! What the launcher does with the network and with the files it downloads.
 //!
 //! The launcher installs and runs nothing that is not verified against a Hedgerow key. This crate
-//! holds the three steps that lead up to that, and the type that proves they were taken:
+//! holds the steps that lead up to that, and the type that proves they were taken:
 //!
 //! - [`net`]: HTTPS only, to a short list of hosts, with a size limit on every download. A
 //!   redirect is checked against the same list at every hop. TLS is rustls with the Mozilla
@@ -14,14 +14,19 @@
 //!   comment says about the file: the name must end as the kind of file requires and the version
 //!   must be the one that was offered. It is the only way to make a [`VerifiedArtifact`], and the
 //!   installation code takes nothing else.
+//! - [`archive`]: [`extract_app_bundle`] unpacks a verified `.app.tar.gz` into a staging folder and
+//!   refuses paths and links that lead out of the bundle, special files, setuid bits and archives
+//!   that are too big.
 //!
 //! The crate does not read the catalog. It is given the public key and the version as plain
 //! values, so that what is verified here is exactly what the caller chose to trust.
 
+pub mod archive;
 pub mod artifact;
 pub mod latest;
 pub mod net;
 
+pub use archive::{extract_app_bundle, ArchiveError, ExtractLimits};
 pub use artifact::{
     verify_artifact, ArtifactError, ArtifactKind, VerifiedArtifact, MAX_ARTIFACT_BYTES,
 };

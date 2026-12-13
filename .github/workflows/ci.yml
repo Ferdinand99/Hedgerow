@@ -76,6 +76,49 @@ jobs:
         with:
           key: core-${{ matrix.name }}
       - run: cargo test --locked -p hedgerow-core --features test-support
+      # The install logic of the platform crate has no window and no network; on Windows it must
+      # at least build and pass (macOS has its own job below).
+      - name: Platform crate
+        if: matrix.name == 'windows'
+        run: cargo test --locked -p hedgerow-platform
+
+  # The install logic is tested on Linux in the job above, and the unpacking of app archives also on
+  # Windows and macOS (core-platforms). Here, on the Mac, is the part that needs one: the Trash and
+  # `open`, checked by clippy and by a real install of Nimble Newt from its GitHub release into a
+  # folder of the test (that test is ignored in the normal run because it needs the network).
+  platform-macos:
+    name: Platform (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: platform-macos
+      - run: cargo clippy --locked -p hedgerow-platform -p hedgerow-core --all-targets -- -D warnings
+      - run: cargo test --locked -p hedgerow-platform
+      - name: Real install of Nimble Newt (ignored test)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The file is fetched with the token of the job: the API address in latest.json is
+          # limited to 60 requests an hour per address for callers without one, and the macOS
+          # runners share addresses.
+          dir="$RUNNER_TEMP/nn"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/latest.json" https://github.com/Ferdinand99/Nimble-Newt/releases/latest/download/latest.json
+          id="$(jq -r '.platforms["darwin-universal"].url' "$dir/latest.json" | sed 's|.*/||')"
+          [[ "$id" =~ ^[0-9]+$ ]]
+          gh api -H "Accept: application/octet-stream" "repos/Ferdinand99/Nimble-Newt/releases/assets/$id" > "$dir/artifact"
+          HEDGEROW_REAL_NN_ARTIFACT="$dir/artifact" \
+            cargo test --locked -p hedgerow-platform --test macos_real -- --ignored --nocapture
 
   # THIRD-PARTY-NOTICES lists the licence texts of the Rust crates and the font in the program.
   # It is made from the dependencies (scripts/notices.sh), so a changed dependency makes it

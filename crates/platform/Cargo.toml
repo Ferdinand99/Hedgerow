@@ -1,0 +1,32 @@
+[package]
+name = "hedgerow-platform"
+version = "0.0.0"
+edition = "2021"
+license = "PolyForm-Strict-1.0.0"
+publish = false
+description = "Finding, installing, opening and removing the Hedgerow apps on the system the launcher runs on"
+
+[dependencies]
+hedgerow-catalog = { path = "../catalog" }
+hedgerow-core = { path = "../core" }
+# Info.plist of an app bundle (XML or binary).
+plist = "1"
+semver = "1"
+# The processes that run, to see whether an app is open.
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+# The private staging folder next to the place an app is installed in.
+tempfile = "3"
+
+# Uninstalling moves the app to the Trash.
+[target.'cfg(target_os = "macos")'.dependencies]
+trash = "5"
+
+[dev-dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# The tests make and sign small app archives with synthetic keys.
+hedgerow-catalog = { path = "../catalog", features = ["sign"] }
+serde_json = "1"
+tar = { version = "0.4", default-features = false }
+# The test against a real release of an app (run on a macOS runner only).
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+url = "2"
