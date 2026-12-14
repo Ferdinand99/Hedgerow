@@ -28,8 +28,9 @@ says about it is in `crates/ui-model/src/self_update.rs` (tested without a windo
 - **Failures** are written in the pill, with a text for each kind (not as a message at the bottom,
   which is for apps): a signature that does not verify is always shown, also after an automatic
   check; a program that can not replace itself where it is says "Move Hedgerow to the Applications
-  folder and start it again." (on Windows: "Hedgerow can't replace itself in the folder it runs
-  from. Install it again for your own user."), with no *Try again*, because it would fail the same way.
+  folder and start it again." (on Windows, also for a per-machine install in `Program Files`:
+  "Hedgerow can't replace itself in the folder it runs from (for example Program Files). Install it
+  again for your own user."), with no *Try again*, because it would fail the same way.
   Other failures have a *Try again*, and a cross that brings the offer back.
 - **At the start.** The program deletes what an earlier update left behind (`cleanup_old`). A program
   that an update has started (`--relaunched`) waits up to 15 seconds for the instance lock of the old
@@ -92,9 +93,11 @@ It is told before anything is downloaded:
   image, `C:\Program Files`).
 - A bundle that has been renamed (it must be `Hedgerow.app`).
 
-The message is "Move Hedgerow to the Applications folder and start it again" (on Windows the text says
-that Hedgerow can not replace itself in the folder it runs from, and to install it again for the
-user).
+The message is "Move Hedgerow to the Applications folder and start it again." (Norwegian: "Flytt
+Hedgerow til Programmer og start på nytt."). On Windows, where a per-machine install in `Program Files`
+is such a place, it says "Hedgerow can't replace itself in the folder it runs from (for example Program
+Files). Install it again for your own user." (Norwegian: "Hedgerow kan ikke bytte ut seg selv i mappen
+den kjører fra (for eksempel Program Files). Installer den på nytt for din egen bruker.").
 
 ### Signature
 
@@ -229,8 +232,9 @@ version is out. Publish a newer version; a launcher never goes back to an older 
 
 | What the user sees | Why | What to do |
 |---|---|---|
-| "This version of Hedgerow does not check for updates." | A build without a key: the key file in the build was a placeholder, or it is a debug build or version 0.0.0. | For a release: put the public key in `crates/launcher/keys/update.pub` and release again. |
-| "The update was not installed: its signature could not be verified. Nothing was changed." | The release was signed with another key than the one in the program, or the file or the signature is not what was published, or the signature names another version or file. | Check the key (`hedgerow-tool verify-file --launcher-embedded`) and `scripts/check-latest.mjs`. If the key changed, see *Losing or replacing the key*. |
-| "Move Hedgerow to the Applications folder and start it again." | The program can not replace itself where it is (or, on a Mac, the bundle is not called `Hedgerow.app`). | Move it, start it again. |
-| "Hedgerow is up to date." | Nothing newer is published. | None. |
+| "This version of Hedgerow does not check for updates." (nb: "Denne versjonen av Hedgerow ser ikke etter oppdateringer.") | A build without a key: the key file in the build was a placeholder, or it is a debug build or version 0.0.0. | For a release: put the public key in `crates/launcher/keys/update.pub` and release again. |
+| "The update was not installed: its signature could not be verified. Nothing was changed." (nb: "Oppdateringen ble ikke installert: signaturen kunne ikke bekreftes. Ingenting er endret.") | The release was signed with another key than the one in the program, or the file or the signature is not what was published, or the signature names another version or file. | Check the key (`hedgerow-tool verify-file --launcher-embedded`) and `scripts/check-latest.mjs`. If the key changed, see *Losing or replacing the key*. |
+| "Move Hedgerow to the Applications folder and start it again." (nb: "Flytt Hedgerow til Programmer og start på nytt.") | macOS: the program can not replace itself where it is (App Translocation, a disk image, a folder the user may not write to) or the bundle is not called `Hedgerow.app`. | Move it to Applications, start it again. |
+| "Hedgerow can't replace itself in the folder it runs from (for example Program Files). Install it again for your own user." (nb: "Hedgerow kan ikke bytte ut seg selv i mappen den kjører fra (for eksempel Program Files). Installer den på nytt for din egen bruker.") | Windows: the folder of the program is not writable for the user, as with a per-machine install. | Install again with the installer (per user). |
+| "Hedgerow is up to date." (nb: "Hedgerow er oppdatert.") | Nothing newer is published. | None. |
 | (nothing) | An automatic check could not reach GitHub. | It tries again in six hours; *Check for updates* tells why. |

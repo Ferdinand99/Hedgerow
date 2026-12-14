@@ -212,7 +212,7 @@
   "selfupdate.error.offline": "Får ikke kontakt med Hedgerow-tjenerne. Sjekk internettforbindelsen og prøv igjen.",
   "selfupdate.error.disk_full": "Det er ikke nok plass på disken til å oppdatere Hedgerow. Frigjør plass og prøv igjen.",
   "selfupdate.error.permission_denied": "Hedgerow har ikke lov til å endre sine egne filer. Sjekk tilgangene til mappen.",
-  "selfupdate.error.not_writable": "Hedgerow kan ikke bytte ut seg selv i mappen den kjører fra. Installer den på nytt for din egen bruker.",
+  "selfupdate.error.not_writable": "Hedgerow kan ikke bytte ut seg selv i mappen den kjører fra (for eksempel Program Files). Installer den på nytt for din egen bruker.",
   "selfupdate.error.not_writable_mac": "Flytt Hedgerow til Programmer og start på nytt.",
   "selfupdate.error.busy": "En app installeres. Prøv igjen når den er ferdig.",
   "selfupdate.error.other": "Oppdateringen gikk ikke. Prøv igjen.",

@@ -212,7 +212,7 @@
   "selfupdate.error.offline": "Can't reach the Hedgerow servers. Check your internet connection and try again.",
   "selfupdate.error.disk_full": "There is not enough space on the disk to update Hedgerow. Free some space and try again.",
   "selfupdate.error.permission_denied": "Hedgerow is not allowed to change its own files. Check the permissions of its folder.",
-  "selfupdate.error.not_writable": "Hedgerow can't replace itself in the folder it runs from. Install it again for your own user.",
+  "selfupdate.error.not_writable": "Hedgerow can't replace itself in the folder it runs from (for example Program Files). Install it again for your own user.",
   "selfupdate.error.not_writable_mac": "Move Hedgerow to the Applications folder and start it again.",
   "selfupdate.error.busy": "An app is being installed. Try again when it is done.",
   "selfupdate.error.other": "The update did not work. Try again.",

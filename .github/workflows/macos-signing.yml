@@ -77,17 +77,18 @@ jobs:
           persist-credentials: false
       - name: The secrets are set
         env:
-          IN_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          IN_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          IN_APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          IN_APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-          IN_APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
-          IN_APPLE_API_KEY_CONTENT: ${{ secrets.APPLE_API_KEY_CONTENT }}
+          # Only "true" or "false" reaches this step, never a value.
+          IN_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE != '' }}
+          IN_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD != '' }}
+          IN_APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY != '' }}
+          IN_APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER != '' }}
+          IN_APPLE_API_KEY: ${{ secrets.APPLE_API_KEY != '' }}
+          IN_APPLE_API_KEY_CONTENT: ${{ secrets.APPLE_API_KEY_CONTENT != '' }}
         run: |
           missing=""
           for v in IN_APPLE_CERTIFICATE IN_APPLE_CERTIFICATE_PASSWORD IN_APPLE_SIGNING_IDENTITY \
                    IN_APPLE_API_ISSUER IN_APPLE_API_KEY IN_APPLE_API_KEY_CONTENT; do
-            [ -n "${!v}" ] || missing="$missing ${v#IN_}"
+            [ "${!v}" = "true" ] || missing="$missing ${v#IN_}"
           done
           if [ -n "$missing" ]; then
             echo "::error title=Missing secrets::Set these repository secrets (see docs/signing.md):$missing"

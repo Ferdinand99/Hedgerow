@@ -138,21 +138,22 @@ jobs:
           fi
       - name: Check the keys and the secrets
         env:
-          # Indirection, so that the shell can test whether a secret is set without it being a
-          # variable under its real name. Only the names are tested; the values are never printed.
-          IN_HEDGEROW_UPDATE_KEY: ${{ secrets.HEDGEROW_UPDATE_KEY }}
-          IN_HEDGEROW_UPDATE_KEY_PASSWORD: ${{ secrets.HEDGEROW_UPDATE_KEY_PASSWORD }}
-          IN_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          IN_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          IN_APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          IN_APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-          IN_APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
-          IN_APPLE_API_KEY_CONTENT: ${{ secrets.APPLE_API_KEY_CONTENT }}
+          # Only whether a secret is set ("true" or "false") reaches this step, never its value: the
+          # expressions are evaluated by the runner. The Apple secrets themselves are only in the
+          # job `macos-sign`.
+          IN_HEDGEROW_UPDATE_KEY: ${{ secrets.HEDGEROW_UPDATE_KEY != '' }}
+          IN_HEDGEROW_UPDATE_KEY_PASSWORD: ${{ secrets.HEDGEROW_UPDATE_KEY_PASSWORD != '' }}
+          IN_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE != '' }}
+          IN_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD != '' }}
+          IN_APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY != '' }}
+          IN_APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER != '' }}
+          IN_APPLE_API_KEY: ${{ secrets.APPLE_API_KEY != '' }}
+          IN_APPLE_API_KEY_CONTENT: ${{ secrets.APPLE_API_KEY_CONTENT != '' }}
         run: |
           fail=0
           # The key that signs the update files of the launcher.
           for v in IN_HEDGEROW_UPDATE_KEY IN_HEDGEROW_UPDATE_KEY_PASSWORD; do
-            if [ -z "${!v}" ]; then
+            if [ "${!v}" != "true" ]; then
               echo "::error title=Missing secret::${v#IN_} is empty. Add it as a repository secret; see docs/updates.md."
               fail=1
             fi
@@ -161,7 +162,7 @@ jobs:
           # without the Apple secrets is stopped here and not built unsigned.
           for v in IN_APPLE_CERTIFICATE IN_APPLE_CERTIFICATE_PASSWORD IN_APPLE_SIGNING_IDENTITY \
                    IN_APPLE_API_ISSUER IN_APPLE_API_KEY IN_APPLE_API_KEY_CONTENT; do
-            if [ -z "${!v}" ]; then
+            if [ "${!v}" != "true" ]; then
               echo "::error title=Missing secret::${v#IN_} is empty. The macOS app is signed and notarized; see docs/signing.md."
               fail=1
             fi
