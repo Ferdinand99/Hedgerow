@@ -4,7 +4,7 @@ Hedgerow is the official desktop launcher for the Hedgerow apps. It shows a sign
 
 It runs on Windows (x64) and macOS (universal, macOS 11 or newer) and is written in Rust with [gpui](https://www.gpui.rs).
 
-> **Status: early development.** This repository currently holds the project skeleton: a window that opens and draws, packaging, and CI. The catalog, installing and updating arrive in later versions.
+> **Status: early development.** The window shows the signed catalog, and it installs, updates, opens and removes the official apps. Expect rough edges.
 
 ## Download
 
@@ -21,7 +21,7 @@ How the signing works, and what is checked, is in [docs/signing.md](docs/signing
 
 ## Privacy
 
-Hedgerow has no telemetry and no account. It makes network requests only to `hedgerow.tools` (the catalog, icons and screenshots) and to GitHub (the app releases), over HTTPS.
+Hedgerow has no telemetry and no account. It makes network requests only to `hedgerow.tools` (the catalog and its signature, icons, screenshots and drawings) and to GitHub (the releases of the apps and of Hedgerow itself), over HTTPS.
 
 ## Documentation
 

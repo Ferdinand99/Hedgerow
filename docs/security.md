@@ -3,9 +3,10 @@
 This page describes what Hedgerow trusts, how it checks it, and what it does not protect against.
 It is written from the code. Where a rule is enforced by a type or a test, the page says where.
 
-The short version: the launcher runs or installs nothing that is not verified against a key that
-is built into the program. The check is made by one function, and the install code accepts only
-what that function returns.
+The short version: the launcher installs or updates nothing that is not verified against a key that
+is built into the program. The check is made by one function, and the install path accepts only what
+that function returns. (Opening an app that is installed is not a check of its files: an installed
+app is started as it is.)
 
 Related pages: [the catalog](catalog.md) (format, tool, keys and recovery), [how the launcher
 updates itself and how a release is made](updates.md), and [code signing and
@@ -101,7 +102,8 @@ The rules of the format (in `crates/catalog/src/validate.rs`) that matter for se
   this, one catalog with a huge `seq` would make every later catalog look like a rollback, and the
   reserve key could not undo it.
 - **Addresses.** Icons, screenshots, homepages and illustrations are `https` on `hedgerow.tools`,
-  without a port, a user name or a percent escape, and without `..`. The `latest_json_url` of an
+  without a port or a user name, and with no percent escape and no `..` in the path. The
+  `latest_json_url` of an
   app is `https` on `github.com`, under the account of the project, and only in a repository that
   is on the list `APP_RELEASE_REPOS` in the source. The hub repository and the launcher repository
   are not on it.
@@ -137,9 +139,9 @@ only removes signed content and opens nothing. The illustration of an app is not
 addresses follow the same rule as the other addresses of the app, and a bad one makes the whole
 catalog invalid. An address is opened in the browser only when the catalog names it (the link of a
 news item or the homepage of an app) and `is_homepage_url` accepts it (`https`, `hedgerow.tools`, no
-port or user name, and only characters that no program reads as anything else). The address is given
-to the system without a shell, and the window can not make the launcher open an address of its own
-choosing.
+port or user name, and only a small set of characters: letters, digits and `-._~:/?#=&%+@`). The
+address is given to the system as one argument and never to a shell, which is what keeps those
+characters harmless. The window can not make the launcher open an address of its own choosing.
 
 ### 3. The app: its key and its file
 
@@ -159,13 +161,19 @@ The catalog says, for each app, where its `latest.json` is and which key its fil
    with a correct signature can not be passed off as the newest.
 4. The file is at most 1 GiB.
 
-The signed comment is read only after the signature has checked out, because only then is it known
-to be what the key holder wrote. A comment with two `file:` or two `version:` fields is refused.
+The name and the version that count are read from the signed comment only after the signature has
+checked out, because only then is it known to be what the key holder wrote. (Before the download, the
+`file:` field is read from the signature text without any check, only to choose the name that the
+download is saved under. The verified name must then be the same one.) A comment with two `file:` or
+two `version:` fields is refused.
 
 The result is a `VerifiedArtifact`. Its fields are private and `verify_artifact` is the only way to
 make one (a compile-fail test in the source shows that a literal does not build). `Platform::install`
-takes a `VerifiedArtifact` and nothing else, so a file that was not checked can not be installed:
-the compiler refuses it.
+takes a `VerifiedArtifact` and nothing else, and so do the macOS bundle install (`install_bundle`)
+and the steps that put the launcher's own update in place. A file that was not checked can not be
+handed to them: the compiler refuses it. The helpers that unpack or swap (`extract_app_bundle`,
+`extract_launcher_zip`, `windows_swap`) take plain readers and paths, and in the launcher they are
+called only from those paths.
 
 **The file is held open from the check until the install has used it.** On Windows it is opened
 with `FILE_SHARE_READ` only, so nobody can write to it or delete it while the handle lives, and the
@@ -286,7 +294,8 @@ Everything the launcher fetches goes through one client type, `Net`, and the rul
   list, and the chain has a length limit. The address that finally answered is checked once more.
 - **Size limits** on every body, checked against `Content-Length` and against the bytes that
   arrive. The catalog and `latest.json` are at most 1 MiB, a signature at most 4 KiB, a picture at
-  most 5 MiB and a release file at most 1 GiB. Nothing is decompressed.
+  most 5 MiB and the release file of an app at most 1 GiB (the launcher's own update at most
+  300 MB). The HTTP client has no support for compressed bodies, so a body is taken as it is.
 - **Time limits.** A connection may take 30 seconds to be made and may be silent for 60 seconds. A
   small download (catalog, `latest.json`, signature) takes at most 2 minutes in all, however
   slowly the bytes come, and a release file at most 45 minutes.
@@ -297,7 +306,9 @@ Everything the launcher fetches goes through one client type, `Net`, and the rul
 - **No revocation checking.** The TLS library does not check OCSP or CRLs, and the list of roots is
   fixed for each release of the launcher. This is accepted because the content is authenticated by
   signatures and does not depend on the connection, and because the launcher updates itself.
-- **Proxies.** The proxy settings of the environment are honoured. A proxy can see which hosts the
+- **Proxies.** The launcher sets no proxy itself. The HTTP client library reads the proxy environment
+  variables (`HTTPS_PROXY` and so on); this is the behaviour of the library and is not tested
+  here. A proxy can see which hosts the
   launcher talks to and can block or delay traffic. It can not read or change the content, and it
   can not make the client accept its own certificate. A proxy that inspects TLS makes the
   connection fail, because the roots of the system are not used.
@@ -310,9 +321,10 @@ Everything the launcher fetches goes through one client type, `Net`, and the rul
   window gets no network client). **Only PNG is taken from the network** (no SVG), and a file is
   kept only when its first bytes are a PNG header whose width and height are each between 1 and
   4096 pixels. The header is read and checked before anything decodes the file, and the body is at
-  most 5 MiB. A PNG is decoded by a small decoder with limits, where an SVG is a program for a
-  renderer that can be made to read files or to run for ever. The window checks the same rules
-  again before it hands the bytes to the decoder. (The icons that are built into the program are SVG
+  most 5 MiB. The decoding is done by gpui. The launcher sets no limits of its own on the decoder,
+  so the limits that hold are the ones above (the size of the file and of the header). An SVG is
+  refused because it is a program for a renderer that can be made to read files or to run for
+  ever. The window checks the same rules again before it hands the bytes to gpui. (The icons that are built into the program are SVG
   and do not come over the network.) A file in the cache is named by the SHA-256 of its address with
   the ending `.png`, so a name can not lead out of the folder.
 
@@ -328,12 +340,14 @@ not follow the paths of the archive. It refuses:
   `<app name>/`;
 - hard links, and symbolic links whose target is absolute or leaves the bundle (links inside a
   bundle, such as the `Versions/Current` of a framework, are kept);
-- an entry whose parent is a link, and a name that is listed twice, so nothing is written where a
-  link points and nothing replaces what is there;
+- an entry whose parent is a link, and a file or link that is listed twice, so nothing is written
+  where a link points and nothing replaces what is there (a folder that is listed twice is
+  accepted);
 - devices, pipes, sparse files and anything that is not a file, a folder or a link;
-- more than 50 000 entries or more than 2 GiB of file data. The sizes in the headers are added up
-  before any data is read, and the unpacked stream is cut off a little above that, so a header that
-  lies or a stream that never ends does not help.
+- more than 50 000 entries or more than 2 GiB of file data. The sizes in the headers are added up as
+  the entries are reached, and the unpacking stops as soon as the sum is over the limit (what was
+  written until then is removed). The unpacked stream is also cut off a little above the limit, so a
+  header that lies or a stream that never ends does not help.
 
 The setuid, setgid and sticky bits are removed, and so is write permission for group and others.
 Extended attributes in the archive are not applied. If anything is wrong, what has been unpacked is
@@ -345,8 +359,11 @@ files, see [the launcher's own update key](#4-the-launchers-own-update-key).
 
 ## What an install does
 
-The platform code looks at the system again just before it acts, and never goes by what the window
-held earlier.
+The platform code checks what is on the system just before it acts, and does not go by what the
+window held earlier. On Windows it reads the registry again. On macOS it checks again what is at the
+place (the bundle id, the store receipt, whether the app runs), but takes the place of an app that is
+already installed from the caller, after checking that it is one of the two places the launcher
+installs in.
 
 ### Windows
 
@@ -375,9 +392,13 @@ app updates itself.
 - Removing runs the uninstaller from the install folder, and only when it is exactly
   `<install folder>\uninstall.exe`, with `/S`. Anything else (a command line, a file somewhere
   else) is not run.
-- An install folder, an installer or a program that is a symbolic link, a junction or any other
-  reparse point is refused. The folders from the registry must be plain absolute paths.
-- An installer or uninstaller gets at most 20 minutes and is ended when the time runs out.
+- The install folder, the program of the app and the uninstaller are refused when they are a
+  symbolic link, a junction or any other reparse point. The folders from the registry must be plain
+  absolute paths. The installer is not checked for this. It is the verified file, held open, in a
+  folder that was made for this one operation under the downloads folder and that the file was
+  written into with `create_new`, so no link can have been put in its place.
+- An installer or uninstaller that has not ended after 20 minutes is ended. (The backend stops
+  waiting for an uninstall after 10 minutes.)
 
 ### macOS
 
@@ -389,15 +410,19 @@ app updates itself.
 - What was unpacked must be the app that was asked for: the bundle id in `Info.plist` must be the
   one in the catalog, and the version must be the version that was signed.
 - The old bundle is moved aside, the new one is moved in and the old one is deleted. If the second
-  move fails, the old one is moved back, so a failure at any point leaves the old app as it was.
-  A program that was cut off leaves folders with a distinctive name, and `sweep_leftovers` cleans
-  up only folders that look exactly like what the installer makes.
+  move fails, the old one is moved back, so a failure there leaves the old app as it was. If moving
+  it back fails too, the old app stays in a folder `.<name>.old-<random>/bundle` next to the target.
+  A program that was cut off also leaves such folders. `sweep_leftovers` puts the old app back when
+  the new one is not there, or removes the folder when the update had finished. It runs once at the
+  start, after a catalog is known, and only touches folders that look exactly like what the
+  installer makes.
 - A bundle at the target that has another bundle id is never replaced. The app then goes to
   `~/Applications` if that place is free, and the install is refused if it is not.
 - A copy with an App Store receipt is shown as installed and left to the store.
 - Removing moves the bundle to the Trash. The launcher touches nothing under `~/Library`.
 - Quarantine and notarization are left to the system. The launcher sets no quarantine attribute and
-  removes none. The notarization ticket is stapled inside the bundle, which is unpacked as it is.
+  removes none. The apps are expected to staple the notarization ticket inside the bundle, and the
+  launcher unpacks the bundle as it is.
 
 ### Both systems
 
@@ -433,8 +458,8 @@ same code as the launcher, so what it accepts is what the launcher accepts. Some
 keys:
 
 - Secret keys and passwords are read from environment variables, or for a key from a file, never
-  from the command line. They are held in memory that is wiped when it is dropped and are never
-  printed. The name of a variable must be a plain name; anything else is refused without being
+  from the command line. The tool's own copies are wiped when they are dropped (the signing library
+  makes copies of its own that are not wiped), and they are never printed. The name of a variable must be a plain name; anything else is refused without being
   shown, so a secret that is passed by mistake where a name belongs is not echoed.
 - `GITHUB_TOKEN`, when set, is sent as a bearer token to `api.github.com` only. No other host gets
   it, and a redirect to another host or port does not carry it along. It is never printed and is
@@ -442,9 +467,10 @@ keys:
 - The test hooks of the tool (`HEDGEROW_TOOL_TEST_ROOT` and `HEDGEROW_TOOL_TEST_PORT`) exist only
   when it is built with the `test-support` feature. CI checks that a build for use does not contain
   the hook.
-- The active catalog key is a secret of the pipeline for the main branch of the hub repository.
-  The reserve key lives offline. The update key is a secret of this repository's release workflow.
-  No secret key is kept in a repository, a chat or a file that is synced.
+- By policy, the active catalog key is a secret of the pipeline for the main branch of the hub
+  repository, the reserve key lives offline, and the update key is a secret of this repository's
+  release workflow. No secret key is kept in a repository, a chat or a file that is synced. This
+  can not be checked from this repository.
 
 ### The release workflow
 
@@ -459,16 +485,19 @@ The files that users download are made by `.github/workflows/release-please.yml`
   launcher would accept, and deletes it), and `sign` uses it to sign the two update files. `sign`
   compiles nothing and has no build cache. It uses the tool that `preflight` built, and checks the
   hash of the tool and of the files that were handed over.
-- **The Apple secrets are in one step.** Only the step that signs and notarizes the macOS app has them,
-  and the key file for the notary service is deleted when the step ends. A release without them does
-  not go out unsigned: `preflight` stops it.
+- **The Apple secrets are in few places.** Only three steps get them: the check in `preflight` (it
+  tests that the six secrets are set and does not use them), the step that makes the signing
+  configuration of the macOS build (it gets the signing identity), and the step that signs and
+  notarizes the app. No compile step has them, and the key file for the notary service is deleted
+  when the signing step ends. A release without them does not go out unsigned: `preflight` stops
+  it.
 - **The token with write access** is only in the steps that call GitHub.
 - **Nothing is public until it has been checked.** The release is a draft. The last job downloads what
   is on the draft and checks the hashes, that both installers are there, that `latest.json` names the
   right files and versions, and every update file with `hedgerow-tool verify-file
   --launcher-embedded`. Only then does it publish the draft.
-- **A dry run uploads nothing.** It uses the version `0.0.0-dryrun`, creates no tag, draft or release,
-  and runs only on `main`, because it uses the secrets.
+- **A dry run publishes nothing.** It uses the version `0.0.0-dryrun`, creates no tag, draft or
+  release, and runs only on `main`, because it uses the secrets.
 
 ## What Hedgerow does not protect against
 
@@ -521,8 +550,9 @@ are outside the model.
   anyway"). The first install is trusted because of the place it was downloaded from, not because of
   a signature that the system checks. Updates of the launcher are checked with the embedded key. On
   macOS the app is signed with a Developer ID certificate, notarized and stapled, and Gatekeeper
-  checks it. The disk image is code-signed but not notarized: what Gatekeeper checks is the app inside
-  it. See [code signing](signing.md).
+  checks it. The disk image is not notarized (cargo-packager signs it when it has the certificate,
+  and the release workflow does not check that). What Gatekeeper checks is the app inside it. See
+  [code signing](signing.md).
 - **A denial of service.** A hostile network, or a host that does not answer, can stop the launcher
   from getting a catalog or a file. The limits above keep this from using up the disk or the
   memory, and installed apps still open.

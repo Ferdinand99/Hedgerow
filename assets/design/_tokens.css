@@ -1,7 +1,7 @@
 /* Design tokens of Hedgerow.
 
-   Taken from the token block of Vigilant Vole (MIT, same author), which Nimble Newt shares
-   too, and cut down to what the launcher draws. The names follow the Rust palette in
+   Taken from the token block of Vigilant Vole (AGPL-3.0, written by the same author, who holds
+   the rights), which Nimble Newt shares too, and cut down to what the launcher draws. The names follow the Rust palette in
    crates/ui-model/src/theme.rs; the test crates/ui-model/tests/theme.rs keeps the two equal,
    so a change here without a change there fails CI.
 

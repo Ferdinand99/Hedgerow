@@ -12,6 +12,7 @@ import {
   findForbidden,
   linkTargets,
   parseForbiddenWords,
+  skipNotice,
   slugify,
   trackedFiles,
 } from "./check-docs.mjs";
@@ -49,7 +50,7 @@ describe("this repository", () => {
       const files = trackedFiles(repo);
       assert.ok(files.length > 10, "the list of files is not empty");
       // The hits are `file:line` only; the words are not shown.
-      assert.deepEqual(findForbidden(repo, files, words), []);
+      assert.deepEqual(findForbidden(repo, files, words), { hits: [], pathHits: 0 });
     },
   );
 
@@ -89,22 +90,36 @@ describe("parseForbiddenWords", () => {
 describe("findForbidden", () => {
   it("finds a word in a file, in any case, and shows only the place", () => {
     const dir = folder({ "docs/a.md": "fine\nthis has a SeCrEt Name in it\n", "b.txt": "clean" });
-    const hits = findForbidden(dir, ["docs/a.md", "b.txt"], ["secret name"]);
-    assert.deepEqual(hits, ["docs/a.md:2"]);
-    assert.ok(!hits.join().toLowerCase().includes("secret"));
+    const found = findForbidden(dir, ["docs/a.md", "b.txt"], ["secret name"]);
+    assert.deepEqual(found, { hits: ["docs/a.md:2"], pathHits: 0 });
+    assert.ok(!JSON.stringify(found).toLowerCase().includes("secret"));
   });
-  it("finds a word in a file name", () => {
-    const dir = folder({ "notes/hidden-word.txt": "clean" });
-    assert.deepEqual(findForbidden(dir, ["notes/hidden-word.txt"], ["hidden-word"]), ["notes/hidden-word.txt (the file name)"]);
+  it("only counts a word in a file name, and does not show the path", () => {
+    const dir = folder({ "notes/hidden-word.txt": "hidden-word inside too\n", "ok.txt": "clean" });
+    const found = findForbidden(dir, ["notes/hidden-word.txt", "ok.txt"], ["hidden-word"]);
+    assert.deepEqual(found, { hits: [], pathHits: 1 });
+    assert.ok(!JSON.stringify(found).includes("hidden"));
   });
   it("skips binary files and files that are gone", () => {
     const dir = folder({});
     writeFileSync(join(dir, "x.bin"), Buffer.from([0, 1, 2, 115, 101, 99, 114, 101, 116]));
-    assert.deepEqual(findForbidden(dir, ["x.bin", "missing.txt"], ["secret"]), []);
+    assert.deepEqual(findForbidden(dir, ["x.bin", "missing.txt"], ["secret"]), { hits: [], pathHits: 0 });
   });
   it("finds nothing when nothing matches", () => {
     const dir = folder({ "a.md": "all good" });
-    assert.deepEqual(findForbidden(dir, ["a.md"], ["other"]), []);
+    assert.deepEqual(findForbidden(dir, ["a.md"], ["other"]), { hits: [], pathHits: 0 });
+  });
+});
+
+describe("skipNotice", () => {
+  it("is a warning annotation on a push to main in GitHub Actions", () => {
+    const env = { GITHUB_ACTIONS: "true", GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/heads/main" };
+    assert.match(skipNotice(env), /^::warning /);
+  });
+  it("is a plain line elsewhere", () => {
+    assert.match(skipNotice({}), /^check-docs: /);
+    assert.match(skipNotice({ GITHUB_ACTIONS: "true", GITHUB_EVENT_NAME: "pull_request", GITHUB_REF: "refs/pull/1/merge" }), /^check-docs: /);
+    assert.match(skipNotice({ GITHUB_ACTIONS: "true", GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/heads/feature" }), /^check-docs: /);
   });
 });
 
@@ -140,6 +155,10 @@ describe("linkTargets", () => {
     const md = "a [x](one.md) b ![i](two.png \"title\")\n`[no](code.md)`\n```\n[no](fence.md)\n```\n[ref]: three.md\n";
     assert.deepEqual(linkTargets(md), ["one.md", "two.png", "three.md"]);
   });
+  it("finds a link whose text wraps over a line break, and not one in a fence or in code over two lines", () => {
+    const md = "see [the long\ntext of it](wrapped.md) and\n[another\nlabel over\nthree lines](third.md#part).\n\n```\n[no](fence.md)\n```\n";
+    assert.deepEqual(linkTargets(md), ["wrapped.md", "third.md#part"]);
+  });
 });
 
 describe("checkDocLinks", () => {
@@ -150,6 +169,10 @@ describe("checkDocLinks", () => {
       "README.md": "# R\n",
     });
     assert.deepEqual(checkDocLinks(dir), []);
+  });
+  it("checks a link whose text wraps over a line break", () => {
+    const dir = folder({ "docs/a.md": "see [the long\ntext](gone.md) here\n" });
+    assert.deepEqual(checkDocLinks(dir), ["docs/a.md: the link gone.md points at a file that does not exist"]);
   });
   it("finds a missing file", () => {
     const dir = folder({ "docs/a.md": "[gone](gone.md)\n" });

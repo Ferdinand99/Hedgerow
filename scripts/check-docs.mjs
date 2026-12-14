@@ -5,7 +5,9 @@
 //   - no tracked file contains a word from the forbidden list (internal names that must not be in
 //     a public repository). The list is not in the repository: it comes from the environment
 //     variable HEDGEROW_FORBIDDEN_WORDS (a CI secret), one word or phrase per line or separated by
-//     commas. Without the variable this check is skipped,
+//     commas. Without the variable this check is skipped (on a push to main in GitHub Actions the
+//     skip is shown as a warning, so a missing secret is noticed). A hit is shown as `file:line`
+//     and never shows the word. A hit in a file NAME is only counted: the path would show the word,
 //   - every relative link in docs/ points at a file that exists (and, in a Markdown file, at a
 //     heading that exists).
 //
@@ -86,12 +88,15 @@ function isText(buffer) {
 }
 
 /**
- * Looks for the words in the files. Returns `file:line` for each hit and nothing else: the word
- * that was found is not shown, so a CI log does not repeat the list.
+ * Looks for the words in the files. Returns `{ hits, pathHits }`. `hits` has `file:line` for each
+ * line that has a word in it, and nothing else: the word that was found is not shown, so a CI log
+ * does not repeat the list. A file whose NAME has a word in it would give the word away by its path,
+ * so such a file is only counted in `pathHits` (once, whatever is in it) and never listed.
  */
 export function findForbidden(folder, files, words) {
   const lowered = words.map((w) => w.toLowerCase());
   const hits = [];
+  let pathHits = 0;
   for (const file of files) {
     let buffer;
     try {
@@ -102,14 +107,16 @@ export function findForbidden(folder, files, words) {
       continue;
     }
     if (!isText(buffer)) continue;
-    // A file name can give a name away as well as a line of text.
-    if (lowered.some((w) => file.toLowerCase().includes(w))) hits.push(`${file} (the file name)`);
+    if (lowered.some((w) => file.toLowerCase().includes(w))) {
+      pathHits += 1;
+      continue;
+    }
     const lines = buffer.toString("utf8").toLowerCase().split("\n");
     lines.forEach((line, index) => {
       if (lowered.some((w) => line.includes(w))) hits.push(`${file}:${index + 1}`);
     });
   }
-  return hits;
+  return { hits, pathHits };
 }
 
 /** The anchor that GitHub makes of a heading. */
@@ -147,25 +154,44 @@ export function anchorsOf(markdown) {
   return anchors;
 }
 
-/** The targets of the inline links of a Markdown text, outside code. */
+/**
+ * The targets of the links of a Markdown text, outside code. The text of a link may wrap over a
+ * line break, so inline links are looked for in a whole paragraph, not in one line. Code fences are
+ * left out, and so are inline code spans.
+ */
 export function linkTargets(markdown) {
   const targets = [];
+  // The text without code fences, cut into paragraphs at blank lines.
+  const paragraphs = [];
+  let current = [];
   let fence = null;
-  for (const raw of markdown.split("\n")) {
-    const fenceMatch = /^\s{0,3}(`{3,}|~{3,})/.exec(raw);
+  const flush = () => {
+    if (current.length > 0) paragraphs.push(current.join("\n"));
+    current = [];
+  };
+  for (const line of markdown.split("\n")) {
+    const fenceMatch = /^\s{0,3}(`{3,}|~{3,})/.exec(line);
     if (fenceMatch) {
       if (fence === null) fence = fenceMatch[1][0];
       else if (fenceMatch[1][0] === fence) fence = null;
+      flush();
       continue;
     }
     if (fence !== null) continue;
-    const line = raw.replace(/`[^`]*`/g, "");
-    for (const match of line.matchAll(/!?\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)/g)) {
+    if (line.trim() === "") flush();
+    else current.push(line);
+  }
+  flush();
+  for (const paragraph of paragraphs) {
+    const text = paragraph.replace(/`[^`]*`/g, "");
+    for (const match of text.matchAll(/!?\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)/g)) {
       targets.push(match[1]);
     }
     // Reference definitions: [label]: target
-    const definition = /^\s{0,3}\[[^\]]+\]:\s*<?(\S+?)>?(?:\s+.*)?$/.exec(line);
-    if (definition) targets.push(definition[1]);
+    for (const line of text.split("\n")) {
+      const definition = /^\s{0,3}\[[^\]]+\]:\s*<?(\S+?)>?(?:\s+.*)?$/.exec(line);
+      if (definition) targets.push(definition[1]);
+    }
   }
   return targets;
 }
@@ -225,6 +251,17 @@ export function checkDocLinks(folder) {
   return problems;
 }
 
+/**
+ * What is printed when the forbidden list is not given. On a push to main in GitHub Actions it is a
+ * warning annotation, so that a missing secret does not go unnoticed; elsewhere (a pull request
+ * from a fork, a developer's computer) it is a plain line.
+ */
+export function skipNotice(env = process.env) {
+  const text = "HEDGEROW_FORBIDDEN_WORDS is not set, so the check for internal names was skipped.";
+  const onMain = env.GITHUB_ACTIONS === "true" && env.GITHUB_EVENT_NAME === "push" && env.GITHUB_REF === "refs/heads/main";
+  return onMain ? `::warning title=Documentation check::${text}` : `check-docs: ${text}`;
+}
+
 /** Every check, on the repository in `folder`. `env` is where the forbidden list is read from. */
 export function checkAll(folder, env = process.env) {
   const problems = [];
@@ -232,11 +269,11 @@ export function checkAll(folder, env = process.env) {
   problems.push(...checkReadmeWarnings(readme), ...checkReadmeTrademark(readme));
   const words = parseForbiddenWords(env.HEDGEROW_FORBIDDEN_WORDS);
   if (words.length > 0) {
-    for (const hit of findForbidden(folder, trackedFiles(folder), words)) {
-      problems.push(`${hit} contains a word from the forbidden list`);
-    }
+    const { hits, pathHits } = findForbidden(folder, trackedFiles(folder), words);
+    for (const hit of hits) problems.push(`${hit} contains a word from the forbidden list`);
+    if (pathHits > 0) problems.push(`${pathHits} file name(s) contain a word from the forbidden list (not shown)`);
   } else {
-    console.log("check-docs: HEDGEROW_FORBIDDEN_WORDS is not set, the check for internal names is skipped.");
+    console.log(skipNotice(env));
   }
   problems.push(...checkDocLinks(folder));
   return problems;

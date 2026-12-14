@@ -139,8 +139,10 @@ groups the weekly updates. It ignores `gpui` and `gpui_platform`, which are upgr
 3. No tracked file contains a word from the list of forbidden words. The list is not in the
    repository, so it can not leak by being there: it is read from the environment variable
    `HEDGEROW_FORBIDDEN_WORDS` (one word or phrase per line, or separated by commas), which CI takes
-   from a secret. Without the variable this check is skipped. The check reports the file and line
-   of a hit and not the word. Keep internal names (hosts, addresses, machine names) out of the
+   from a secret. Without the variable this check is skipped, and on a push to `main` the skip is
+   shown as a warning in the run, so that a missing secret is noticed. The check reports the file and
+   line of a hit and never the word. A word in a file name would give the word away by the path, so
+   such a file is only counted and its path is not shown. Keep internal names (hosts, addresses, machine names) out of the
    repository. Use environment variables or untracked files for them.
 4. Every relative link in `docs/` points at a file that exists and, in a Markdown file, at a
    heading that exists.
@@ -164,7 +166,8 @@ HEDGEROW_SMOKE_SCREENSHOT=screenshots/light.png HEDGEROW_SMOKE_THEME=light \
   waits for it to draw, writes what the window shows to the file and exits.
 - `HEDGEROW_SMOKE_THEME=light|dark` picks the theme, so one runner can photograph both.
 - The exit code is 0 when the checks pass and 1 when they fail, with the reason on stderr and in
-  `<file>.error.txt`. The checks are what "the window renders" means: the image has a size, the
+  the file next to the picture with the ending `.error.txt` (for `light.png`, `light.error.txt`).
+  The checks are what "the window renders" means: the image has a size, the
   background is the colour of the theme, something is drawn on it, and the built-in font is known to
   the text system.
 
