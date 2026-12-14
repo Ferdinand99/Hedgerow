@@ -172,8 +172,9 @@ release PR, close and reopen it (or push an empty change) to run them.
 
 *Run workflow* on `main` (Actions, Release) does everything above on the code of `main` with the
 version `0.0.0-dryrun`: the key check, both builds, the signing and notarizing of the macOS app, the
-signing of the update files, `latest.json` and its checks. It uploads nothing: no draft, no tag, no
-release, and release-please does not run. It only runs on `main`, because it uses the signing secrets.
+signing of the update files, `latest.json` and its checks. It creates no tag, no draft and no
+release and attaches nothing to any release, and release-please does not run; it does pass workflow
+artifacts between its own jobs, which are kept for the retention time of the run. It only runs on `main`, because it uses the signing secrets.
 A dry run has a concurrency group of its own (`release-dry-run`), so starting one never cancels a
 release run that is waiting; it still should not be started while a release is being made.
 
