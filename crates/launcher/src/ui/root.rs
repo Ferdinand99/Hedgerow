@@ -97,6 +97,7 @@ pub struct RootView {
     pub(crate) carousel: Carousel,
     pub(crate) focus: FocusHandle,
     pub(crate) search_focus: FocusHandle,
+    pub(crate) detail_menu_focus: FocusHandle,
     pub(crate) news_focus: FocusHandle,
     pub(crate) overlay: Option<Overlay>,
     /// The program has been told to end, because the new version has been started.
@@ -170,6 +171,7 @@ impl RootView {
             },
             focus,
             search_focus,
+            detail_menu_focus: cx.focus_handle().tab_stop(true),
             news_focus,
             overlay: None,
             quit_sent: false,

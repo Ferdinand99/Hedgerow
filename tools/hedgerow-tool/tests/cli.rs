@@ -413,14 +413,25 @@ async fn build_without_artifacts_fetches_only_latest_json() {
     // The pull-request check of the hub repository: no installer is downloaded, and even a
     // wrong signature does not matter.
     let env = Env::start(release_signed_by("0.3.0", other_key())).await;
-    let source = env.source(|_| {});
+    let source = env.source(|v| {
+        let platforms = &mut v["apps"][0]["platforms"];
+        platforms["windows_x86_64"]["download_bytes"] = 123.into();
+        platforms["darwin_universal"]["download_bytes"] = 456.into();
+    });
     let mut cmd = env.build(&source);
     cmd.arg("--no-artifacts");
     run(cmd).await.assert().success();
-    assert_eq!(env.built().apps[0].latest_version, "0.3.0".parse().unwrap());
-    assert!(env.built().apps[0]
-        .platforms
+    let catalog = env.built();
+    assert_eq!(catalog.apps[0].latest_version, "0.3.0".parse().unwrap());
+    let platforms = &catalog.apps[0].platforms;
+    assert!(platforms
         .windows_x86_64
+        .as_ref()
+        .unwrap()
+        .download_bytes
+        .is_none());
+    assert!(platforms
+        .darwin_universal
         .as_ref()
         .unwrap()
         .download_bytes

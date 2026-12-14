@@ -118,7 +118,7 @@ pub(super) fn more_button(
     card: &CardModel,
     locale: Locale,
     th: &Theme,
-) -> impl IntoElement {
+) -> gpui::Stateful<gpui::Div> {
     let id = &card.id;
     icon_button(
         ElementId::Name(SharedString::from(format!("more-{id}"))),

@@ -1259,15 +1259,31 @@ fn long_release_notes_scroll_with_the_keyboard(cx: &mut TestAppContext) {
 fn detail_menu_skips_the_current_page_and_traps_focus(cx: &mut TestAppContext) {
     let mut h = Harness::new(cx, Locale::Nb);
     h.push(Event::State(state()));
-    for (app, count) in [("nimble-newt", 1), ("patient-partridge", 3)] {
-        h.root(|v, cx| {
-            v.on_open_detail(&id(app), cx);
-            v.menu = Some(super::root::OpenMenu {
-                id: id(app),
-                at: gpui::point(gpui::px(500.0), gpui::px(200.0)),
-            });
-            cx.notify();
+    for (app, count, key) in [
+        ("nimble-newt", 1, "enter"),
+        ("patient-partridge", 3, "space"),
+    ] {
+        h.root(|v, cx| v.on_open_detail(&id(app), cx));
+        h.draw();
+        let trigger = h.root(|v, _| v.detail_menu_focus.clone());
+        for _ in 0..20 {
+            h.cx.simulate_keystrokes("tab");
+            h.draw();
+            if h.cx.update(|window, _| trigger.is_focused(window)) {
+                break;
+            }
+        }
+        assert!(h.cx.update(|window, _| trigger.is_focused(window)));
+        // GPUI activates a focused button on key release. simulate_keystrokes sends only key down.
+        h.cx.simulate_keystrokes(key);
+        h.cx.update(|window, cx| {
+            let keystroke = gpui::Keystroke::parse(key).unwrap();
+            window.dispatch_event(
+                gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
+                cx,
+            );
         });
+        h.cx.run_until_parked();
         h.draw();
         h.cx.run_until_parked();
         assert_eq!(focused_overlay_button(&mut h), Some(0));
@@ -1279,5 +1295,38 @@ fn detail_menu_skips_the_current_page_and_traps_focus(cx: &mut TestAppContext) {
         assert_eq!(focused_overlay_button(&mut h), Some(count - 1));
         h.cx.simulate_keystrokes("escape");
         h.root(|v, _| assert!(v.menu.is_none()));
+        h.draw();
+        h.cx.run_until_parked();
+        assert!(h.cx.update(|window, _| trigger.is_focused(window)));
     }
+}
+
+#[gpui::test]
+fn detail_actions_fit_during_download_at_minimum_width(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::Nb);
+    h.cx.simulate_resize(gpui::size(
+        gpui::px(crate::WINDOW_MIN_SIZE.0),
+        gpui::px(crate::WINDOW_MIN_SIZE.1),
+    ));
+    h.push(Event::State(state()));
+    let app = id("nimble-newt");
+    h.root(|v, cx| v.on_open_detail(&app, cx));
+    h.push(Event::Progress {
+        id: app,
+        ev: OpEvent::Downloading {
+            received: 50,
+            total: Some(100),
+        },
+    });
+    h.draw();
+    let progress = h.cx.debug_bounds("detail-progress").unwrap();
+    let actions = h.cx.debug_bounds("detail-actions").unwrap();
+    let button = h.cx.debug_bounds("detail-more").unwrap();
+    assert!(progress.size.width > gpui::px(0.0));
+    assert!(progress.right() <= gpui::px(crate::WINDOW_MIN_SIZE.0));
+    assert!(actions.right() <= gpui::px(crate::WINDOW_MIN_SIZE.0));
+    assert!(!progress.intersects(&actions));
+    h.cx.simulate_click(button.center(), gpui::Modifiers::default());
+    h.cx.run_until_parked();
+    h.root(|v, _| assert_eq!(v.menu.as_ref().unwrap().id, id("nimble-newt")));
 }

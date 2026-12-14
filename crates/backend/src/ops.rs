@@ -468,8 +468,20 @@ fn same_install_entry(a: &hedgerow_catalog::AppEntry, b: &hedgerow_catalog::AppE
         && a.latest_json_url == b.latest_json_url
         && a.min_version == b.min_version
         && a.min_launcher_version == b.min_launcher_version
-        && a.platforms == b.platforms
+        && install_platforms(&a.platforms) == install_platforms(&b.platforms)
         && a.license == b.license
+}
+
+/// Ignore only the display sizes. New platform fields remain part of the install check.
+fn install_platforms(platforms: &hedgerow_catalog::Platforms) -> hedgerow_catalog::Platforms {
+    let mut install = platforms.clone();
+    if let Some(windows) = &mut install.windows_x86_64 {
+        windows.download_bytes = None;
+    }
+    if let Some(mac) = &mut install.darwin_universal {
+        mac.download_bytes = None;
+    }
+    install
 }
 
 fn app_running() -> OpError {

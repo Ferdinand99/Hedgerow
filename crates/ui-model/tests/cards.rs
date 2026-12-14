@@ -554,3 +554,45 @@ fn details_distinguish_download_bytes_from_the_install_location() {
         .info_rows
         .contains(&("Download size".into(), "4 KB".into())));
 }
+
+#[test]
+fn details_use_only_the_target_size_and_hide_empty_paths_and_invalid_ids() {
+    let mut msix = installation(Some("1.0.0"), Managed::ByStore);
+    msix.kind = hedgerow_core::InstallKind::Msix;
+    msix.location.clear();
+    let mut card = card_with(
+        entry("a", "A", true, true),
+        WIN,
+        Some(msix),
+        Some(Ok(Offer::UpToDate)),
+        Freshness::Fresh,
+    );
+    card.entry.license_id = Some("bad\nid".into());
+    card.entry
+        .platforms
+        .windows_x86_64
+        .as_mut()
+        .unwrap()
+        .download_bytes = Some(2048);
+    card.entry
+        .platforms
+        .darwin_universal
+        .as_mut()
+        .unwrap()
+        .download_bytes = Some(8192);
+    for (target, size) in [
+        (WIN, "2 KB"),
+        (Some(Target::MacUniversal), "8 KB"),
+        (None, "Unknown"),
+    ] {
+        let detail = detail_model(&card, target, Locale::En, false, None);
+        assert!(detail
+            .info_rows
+            .contains(&("Download size".into(), size.into())));
+        assert!(!detail
+            .info_rows
+            .iter()
+            .any(|(label, _)| label == "Installed in"));
+        assert_eq!(detail.badges.last().unwrap(), "Free");
+    }
+}
