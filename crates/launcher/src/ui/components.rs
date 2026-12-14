@@ -100,6 +100,60 @@ pub fn button(
     }
 }
 
+/// A small text button as wide as the box it is in, for the narrow side menu. The label may
+/// break into two lines. Otherwise it is made and used like [`button`].
+pub fn compact_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    kind: ButtonKind,
+    enabled: bool,
+    th: &Theme,
+) -> Stateful<Div> {
+    let label: SharedString = label.into();
+    let ring = th.focus_ring(kind == ButtonKind::Primary);
+    let base = div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label.clone())
+        .w_full()
+        .min_h(px(34.0))
+        .px(px(10.0))
+        .py(px(6.0))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded(px(10.0))
+        .border_1()
+        .text_center()
+        .text_size(px(13.0))
+        .line_height(px(17.0))
+        .font_weight(gpui::FontWeight::BOLD);
+    let styled = match kind {
+        ButtonKind::Primary => base
+            .bg(th.brand)
+            .border_color(th.brand)
+            .text_color(th.on_brand)
+            .when(enabled, |b| {
+                b.hover(|s| s.bg(th.link_hover).border_color(th.link_hover))
+            }),
+        ButtonKind::Plain | ButtonKind::Danger => base
+            .border_color(th.line_strong())
+            .text_color(th.text)
+            .when(enabled, |b| b.hover(|s| s.bg(th.line))),
+    };
+    if enabled {
+        styled
+            .focusable()
+            .tab_stop(true)
+            .cursor_pointer()
+            .focus_visible(move |s| s.border_2().border_color(ring))
+            .child(label)
+    } else {
+        styled.opacity(0.45).child(label)
+    }
+}
+
 /// A square button with an icon (the "..." of a card, the cross of the download bar).
 pub fn icon_button(
     id: impl Into<ElementId>,

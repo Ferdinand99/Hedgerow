@@ -326,6 +326,20 @@ impl SelfWorld {
             .collect()
     }
 
+    /// The answer to an install that ends before anything is downloaded: the first thing the
+    /// backend says is that the install has begun, then comes how it ended.
+    pub async fn answer_of_install(&self) -> SelfUpdateState {
+        let first = self.states_until(|_| true).await;
+        assert_eq!(
+            first,
+            [SelfUpdateState::Downloading {
+                received: 0,
+                total: None
+            }]
+        );
+        self.states_until(|_| true).await.remove(0)
+    }
+
     /// Checks, installs and gives all states of the install.
     pub async fn install(&self) -> Vec<SelfUpdateState> {
         let found = self.check().await;

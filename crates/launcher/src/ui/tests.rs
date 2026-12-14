@@ -7,11 +7,11 @@ use async_channel::{Receiver, Sender};
 use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
 use hedgerow_backend::{
     AppCard, CatalogInfo, CatalogSource, Command, Event, LauncherState, OpError, OpErrorKind,
-    OpEvent,
+    OpEvent, SelfUpdateState,
 };
 use hedgerow_catalog::{AppEntry, AppId, Freshness, NewsItem};
 use hedgerow_core::{app_view, InstallKind, Installation, Managed, Offer, Target};
-use hedgerow_ui_model::{BannerKind, Locale};
+use hedgerow_ui_model::{BannerKind, Locale, SelfAction, SelfTone};
 use semver::Version;
 use serde_json::json;
 
@@ -796,4 +796,439 @@ fn a_restart_that_finds_another_hedgerow_says_so(cx: &mut TestAppContext) {
     h.root(|v, cx| v.on_retry(cx));
     let banner = h.root(|v, cx| v.banner(cx)).unwrap();
     assert!(banner.text.contains("already open"), "{}", banner.text);
+}
+
+// ---- the update of Hedgerow itself -----------------------------------------------------------
+
+fn offered(version: &str, notes: &str) -> Event {
+    Event::SelfUpdate(SelfUpdateState::Available {
+        version: ver(version),
+        notes: notes.to_string(),
+    })
+}
+
+fn self_update(state: SelfUpdateState) -> Event {
+    Event::SelfUpdate(state)
+}
+
+#[gpui::test]
+fn self_update_pill_appears_when_available(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    // Nothing is said while there is nothing to say.
+    assert!(h.root(|v, cx| v.self_update_view(cx)).is_none());
+    h.draw();
+    h.push(offered("1.2.0", "Fixes and a new side menu."));
+    let view = h.root(|v, cx| v.self_update_view(cx)).unwrap();
+    assert_eq!(view.tone, SelfTone::Offer);
+    assert_eq!(view.text, "New version of Hedgerow – 1.2.0");
+    let button = view.button.unwrap();
+    assert_eq!(button.action, SelfAction::Install);
+    assert_eq!(button.label, "Update and restart");
+    assert!(view.notes);
+    h.draw();
+    // Nothing was sent and nothing is a message at the bottom: the pill is quiet.
+    assert!(h.sent().is_empty());
+    h.model.read_with(h.cx, |m, _| assert!(m.toasts.is_empty()));
+}
+
+#[gpui::test]
+fn the_pill_speaks_norwegian_when_the_window_does(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::Nb);
+    h.push(Event::State(state()));
+    h.push(offered("1.2.0", ""));
+    let view = h.root(|v, cx| v.self_update_view(cx)).unwrap();
+    assert_eq!(view.text, "Ny versjon av Hedgerow – 1.2.0");
+    assert_eq!(view.button.unwrap().label, "Oppdater og start på nytt");
+    // No notes, no link to them.
+    assert!(!view.notes);
+    h.draw();
+}
+
+#[gpui::test]
+fn the_update_button_asks_the_backend_and_the_pill_shows_it_at_once(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.push(offered("1.2.0", "Notes"));
+    h.root(|v, cx| v.on_self_install(cx));
+    assert_eq!(h.sent(), [Command::InstallSelfUpdate]);
+    let view = h.root(|v, cx| v.self_update_view(cx)).unwrap();
+    assert_eq!(view.tone, SelfTone::Busy);
+    assert!(view.button.is_none());
+    h.draw();
+}
+
+#[gpui::test]
+fn the_update_is_not_asked_for_when_there_is_none(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.root(|v, cx| v.on_self_install(cx));
+    h.root(|v, cx| v.on_self_restart(cx));
+    assert!(h.sent().is_empty());
+}
+
+#[gpui::test]
+fn a_download_fills_the_line_and_ends_in_a_restart_that_is_started_by_itself(
+    cx: &mut TestAppContext,
+) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.push(offered("1.2.0", ""));
+    h.root(|v, cx| v.on_self_install(cx));
+    h.push(self_update(SelfUpdateState::Downloading {
+        received: 50,
+        total: Some(100),
+    }));
+    let view = h.root(|v, cx| v.self_update_view(cx)).unwrap();
+    assert_eq!(view.text, "Downloading the update\u{a0}· 50\u{a0}%");
+    h.draw();
+    h.push(self_update(SelfUpdateState::Installing));
+    h.draw();
+    h.sent();
+    // The user asked for "Update and restart": the new version is started when it is in place.
+    h.push(self_update(SelfUpdateState::Ready));
+    assert_eq!(h.sent(), [Command::Relaunch]);
+    h.push(self_update(SelfUpdateState::Relaunching));
+    assert!(h.root(|v, _| v.quit_sent));
+    h.model.read_with(h.cx, |m, _| assert!(m.quit_requested));
+}
+
+#[gpui::test]
+fn an_update_that_is_ready_waits_for_the_install_of_an_app_and_then_restarts(
+    cx: &mut TestAppContext,
+) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.push(offered("1.2.0", ""));
+    h.root(|v, cx| v.on_primary(&id("nimble-newt"), cx));
+    h.root(|v, cx| v.on_self_install(cx));
+    h.sent();
+    h.push(self_update(SelfUpdateState::Ready));
+    // The install of the app is not cut short: the restart is held back, in the pill too.
+    assert!(h.sent().is_empty());
+    let view = h.root(|v, cx| v.self_update_view(cx)).unwrap();
+    assert_eq!(view.tone, SelfTone::Ready);
+    let button = view.button.unwrap();
+    assert_eq!(button.action, SelfAction::Restart);
+    assert!(!button.enabled);
+    assert_eq!(
+        view.hint.as_deref(),
+        Some("Wait until the install is done.")
+    );
+    h.draw();
+    // Pressing it does nothing while the app is being installed.
+    h.root(|v, cx| v.on_self_restart(cx));
+    assert!(h.sent().is_empty());
+    assert!(!h.root(|v, _| v.quit_sent));
+    // When the install ends the restart that was asked for is made.
+    h.push(Event::Done {
+        id: id("nimble-newt"),
+    });
+    assert_eq!(h.sent(), [Command::Relaunch]);
+}
+
+#[gpui::test]
+fn an_install_that_fails_also_lets_the_waiting_restart_go(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.push(offered("1.2.0", ""));
+    h.root(|v, cx| v.on_primary(&id("nimble-newt"), cx));
+    h.root(|v, cx| v.on_self_install(cx));
+    h.push(self_update(SelfUpdateState::Ready));
+    h.sent();
+    h.push(Event::Failed {
+        id: Some(id("nimble-newt")),
+        err: OpError::new(OpErrorKind::Offline, "x"),
+    });
+    assert_eq!(h.sent(), [Command::Relaunch]);
+}
+
+#[gpui::test]
+fn the_restart_button_works_when_no_app_is_busy_and_the_restart_was_not_asked_for_by_itself(
+    cx: &mut TestAppContext,
+) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    // Ready without the user having asked in this window (a failed start, then dismissed).
+    h.push(self_update(SelfUpdateState::Ready));
+    assert!(h.sent().is_empty());
+    let view = h.root(|v, cx| v.self_update_view(cx)).unwrap();
+    assert!(view.button.unwrap().enabled);
+    h.root(|v, cx| v.on_self_restart(cx));
+    assert_eq!(h.sent(), [Command::Relaunch]);
+}
+
+#[gpui::test]
+fn a_download_that_is_only_a_guess_is_taken_back_when_the_backend_says_nothing(
+    cx: &mut TestAppContext,
+) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.push(offered("1.2.0", ""));
+    h.root(|v, cx| v.on_self_install(cx));
+    assert_eq!(
+        h.root(|v, cx| v.self_update_view(cx)).unwrap().tone,
+        SelfTone::Busy
+    );
+    h.cx.executor()
+        .advance_clock(std::time::Duration::from_secs(400));
+    h.cx.run_until_parked();
+    let view = h.root(|v, cx| v.self_update_view(cx)).unwrap();
+    assert_eq!(view.tone, SelfTone::Offer);
+    assert!(view.button.unwrap().enabled);
+    // And the check for updates is not stuck either.
+    h.sent();
+    h.root(|v, cx| v.on_check_for_updates(cx));
+    assert_eq!(h.sent(), [Command::CheckSelfUpdate { manual: true }]);
+}
+
+#[gpui::test]
+fn a_download_that_waits_in_line_behind_a_check_is_still_believed_after_two_minutes(
+    cx: &mut TestAppContext,
+) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.push(offered("1.2.0", ""));
+    h.root(|v, cx| v.on_self_install(cx));
+    h.cx.executor()
+        .advance_clock(std::time::Duration::from_secs(150));
+    h.cx.run_until_parked();
+    assert_eq!(
+        h.root(|v, cx| v.self_update_view(cx)).unwrap().tone,
+        SelfTone::Busy
+    );
+}
+
+#[gpui::test]
+fn a_download_that_the_backend_answers_is_not_taken_back(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.push(offered("1.2.0", ""));
+    h.root(|v, cx| v.on_self_install(cx));
+    h.push(self_update(SelfUpdateState::Installing));
+    h.cx.executor()
+        .advance_clock(std::time::Duration::from_secs(400));
+    h.cx.run_until_parked();
+    assert_eq!(
+        h.root(|v, cx| v.self_update_view(cx)).unwrap().text,
+        "Installing the update…"
+    );
+}
+
+#[gpui::test]
+fn the_window_closes_when_the_new_program_has_started(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    assert!(!h.root(|v, _| v.quit_sent));
+    h.push(self_update(SelfUpdateState::Relaunching));
+    assert!(h.root(|v, _| v.quit_sent));
+    h.draw();
+}
+
+#[gpui::test]
+fn a_failed_update_is_in_the_pill_not_in_a_message_and_can_be_tried_again(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.push(offered("1.2.0", "Notes"));
+    h.root(|v, cx| v.on_self_install(cx));
+    h.sent();
+    h.push(self_update(SelfUpdateState::Failed(OpErrorKind::Offline)));
+    let view = h.root(|v, cx| v.self_update_view(cx)).unwrap();
+    assert_eq!(view.tone, SelfTone::Problem);
+    assert!(view.text.contains("internet"), "{}", view.text);
+    assert!(view.can_dismiss);
+    h.draw();
+    h.model.read_with(h.cx, |m, _| assert!(m.toasts.is_empty()));
+    // Try again asks for the same thing.
+    h.root(|v, cx| v.on_self_install(cx));
+    assert_eq!(h.sent(), [Command::InstallSelfUpdate]);
+    h.push(self_update(SelfUpdateState::Failed(OpErrorKind::Offline)));
+    // Closing it brings the offer back.
+    h.root(|v, cx| v.on_self_dismiss(cx));
+    let view = h.root(|v, cx| v.self_update_view(cx)).unwrap();
+    assert_eq!(view.tone, SelfTone::Offer);
+}
+
+#[gpui::test]
+fn a_bad_signature_is_always_shown(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.push(self_update(SelfUpdateState::Failed(
+        OpErrorKind::SignatureInvalid,
+    )));
+    let view = h.root(|v, cx| v.self_update_view(cx)).unwrap();
+    assert!(view.text.contains("signature"), "{}", view.text);
+    h.draw();
+}
+
+#[gpui::test]
+fn a_program_that_cannot_replace_itself_is_told_where_to_move(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::Nb);
+    h.push(Event::State(state()));
+    h.push(offered("1.2.0", ""));
+    h.root(|v, cx| v.on_self_install(cx));
+    h.push(self_update(SelfUpdateState::Failed(
+        OpErrorKind::NotWritable,
+    )));
+    let view = h.root(|v, cx| v.self_update_view(cx)).unwrap();
+    if cfg!(target_os = "macos") {
+        assert_eq!(view.text, "Flytt Hedgerow til Programmer og start på nytt.");
+    }
+    // Trying again would fail the same way.
+    assert!(view.button.is_none());
+    h.draw();
+}
+
+#[gpui::test]
+fn a_check_the_user_asked_for_is_answered_for_a_while(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.root(|v, cx| v.on_check_for_updates(cx));
+    assert_eq!(h.sent(), [Command::CheckSelfUpdate { manual: true }]);
+    h.push(self_update(SelfUpdateState::Checking));
+    assert_eq!(
+        h.root(|v, cx| v.self_update_view(cx)).unwrap().text,
+        "Checking for updates…"
+    );
+    // A second check is not asked for while one is running.
+    h.root(|v, cx| v.on_check_for_updates(cx));
+    assert!(h.sent().is_empty());
+    h.push(self_update(SelfUpdateState::UpToDate));
+    let view = h.root(|v, cx| v.self_update_view(cx)).unwrap();
+    assert_eq!(view.tone, SelfTone::Quiet);
+    assert_eq!(view.text, "Hedgerow is up to date.");
+    h.draw();
+    h.cx.executor()
+        .advance_clock(std::time::Duration::from_secs(5));
+    h.cx.run_until_parked();
+    assert!(h.root(|v, cx| v.self_update_view(cx)).is_some());
+    h.cx.executor()
+        .advance_clock(std::time::Duration::from_secs(10));
+    h.cx.run_until_parked();
+    assert!(h.root(|v, cx| v.self_update_view(cx)).is_none());
+}
+
+#[gpui::test]
+fn a_build_without_an_update_key_says_so_for_a_moment(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::Nb);
+    h.push(Event::State(state()));
+    h.push(self_update(SelfUpdateState::NotConfigured));
+    let view = h.root(|v, cx| v.self_update_view(cx)).unwrap();
+    assert_eq!(
+        view.text,
+        "Denne versjonen av Hedgerow ser ikke etter oppdateringer."
+    );
+    h.cx.executor()
+        .advance_clock(std::time::Duration::from_secs(20));
+    h.cx.run_until_parked();
+    assert!(h.root(|v, cx| v.self_update_view(cx)).is_none());
+}
+
+#[gpui::test]
+fn the_release_notes_open_in_a_sheet_and_the_button_there_updates(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    // No offer, no notes.
+    h.root(|v, cx| v.on_show_self_notes(cx));
+    h.model.read_with(h.cx, |m, _| assert!(m.sheet.is_none()));
+    h.push(offered("1.2.0", "- One\n\n<b>Two</b>"));
+    h.root(|v, cx| v.on_show_self_notes(cx));
+    h.model.read_with(h.cx, |m, _| {
+        assert_eq!(
+            m.sheet,
+            Some(Sheet::SelfUpdateNotes {
+                version: "1.2.0".to_string(),
+                notes: "- One\n\n<b>Two</b>".to_string(),
+            })
+        )
+    });
+    h.draw();
+    h.cx.run_until_parked();
+    // Close and Update and restart: the keyboard goes round the two.
+    assert_eq!(focused_overlay_button(&mut h), Some(0));
+    h.cx.simulate_keystrokes("tab");
+    assert_eq!(focused_overlay_button(&mut h), Some(1));
+    // The notes themselves are the third stop, so that they can be scrolled with the keys.
+    h.cx.simulate_keystrokes("tab");
+    assert_eq!(focused_overlay_button(&mut h), Some(2));
+    h.cx.simulate_keystrokes("tab");
+    assert_eq!(focused_overlay_button(&mut h), Some(0));
+    h.cx.simulate_keystrokes("shift-tab");
+    h.cx.simulate_keystrokes("shift-tab");
+    assert_eq!(focused_overlay_button(&mut h), Some(1));
+    // The button of the sheet closes it and asks for the update.
+    h.root(|v, cx| v.on_self_install(cx));
+    h.model.read_with(h.cx, |m, _| assert!(m.sheet.is_none()));
+    assert_eq!(h.sent(), [Command::InstallSelfUpdate]);
+    h.draw();
+}
+
+#[gpui::test]
+fn escape_closes_the_release_notes(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::Nb);
+    h.push(Event::State(state()));
+    h.push(offered("1.2.0", "Noe nytt"));
+    h.root(|v, cx| v.on_show_self_notes(cx));
+    h.draw();
+    h.cx.simulate_keystrokes("escape");
+    h.model.read_with(h.cx, |m, _| assert!(m.sheet.is_none()));
+}
+
+#[gpui::test]
+fn the_settings_page_draws_every_state_of_the_update_in_both_languages(cx: &mut TestAppContext) {
+    for locale in [Locale::En, Locale::Nb] {
+        let mut h = Harness::new(cx, locale);
+        h.push(Event::State(state()));
+        h.root(|v, cx| v.go(Page::Settings, cx));
+        let states = [
+            SelfUpdateState::Idle,
+            SelfUpdateState::Checking,
+            SelfUpdateState::UpToDate,
+            SelfUpdateState::NotConfigured,
+            SelfUpdateState::Available {
+                version: ver("1.2.0"),
+                notes: "A".repeat(3000),
+            },
+            SelfUpdateState::Downloading {
+                received: 1,
+                total: None,
+            },
+            SelfUpdateState::Installing,
+            SelfUpdateState::Ready,
+            SelfUpdateState::Failed(OpErrorKind::DiskFull),
+        ];
+        for state in states {
+            h.push(self_update(state));
+            h.draw();
+        }
+        // The notes of the last offer are long and must not break the sheet.
+        h.root(|v, cx| v.on_show_self_notes(cx));
+        h.draw();
+    }
+}
+
+#[gpui::test]
+fn long_release_notes_scroll_with_the_keyboard(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    let long: String = (0..60)
+        .map(|n| format!("- Change number {n} of this release\n"))
+        .collect();
+    h.push(offered("1.2.0", &long));
+    h.root(|v, cx| v.on_show_self_notes(cx));
+    h.draw();
+    h.cx.run_until_parked();
+    h.draw();
+    h.cx.simulate_keystrokes("tab tab");
+    assert_eq!(focused_overlay_button(&mut h), Some(2));
+    assert_eq!(h.root(|v, _| v.notes_scroll.offset().y), gpui::px(0.0));
+    h.cx.simulate_keystrokes("down");
+    h.draw();
+    let after_down = h.root(|v, _| v.notes_scroll.offset().y);
+    assert!(after_down < gpui::px(0.0), "{after_down:?}");
+    h.cx.simulate_keystrokes("end");
+    let at_end = h.root(|v, _| v.notes_scroll.offset().y);
+    assert!(at_end < after_down, "{at_end:?}");
+    h.cx.simulate_keystrokes("home");
+    assert_eq!(h.root(|v, _| v.notes_scroll.offset().y), gpui::px(0.0));
 }

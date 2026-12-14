@@ -639,8 +639,7 @@ async fn older_launcher_release_is_not_offered() {
 async fn installing_when_nothing_is_newer_changes_nothing() {
     let w = SelfWorld::start(SelfOptions::windows(), Some(Release::windows("0.9.0"))).await;
     w.send(Command::InstallSelfUpdate);
-    let states = w.states_until(|_| true).await;
-    assert_eq!(states, [SelfUpdateState::UpToDate]);
+    assert_eq!(w.answer_of_install().await, SelfUpdateState::UpToDate);
     assert_eq!(read(&w.exe), OLD);
     assert_eq!(w.hits().1, 0);
 }
@@ -652,8 +651,10 @@ async fn no_key_means_no_network() {
     let w = SelfWorld::start(options, Some(Release::windows("1.1.0"))).await;
     assert_eq!(w.check().await, [SelfUpdateState::NotConfigured]);
     w.send(Command::InstallSelfUpdate);
-    let states = w.states_until(|_| true).await;
-    assert_eq!(states, [SelfUpdateState::Failed(OpErrorKind::NotAvailable)]);
+    assert_eq!(
+        w.answer_of_install().await,
+        SelfUpdateState::Failed(OpErrorKind::NotAvailable)
+    );
     assert_eq!(w.hits(), (0, 0));
     assert_eq!(read(&w.exe), OLD);
 }
@@ -667,10 +668,10 @@ async fn translocated_bundle_is_told_before_anything_is_downloaded() {
     w.states_until(|s| matches!(s, SelfUpdateState::Available { .. }))
         .await;
     w.send(Command::InstallSelfUpdate);
-    let states = w
-        .states_until(|s| matches!(s, SelfUpdateState::Failed(_)))
-        .await;
-    assert_eq!(states, [SelfUpdateState::Failed(OpErrorKind::NotWritable)]);
+    assert_eq!(
+        w.answer_of_install().await,
+        SelfUpdateState::Failed(OpErrorKind::NotWritable)
+    );
     assert_eq!(w.hits().1, 0);
     assert_eq!(read(&w.exe), OLD);
 }
@@ -680,8 +681,10 @@ async fn a_program_in_a_folder_that_is_not_there_is_told_not_writable() {
     let w = SelfWorld::start(SelfOptions::windows(), Some(Release::windows("1.1.0"))).await;
     std::fs::remove_dir_all(w.exe.parent().unwrap()).unwrap();
     w.send(Command::InstallSelfUpdate);
-    let states = w.states_until(|_| true).await;
-    assert_eq!(states, [SelfUpdateState::Failed(OpErrorKind::NotWritable)]);
+    assert_eq!(
+        w.answer_of_install().await,
+        SelfUpdateState::Failed(OpErrorKind::NotWritable)
+    );
     assert_eq!(w.hits().1, 0);
 }
 
@@ -803,12 +806,19 @@ async fn a_second_install_after_ready_does_nothing() {
     let states = w.install().await;
     assert_eq!(states.last(), Some(&SelfUpdateState::Ready));
     let before = w.hits();
+    // The window may be showing the install as begun: it is told where things stand.
     w.send(Command::InstallSelfUpdate);
-    // A check that the user asks for now tells where it stands: ready, not "up to date".
+    // A check that the user asks for now tells where it stands too: ready, not "up to date".
     w.send(Command::CheckSelfUpdate { manual: true });
-    let states = w.states_until(|_| true).await;
-    assert_eq!(states, [SelfUpdateState::Ready]);
-    assert_eq!(w.hits().1, before.1);
+    let seen = std::cell::Cell::new(0);
+    let states = w
+        .states_until(|_| {
+            seen.set(seen.get() + 1);
+            seen.get() == 2
+        })
+        .await;
+    assert_eq!(states, [SelfUpdateState::Ready, SelfUpdateState::Ready]);
+    assert_eq!(w.hits(), before);
 }
 
 #[tokio::test]
@@ -845,22 +855,108 @@ async fn a_renamed_bundle_is_told_before_anything_is_downloaded() {
     options.exe_rel = "apps/Hedgerow 2.app/Contents/MacOS/hedgerow";
     let w = SelfWorld::start(options, Some(Release::mac("1.1.0"))).await;
     w.send(Command::InstallSelfUpdate);
-    let states = w.states_until(|_| true).await;
-    assert_eq!(states, [SelfUpdateState::Failed(OpErrorKind::NotWritable)]);
+    assert_eq!(
+        w.answer_of_install().await,
+        SelfUpdateState::Failed(OpErrorKind::NotWritable)
+    );
     assert_eq!(w.hits().1, 0);
     assert_eq!(read(&w.exe), OLD);
 }
 
 #[tokio::test]
-async fn relaunch_twice_without_an_update_in_place_says_so_once() {
+async fn relaunch_twice_without_an_update_in_place_says_so_every_time() {
     let w = SelfWorld::start(SelfOptions::windows(), Some(Release::windows("1.1.0"))).await;
     w.send(Command::Relaunch);
     let first = w.states_until(|_| true).await;
     assert_eq!(first, [SelfUpdateState::Failed(OpErrorKind::NotAvailable)]);
+    // A command that can not be done is answered, not dropped.
     w.send(Command::Relaunch);
     let events = w.quiet_events(Duration::from_millis(500)).await;
     assert_eq!(
         SelfWorld::self_events(&events),
+        [SelfUpdateState::Failed(OpErrorKind::NotAvailable)]
+    );
+}
+
+#[tokio::test]
+async fn commands_in_a_hurry_are_answered_one_by_one_in_the_order_they_came() {
+    // A program that can not replace itself: the install and the restart are refused at once, which
+    // is the case where a command used to be dropped when it came while another was ending.
+    let mut options = SelfOptions::mac();
+    options.exe_rel = "AppTranslocation/ABC/d/Hedgerow.app/Contents/MacOS/hedgerow";
+    let w = SelfWorld::start(options, Some(Release::mac("1.1.0"))).await;
+    const ROUNDS: usize = 300;
+    for _ in 0..ROUNDS {
+        w.send(Command::CheckSelfUpdate { manual: true });
+        w.send(Command::InstallSelfUpdate);
+        w.send(Command::Relaunch);
+    }
+    let seen = std::cell::Cell::new(0);
+    let states = w
+        .states_until(|_| {
+            seen.set(seen.get() + 1);
+            seen.get() == ROUNDS * 5
+        })
+        .await;
+    for (round, answers) in states.chunks(5).enumerate() {
+        assert_eq!(answers[0], SelfUpdateState::Checking, "round {round}");
+        assert!(
+            matches!(answers[1], SelfUpdateState::Available { .. }),
+            "round {round}: {answers:?}"
+        );
+        // The install says that it has begun, and then how it ended.
+        assert_eq!(
+            answers[2],
+            SelfUpdateState::Downloading {
+                received: 0,
+                total: None
+            },
+            "round {round}"
+        );
+        assert_eq!(
+            answers[3],
+            SelfUpdateState::Failed(OpErrorKind::NotWritable),
+            "round {round}"
+        );
+        assert_eq!(
+            answers[4],
+            SelfUpdateState::Failed(OpErrorKind::NotAvailable),
+            "round {round}"
+        );
+    }
+    // Nothing more comes, and nothing was downloaded.
+    let events = w.quiet_events(Duration::from_millis(300)).await;
+    assert_eq!(
+        SelfWorld::self_events(&events),
         Vec::<SelfUpdateState>::new()
     );
+    assert_eq!(w.hits().1, 0);
+}
+
+#[tokio::test]
+async fn an_install_that_comes_the_moment_the_offer_does_is_never_dropped() {
+    // Each world is a fresh backend: the install is sent as soon as `Available` is seen, which is
+    // when the check that found it has not ended yet.
+    for round in 0..4 {
+        let w = SelfWorld::start(SelfOptions::mac(), Some(Release::mac("1.1.0"))).await;
+        let states = w.install().await;
+        assert_eq!(
+            states.last(),
+            Some(&SelfUpdateState::Ready),
+            "round {round}: {states:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_failed_install_that_ends_in_the_state_it_was_in_is_still_answered() {
+    let w = SelfWorld::start(SelfOptions::windows(), Some(Release::windows("1.1.0"))).await;
+    std::fs::remove_dir_all(w.exe.parent().unwrap()).unwrap();
+    for _ in 0..3 {
+        w.send(Command::InstallSelfUpdate);
+        assert_eq!(
+            w.answer_of_install().await,
+            SelfUpdateState::Failed(OpErrorKind::NotWritable)
+        );
+    }
 }

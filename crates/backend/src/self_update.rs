@@ -46,6 +46,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+
 use hedgerow_core::{
     check_offer, parse_latest, select_asset, signed_file_name_hint, verify_artifact, ArtifactError,
     ArtifactKind, Offer, PlatformAsset, Target, VerifiedArtifact, MAX_LATEST_BYTES,
@@ -411,8 +413,10 @@ impl SelfUpdateDeps {
 pub(crate) struct SelfUpdate {
     pub deps: SelfUpdateDeps,
     state: Mutex<SelfUpdateState>,
-    /// A check or an install is running.
-    running: AtomicBool,
+    /// Where the commands wait for their turn. One worker takes them in the order they came and
+    /// does one at a time, so none is dropped and none runs beside another ([`SelfWork`]).
+    queue: UnboundedSender<SelfWork>,
+    queue_rx: Mutex<Option<UnboundedReceiver<SelfWork>>>,
     /// What `Command::Relaunch` starts: the program or the bundle that was put in place.
     applied: Mutex<Option<PathBuf>>,
     /// The new program has been started: `Command::Relaunch` does nothing any more.
@@ -421,23 +425,24 @@ pub(crate) struct SelfUpdate {
 
 impl SelfUpdate {
     pub(crate) fn new(deps: SelfUpdateDeps) -> SelfUpdate {
+        let (queue, queue_rx) = tokio::sync::mpsc::unbounded_channel();
         SelfUpdate {
             deps,
             state: Mutex::new(SelfUpdateState::Idle),
-            running: AtomicBool::new(false),
+            queue,
+            queue_rx: Mutex::new(Some(queue_rx)),
             applied: Mutex::new(None),
             relaunched: AtomicBool::new(false),
         }
     }
 }
 
-/// The right to run a check or an install; given back when it is dropped, however the work ended.
-struct RunGuard(Arc<Ctx>);
-
-impl Drop for RunGuard {
-    fn drop(&mut self) {
-        self.0.self_update.running.store(false, Ordering::SeqCst);
-    }
+/// What the window asked for, in the order it asked.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SelfWork {
+    Check { manual: bool },
+    Install,
+    Relaunch,
 }
 
 /// What a check found.
@@ -483,12 +488,53 @@ impl Ctx {
             .clone()
     }
 
-    fn begin_self_work(self: &Arc<Self>) -> Option<RunGuard> {
-        self.self_update
-            .running
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .ok()
-            .map(|_| RunGuard(self.clone()))
+    /// Sets the state and tells the window, also when it is the state that was told last: the
+    /// answer to something that was asked for (the window may be showing a guess until it comes).
+    fn announce(&self, new: SelfUpdateState) {
+        *self
+            .self_update
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = new.clone();
+        self.send(Event::SelfUpdate(new));
+    }
+
+    /// Tells the window where things stand now, whatever it was told before.
+    fn announce_current(&self) {
+        self.send(Event::SelfUpdate(self.self_state()));
+    }
+
+    /// Puts a command in line. The worker ([`Ctx::self_update_worker`]) does them one at a time.
+    pub(crate) fn queue_self_work(&self, work: SelfWork) {
+        // The worker lives as long as the backend; a failed send means it is shutting down.
+        let _ = self.self_update.queue.send(work);
+    }
+
+    /// Does the commands of the self-update in the order they came, one at a time. Every command
+    /// ends with an event: a check, an install or a restart that can not be done says so. A command
+    /// that panics is told as a failure, and the next one is still taken.
+    pub(crate) async fn self_update_worker(self: Arc<Self>) {
+        let receiver = self
+            .self_update
+            .queue_rx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let Some(mut queue) = receiver else { return };
+        while let Some(work) = queue.recv().await {
+            let ctx = self.clone();
+            let done = tokio::spawn(async move {
+                match work {
+                    SelfWork::Check { manual } => ctx.check_self_update(manual).await,
+                    SelfWork::Install => ctx.install_self_update().await,
+                    SelfWork::Relaunch => ctx.relaunch_self().await,
+                }
+            })
+            .await;
+            if done.is_err() {
+                self.announce(SelfUpdateState::Failed(OpErrorKind::Other));
+            }
+        }
     }
 
     /// Asks the releases what the newest launcher is, and whether it is newer than this one.
@@ -536,53 +582,50 @@ impl Ctx {
         }))
     }
 
-    /// `Command::CheckSelfUpdate`.
-    pub(crate) async fn check_self_update(self: &Arc<Self>, manual: bool) {
-        let Some(_run) = self.begin_self_work() else {
-            // Something is going on already; the user who asked is told where it stands.
-            if manual {
-                let state = self.self_state();
-                self.send(Event::SelfUpdate(state));
-            }
-            return;
-        };
+    /// `Command::CheckSelfUpdate`. A check the user asked for always ends with an answer; one the
+    /// program makes on its own is quiet unless there is an update or a signature that is not one.
+    async fn check_self_update(self: &Arc<Self>, manual: bool) {
         if matches!(
             self.self_state(),
             SelfUpdateState::Ready | SelfUpdateState::Relaunching
         ) {
+            // The update is in place: that is the answer.
             if manual {
-                let state = self.self_state();
-                self.send(Event::SelfUpdate(state));
+                self.announce_current();
             }
             return;
         }
         if self.self_update.deps.key.is_none() {
             if manual {
-                self.set_self_state(SelfUpdateState::NotConfigured);
+                self.announce(SelfUpdateState::NotConfigured);
             }
             return;
         }
         if manual {
-            self.set_self_state(SelfUpdateState::Checking);
+            self.announce(SelfUpdateState::Checking);
         }
+        let tell = |state: SelfUpdateState| {
+            if manual {
+                self.announce(state);
+            } else {
+                self.set_self_state(state);
+            }
+        };
         match self.fetch_self_offer().await {
-            Ok(Some(offer)) => self.set_self_state(SelfUpdateState::Available {
+            Ok(Some(offer)) => tell(SelfUpdateState::Available {
                 version: offer.version,
                 notes: offer.notes,
             }),
-            Ok(None) => {
-                let state = if manual {
-                    SelfUpdateState::UpToDate
-                } else {
-                    SelfUpdateState::Idle
-                };
-                self.set_self_state(state);
-            }
+            Ok(None) => tell(if manual {
+                SelfUpdateState::UpToDate
+            } else {
+                SelfUpdateState::Idle
+            }),
             Err(e) => {
                 // Offline, a busy server, a release without a file for this system: nobody asked,
                 // so nobody is told. A signature that is not one is always told.
                 if manual || e.kind == OpErrorKind::SignatureInvalid {
-                    self.set_self_state(SelfUpdateState::Failed(e.kind));
+                    tell(SelfUpdateState::Failed(e.kind));
                 } else if matches!(self.self_state(), SelfUpdateState::Checking) {
                     self.set_self_state(SelfUpdateState::Idle);
                 }
@@ -590,21 +633,26 @@ impl Ctx {
         }
     }
 
-    /// `Command::InstallSelfUpdate`.
-    pub(crate) async fn install_self_update(self: &Arc<Self>) {
-        let Some(_run) = self.begin_self_work() else {
-            return;
-        };
+    /// `Command::InstallSelfUpdate`. Always ends with an event: the window may be showing the
+    /// download as begun before it has heard anything.
+    async fn install_self_update(self: &Arc<Self>) {
         if matches!(
             self.self_state(),
             SelfUpdateState::Ready | SelfUpdateState::Relaunching
         ) {
+            self.announce_current();
             return;
         }
+        // The window shows the install as begun at once; this is what confirms it, before anything
+        // that can take long (the release is asked for again, the folder is looked at).
+        self.announce(SelfUpdateState::Downloading {
+            received: 0,
+            total: None,
+        });
         match self.install_self_inner().await {
-            Ok(true) => self.set_self_state(SelfUpdateState::Ready),
-            Ok(false) => self.set_self_state(SelfUpdateState::UpToDate),
-            Err(e) => self.set_self_state(SelfUpdateState::Failed(e.kind)),
+            Ok(true) => self.announce(SelfUpdateState::Ready),
+            Ok(false) => self.announce(SelfUpdateState::UpToDate),
+            Err(e) => self.announce(SelfUpdateState::Failed(e.kind)),
         }
     }
 
@@ -719,8 +767,9 @@ impl Ctx {
 
         let version = offer.version.clone();
         {
-            // No time limit: this is work on the local disk, and the run guard of the caller is held
-            // until it is over, so a second install can not start beside one that is still going.
+            // No time limit: this is work on the local disk, and the worker takes no other command
+            // until this one is over, so a second install can not start beside one that is still
+            // going.
             let place = place.clone();
             tokio::task::spawn_blocking(move || {
                 // Removed after the verified file is closed (the artifact is consumed).
@@ -778,14 +827,11 @@ impl Ctx {
         Ok(())
     }
 
-    /// `Command::Relaunch`.
-    pub(crate) async fn relaunch_self(self: &Arc<Self>) {
-        // One at a time, and once: a second command, or one that comes while the first is starting
-        // the program, starts nothing.
-        let Some(_run) = self.begin_self_work() else {
-            return;
-        };
+    /// `Command::Relaunch`. The program is started once; a second command only says where things
+    /// stand.
+    async fn relaunch_self(self: &Arc<Self>) {
         if self.self_update.relaunched.load(Ordering::SeqCst) {
+            self.announce_current();
             return;
         }
         let applied = self
@@ -795,7 +841,7 @@ impl Ctx {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         let Some(place) = applied else {
-            self.set_self_state(SelfUpdateState::Failed(OpErrorKind::NotAvailable));
+            self.announce(SelfUpdateState::Failed(OpErrorKind::NotAvailable));
             return;
         };
         match self
@@ -805,9 +851,9 @@ impl Ctx {
         {
             Ok(()) => {
                 self.self_update.relaunched.store(true, Ordering::SeqCst);
-                self.set_self_state(SelfUpdateState::Relaunching);
+                self.announce(SelfUpdateState::Relaunching);
             }
-            Err(e) => self.set_self_state(SelfUpdateState::Failed(e.kind)),
+            Err(e) => self.announce(SelfUpdateState::Failed(e.kind)),
         }
     }
 
@@ -818,7 +864,7 @@ impl Ctx {
         };
         tokio::time::sleep(first).await;
         loop {
-            self.check_self_update(false).await;
+            self.queue_self_work(SelfWork::Check { manual: false });
             tokio::time::sleep(every).await;
         }
     }

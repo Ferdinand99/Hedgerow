@@ -195,12 +195,12 @@ mod real {
             })
             .await;
         assert_eq!(states, [SelfUpdateState::Relaunching]);
-        // A second command starts nothing and says nothing.
+        // A second command starts nothing and only says where things stand.
         w.send(Command::Relaunch);
         let events = w.quiet_events(std::time::Duration::from_millis(500)).await;
         assert_eq!(
             SelfWorld::self_events(&events),
-            Vec::<SelfUpdateState>::new()
+            [SelfUpdateState::Relaunching]
         );
         let note = folder.join("started-by-new.txt");
         wait_for(&note, "the new program");
@@ -282,12 +282,12 @@ mod real {
             })
             .await;
         assert_eq!(states, [SelfUpdateState::Relaunching]);
-        // A second command starts nothing and says nothing.
+        // A second command starts nothing and only says where things stand.
         w.send(Command::Relaunch);
         let events = w.quiet_events(std::time::Duration::from_millis(500)).await;
         assert_eq!(
             SelfWorld::self_events(&events),
-            Vec::<SelfUpdateState>::new()
+            [SelfUpdateState::Relaunching]
         );
         let note = w.dir.path().join("apps/started-by-new.txt");
         wait_for(&note, "the new program");

@@ -13,6 +13,7 @@ pub mod i18n;
 pub mod library;
 pub mod news;
 pub mod picture;
+pub mod self_update;
 pub mod theme;
 
 pub use banner::{
@@ -27,4 +28,8 @@ pub use i18n::{match_locale, t, tf, Locale, EN_JSON, NB_JSON};
 pub use library::{filter_apps, library, updates, DownloadBarModel};
 pub use news::{news_slides, welcome_slide, NewsAction, NewsSlide};
 pub use picture::{is_picture, picture_aspect};
+pub use self_update::{
+    notes_lines, notes_title, self_update_model, settings_status, SelfAction, SelfButton,
+    SelfOffer, SelfProgress, SelfTone, SelfUpdateModel, SelfUpdateTracker,
+};
 pub use theme::{contrast, focus_ring, Metrics, Palette, Paper, Rgba, DARK, LIGHT, METRICS, PAPER};
