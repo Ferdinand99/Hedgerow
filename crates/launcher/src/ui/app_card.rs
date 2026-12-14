@@ -216,18 +216,25 @@ impl RenderOnce for AppCardView {
                             .gap(px(2.0))
                             .text_size(px(13.0))
                             .text_color(th.text_secondary)
-                            .child(
-                                div()
-                                    .id("update-versions")
-                                    .role(Role::Group)
-                                    .aria_label(update.version_description.clone())
-                                    .child(update.versions.clone()),
-                            )
-                            .child(tf(
-                                locale,
-                                "updates.download",
-                                &[("size", &update.download_size)],
-                            ))
+                            .when_some(update.versions.as_ref(), |row, versions| {
+                                let label = versions.label.clone();
+                                row.child(
+                                    div()
+                                        .id("update-versions")
+                                        .debug_selector(move || format!("update-versions-{label}"))
+                                        .role(Role::Group)
+                                        .aria_label(versions.description.clone())
+                                        .child(versions.label.clone()),
+                                )
+                            })
+                            .when_some(update.download_size.as_ref(), |row, size| {
+                                let label = size.clone();
+                                row.child(
+                                    div()
+                                        .debug_selector(move || format!("update-size-{label}"))
+                                        .child(tf(locale, "updates.download", &[("size", size)])),
+                                )
+                            })
                             .when_some(card.progress.as_ref(), |row, progress| {
                                 row.child(
                                     div()

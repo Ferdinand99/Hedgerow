@@ -76,14 +76,18 @@ impl RootView {
         let (bar, picture, name) = {
             let model = self.model.read(cx);
             let (id, event) = model.active_download()?;
-            let card = model.card(id)?;
             let eta = model.time_left(id);
-            let mut bar = DownloadBarModel::new(card, event, eta, locale);
+            let name = model.app_name(id);
+            let mut bar =
+                DownloadBarModel::new(id, &name, model.install_release(id), event, eta, locale);
             bar.can_cancel &= !model.queue_busy();
             (
                 bar,
-                model.picture(&card.entry.icon_url).cloned(),
-                card.entry.name.clone(),
+                model
+                    .card(id)
+                    .and_then(|card| model.picture(&card.entry.icon_url))
+                    .cloned(),
+                name,
             )
         };
         let id = bar.id.clone();
@@ -120,6 +124,9 @@ impl RootView {
                                         div()
                                             .truncate()
                                             .font_weight(FontWeight::SEMIBOLD)
+                                            .debug_selector(|| {
+                                                format!("download-title-{}", bar.title)
+                                            })
                                             .child(bar.title.clone()),
                                     )
                                     .child(

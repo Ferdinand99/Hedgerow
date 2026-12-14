@@ -4,13 +4,13 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use hedgerow_backend::{
-    AppCard, AppUpdate, LauncherState, OpErrorKind, OpEvent, UpdateCheckStatus,
+    AppCard, AppUpdate, InstallSelection, LauncherState, OpErrorKind, OpEvent, UpdateCheckStatus,
 };
-use hedgerow_catalog::{release_news_id, AppId, Freshness, NewsItem};
+use hedgerow_catalog::{AppId, Freshness, NewsItem};
 use hedgerow_core::{AppStatus, Managed, Target};
 use jiff::{tz::TimeZone, Timestamp, ZonedDateTime};
 
-use crate::cards::{catalog_download_bytes, download_size_label, pick, WhatsNew};
+use crate::cards::{catalog_download_bytes, download_size_label, news_for_release, pick, WhatsNew};
 use crate::format;
 use crate::i18n::{t, tf, Locale};
 
@@ -157,12 +157,35 @@ impl UpdateSummary {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UpdateRow {
-    pub versions: String,
-    pub version_description: String,
-    pub download_size: String,
+    pub versions: Option<UpdateVersions>,
+    pub download_size: Option<String>,
     pub whats_new: Option<WhatsNew>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateVersions {
+    pub label: String,
+    pub description: String,
+}
+
+fn versions(
+    installed: &semver::Version,
+    offered: &semver::Version,
+    locale: Locale,
+) -> UpdateVersions {
+    UpdateVersions {
+        label: format!("{installed} → {offered}"),
+        description: tf(
+            locale,
+            "updates.versions",
+            &[
+                ("installed", &installed.to_string()),
+                ("offered", &offered.to_string()),
+            ],
+        ),
+    }
 }
 
 fn update_download_bytes(card: &AppCard, target: Option<Target>) -> Option<u64> {
@@ -183,29 +206,35 @@ pub fn update_row(
     let AppStatus::UpdateAvailable { installed, latest } = &card.view.status else {
         return None;
     };
-    // Generated items for these apps use their app ID as the news source ID. The published
-    // catalog has no separate version field, so other IDs and non-plain releases are unproven.
-    let whats_new = if latest.pre.is_empty() && latest.build.is_empty() {
-        let news_id = release_news_id(card.entry.id.as_str(), latest);
-        news.iter()
-            .find(|item| item.id == news_id && item.app_id.as_ref() == Some(&card.entry.id))
-            .map(|item| WhatsNew::from_item(item, locale))
-    } else {
-        None
-    };
     Some(UpdateRow {
-        versions: format!("{installed} → {latest}"),
-        version_description: tf(
+        versions: Some(versions(installed, latest, locale)),
+        download_size: Some(download_size_label(
+            update_download_bytes(card, target),
             locale,
-            "updates.versions",
-            &[
-                ("installed", &installed.to_string()),
-                ("offered", &latest.to_string()),
-            ],
-        ),
-        download_size: download_size_label(update_download_bytes(card, target), locale),
-        whats_new,
+        )),
+        whats_new: news_for_release(&card.entry.id, latest, news, locale),
     })
+}
+
+pub fn active_update_row(
+    id: &AppId,
+    release: Option<&InstallSelection>,
+    news: &[NewsItem],
+    locale: Locale,
+) -> UpdateRow {
+    let Some(release) = release else {
+        return UpdateRow::default();
+    };
+    UpdateRow {
+        versions: release
+            .installed
+            .as_ref()
+            .map(|installed| versions(installed, &release.version, locale)),
+        download_size: release
+            .download_bytes
+            .map(|bytes| download_size_label(Some(bytes), locale)),
+        whats_new: news_for_release(id, &release.version, news, locale),
+    }
 }
 
 /// The page, the menu count and the per-app dots use only current answers from the same check.
@@ -326,14 +355,16 @@ pub struct DownloadBarModel {
 
 impl DownloadBarModel {
     pub fn new(
-        card: &AppCard,
+        id: &AppId,
+        name: &str,
+        release: Option<&InstallSelection>,
         event: &OpEvent,
         eta: Option<Duration>,
         locale: Locale,
     ) -> DownloadBarModel {
-        let title = match &card.view.latest {
-            Some(version) => format!("{} {version}", card.entry.name),
-            None => card.entry.name.clone(),
+        let title = match release {
+            Some(release) => format!("{name} {}", release.version),
+            None => name.to_string(),
         };
         let (detail, fraction, can_cancel) = match event {
             OpEvent::Downloading { received, total } => {
@@ -347,7 +378,7 @@ impl DownloadBarModel {
             OpEvent::Installing => (t(locale, "progress.installing").to_string(), None, false),
         };
         DownloadBarModel {
-            id: card.entry.id.clone(),
+            id: id.clone(),
             title,
             detail,
             fraction,

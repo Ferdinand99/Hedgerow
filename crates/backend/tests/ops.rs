@@ -46,6 +46,83 @@ fn progress_of(events: &[Event]) -> Vec<OpEvent> {
         .collect()
 }
 
+fn publish_sized_catalog(routes: &Routes, seq: u64, version: &str, bytes: u64) {
+    let mut value = catalog(seq);
+    value["apps"][0]["latest_version"] = version.into();
+    value["apps"][0]["platforms"]["windows_x86_64"]["download_bytes"] = bytes.into();
+    let catalog = bytes_of(&value);
+    let signature = sign_catalog(&catalog, primary());
+    routes.set(
+        "/hedgerow.tools/catalog/v1/catalog.json",
+        Reply::Ok(catalog),
+    );
+    routes.set(
+        "/hedgerow.tools/catalog/v1/catalog.json.sig",
+        Reply::Ok(signature.into_bytes()),
+    );
+}
+
+#[tokio::test]
+async fn a_single_install_keeps_its_selection_when_refresh_offers_a_newer_release() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let w = World::start_with_routes(
+        Options {
+            installed: Some(nsis_user("1.2.2")),
+            ..Options::default()
+        },
+        |routes| {
+            publish_sized_catalog(routes, 1000, "1.2.3", 200_000);
+            routes.set(
+                "/dl/nimble-newt/setup.exe",
+                Reply::Held {
+                    started: started.clone(),
+                    release: release.clone(),
+                    bytes: payload(),
+                },
+            );
+        },
+    )
+    .await;
+    wait_state(&w.handle, |s| {
+        s.update_check.status == UpdateCheckStatus::Complete
+    })
+    .await;
+    w.send(Command::Install(id(NN)));
+    let started_install = collect_until(&w.handle, |event| {
+        matches!(event, Event::InstallSelected { .. })
+    })
+    .await;
+    assert!(started_install
+        .iter()
+        .any(|event| matches!(event, Event::InstallSlot(Some(app)) if *app == id(NN))));
+    assert!(
+        matches!(started_install.last(), Some(Event::InstallSelected { id: app, release })
+        if *app == id(NN)
+            && release.installed == Some(ver("1.2.2"))
+            && release.version == ver("1.2.3")
+            && release.download_bytes == Some(200_000))
+    );
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    publish_sized_catalog(&w.routes, 1001, "1.2.4", 300_000);
+    publish_release(&w.routes, w.server.port, NN, "1.2.4", app_key());
+    let refreshed = refresh_apps(&w).await;
+    assert_eq!(refreshed.apps[0].view.latest, Some(ver("1.2.4")));
+    assert!(w.fake.installed_versions().is_empty());
+    release.notify_one();
+    let done = w.until_end(NN).await;
+    assert!(matches!(done.last(), Some(Event::Done { .. })));
+    assert!(done
+        .iter()
+        .any(|event| matches!(event, Event::InstallSlot(None))));
+    assert!(done
+        .iter()
+        .all(|event| !matches!(event, Event::InstallSelected { .. })));
+    assert_eq!(w.fake.installed_versions(), [ver("1.2.3")]);
+}
+
 #[tokio::test]
 async fn older_or_unusable_installer_offers_do_not_complete_the_check() {
     let w = World::start(Options {

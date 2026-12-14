@@ -2,9 +2,12 @@ mod support;
 
 use std::collections::HashSet;
 
+use hedgerow_backend::InstallSelection;
 use hedgerow_catalog::{release_news_id, AppId, Freshness};
 use hedgerow_core::{Managed, Offer, Target};
-use hedgerow_ui_model::{update_row, updates_status, Locale, UpdateSummary, UpdatesStatus};
+use hedgerow_ui_model::{
+    active_update_row, update_row, updates_status, Locale, UpdateSummary, UpdatesStatus,
+};
 use support::*;
 
 const MIB: u64 = 1024 * 1024;
@@ -31,13 +34,14 @@ fn sized_app(id: &str, windows: Option<u64>, mac: Option<u64>) -> hedgerow_backe
 fn shows_sizes_only_for_the_offered_version_and_target() {
     let mut card = sized_app("a", Some(9 * MIB), Some(17 * MIB));
     let row = update_row(&card, WIN, &[], Locale::En).unwrap();
-    assert_eq!(row.versions, "0.5.0 → 0.6.0");
-    assert_eq!(row.version_description, "Installed 0.5.0, update to 0.6.0");
-    assert_eq!(row.download_size, "9.0 MB");
+    let versions = row.versions.unwrap();
+    assert_eq!(versions.label, "0.5.0 → 0.6.0");
+    assert_eq!(versions.description, "Installed 0.5.0, update to 0.6.0");
+    assert_eq!(row.download_size.as_deref(), Some("9.0 MB"));
     let mac = update_row(&card, Some(Target::MacUniversal), &[], Locale::Nb).unwrap();
-    assert_eq!(mac.download_size, "17 MB");
+    assert_eq!(mac.download_size.as_deref(), Some("17 MB"));
     assert_eq!(
-        mac.version_description,
+        mac.versions.unwrap().description,
         "Installert 0.5.0, oppdater til 0.6.0"
     );
 
@@ -45,8 +49,9 @@ fn shows_sizes_only_for_the_offered_version_and_target() {
     assert_eq!(
         update_row(&card, WIN, &[], Locale::Nb)
             .unwrap()
-            .download_size,
-        "Ukjent",
+            .download_size
+            .as_deref(),
+        Some("Ukjent"),
     );
     card.entry.latest_version = ver("0.6.0");
     card.entry
@@ -58,9 +63,44 @@ fn shows_sizes_only_for_the_offered_version_and_target() {
     assert_eq!(
         update_row(&card, WIN, &[], Locale::En)
             .unwrap()
-            .download_size,
-        "Unknown",
+            .download_size
+            .as_deref(),
+        Some("Unknown"),
     );
+}
+
+#[test]
+fn active_updates_show_only_the_selected_installers_release_details() {
+    let id = AppId::new("nimble-newt").unwrap();
+    let new = news_item(
+        "nimble-newt-0-7-0",
+        "New offer",
+        Some(id.as_str()),
+        "2026-12-12T10:00:00Z",
+    );
+    let old = news_item(
+        "nimble-newt-0-6-0",
+        "Selected offer",
+        Some(id.as_str()),
+        "2026-12-11T10:00:00Z",
+    );
+    let pending = active_update_row(&id, None, &[new.clone(), old.clone()], Locale::En);
+    assert!(pending.versions.is_none());
+    assert!(pending.download_size.is_none());
+    assert!(pending.whats_new.is_none());
+
+    let selection = InstallSelection {
+        installed: Some(ver("0.5.0")),
+        version: ver("0.6.0"),
+        download_bytes: Some(9 * MIB),
+    };
+    let row = active_update_row(&id, Some(&selection), &[new.clone(), old], Locale::En);
+    assert_eq!(row.versions.unwrap().label, "0.5.0 → 0.6.0");
+    assert_eq!(row.download_size.as_deref(), Some("9.0 MB"));
+    assert_eq!(row.whats_new.unwrap().title, "Selected offer news");
+    assert!(active_update_row(&id, Some(&selection), &[new], Locale::En)
+        .whats_new
+        .is_none());
 }
 
 #[test]

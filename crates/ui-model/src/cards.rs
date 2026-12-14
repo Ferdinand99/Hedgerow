@@ -3,8 +3,8 @@
 //! The views read only these models, so the rules (what is greyed out, which button is the main
 //! one, what the progress says) are tested here without a window.
 
-use hedgerow_backend::{AppCard, OpEvent};
-use hedgerow_catalog::{AppEntry, AppId, License, Localized, NewsItem, Theme};
+use hedgerow_backend::{AppCard, InstallSelection, OpEvent};
+use hedgerow_catalog::{release_news_id, AppEntry, AppId, License, Localized, NewsItem, Theme};
 use hedgerow_core::{AppStatus, Managed, Target, UnavailableReason};
 use url::Url;
 
@@ -329,6 +329,66 @@ pub struct WhatsNew {
     pub text: String,
 }
 
+pub(crate) fn news_for_release(
+    id: &AppId,
+    version: &semver::Version,
+    news: &[NewsItem],
+    locale: Locale,
+) -> Option<WhatsNew> {
+    // Generated news uses the app's source ID and a plain release version.
+    if !version.pre.is_empty() || !version.build.is_empty() {
+        return None;
+    }
+    let news_id = release_news_id(id.as_str(), version);
+    news.iter()
+        .find(|item| item.id == news_id && item.app_id.as_ref() == Some(id))
+        .map(|item| WhatsNew::from_item(item, locale))
+}
+
+impl DetailModel {
+    /// Replace offer details with facts about the active installer. Before selection,
+    /// the active transfer has no confirmed release metadata to display.
+    pub fn show_active_install(
+        &mut self,
+        release: Option<&InstallSelection>,
+        news: &[NewsItem],
+        locale: Locale,
+    ) {
+        let version_label = t(locale, "detail.version");
+        let size_label = t(locale, "detail.download_size");
+        self.info_rows
+            .retain(|(label, _)| label != version_label && label != size_label);
+        if self.badges.first() == Some(&self.card.chip_label) {
+            self.badges.remove(0);
+        }
+        self.installed = release
+            .and_then(|r| r.installed.as_ref())
+            .map(ToString::to_string);
+        self.latest = release.map(|r| r.version.to_string());
+        self.whats_new =
+            release.and_then(|r| news_for_release(&self.card.id, &r.version, news, locale));
+        if let Some(latest) = &self.latest {
+            let value = self.installed.as_ref().map_or_else(
+                || latest.clone(),
+                |installed| {
+                    tf(
+                        locale,
+                        "updates.versions",
+                        &[("installed", installed), ("offered", latest)],
+                    )
+                },
+            );
+            self.info_rows.insert(0, (version_label.into(), value));
+            if let Some(bytes) = release.and_then(|r| r.download_bytes) {
+                self.info_rows.insert(
+                    1,
+                    (size_label.into(), download_size_label(Some(bytes), locale)),
+                );
+            }
+        }
+    }
+}
+
 impl WhatsNew {
     pub(crate) fn from_item(item: &NewsItem, locale: Locale) -> Self {
         Self {
@@ -340,7 +400,7 @@ impl WhatsNew {
 }
 
 /// The catalog's measured size applies only to this exact version and installer target.
-pub(crate) fn catalog_download_bytes(
+pub fn catalog_download_bytes(
     entry: &AppEntry,
     offered: &semver::Version,
     target: Option<Target>,

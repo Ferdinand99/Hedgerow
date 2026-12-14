@@ -7,7 +7,8 @@ use gpui::{
 use hedgerow_backend::{AppCard, Command};
 use hedgerow_catalog::AppId;
 use hedgerow_ui_model::{
-    card_model_for, filter_apps, format, library, t, tf, update_row, CardModel, UpdatesStatus,
+    active_update_row, card_model_for, filter_apps, format, library, t, tf, update_row, CardModel,
+    UpdatesStatus,
 };
 
 use super::app_card::{screenshot_alt, AppCardView};
@@ -537,7 +538,30 @@ impl RootView {
                 updates
                     .apps
                     .iter()
-                    .map(|source| row(source, update_row(source, target, news, locale)))
+                    .copied()
+                    .chain(state.into_iter().flat_map(|s| &s.apps).filter(|card| {
+                        model.update_in_progress(&card.entry.id)
+                            && !updates
+                                .apps
+                                .iter()
+                                .any(|shown| shown.entry.id == card.entry.id)
+                    }))
+                    .map(|source| {
+                        let id = &source.entry.id;
+                        let update = if model.progress.contains_key(id)
+                            || model.install_release(id).is_some()
+                        {
+                            Some(active_update_row(
+                                id,
+                                model.install_release(id),
+                                news,
+                                locale,
+                            ))
+                        } else {
+                            update_row(source, target, news, locale)
+                        };
+                        row(source, update)
+                    })
                     .collect::<Vec<_>>(),
                 updates
                     .managed_elsewhere
@@ -632,7 +656,12 @@ impl RootView {
                         }),
                 )
                 .when(status == UpdatesStatus::Incomplete, |page| {
-                    page.child(div().text_color(self.theme.warn).child(status.text(locale)))
+                    page.child(
+                        div()
+                            .debug_selector(|| "updates-incomplete".into())
+                            .text_color(self.theme.warn)
+                            .child(status.text(locale)),
+                    )
                 })
             })
             .children(queue)

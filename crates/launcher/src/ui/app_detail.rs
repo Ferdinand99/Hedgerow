@@ -45,6 +45,9 @@ impl RootView {
                     .map(|s| s.news.as_slice())
                     .unwrap_or(&[]);
                 let mut detail = detail_model_for(card, target, locale, dark, activity, news);
+                if model.progress.contains_key(id) || model.install_release(id).is_some() {
+                    detail.show_active_install(model.install_release(id), news, locale);
+                }
                 model.restrict_app_card(&mut detail.card);
                 detail.can_uninstall &= !model.app_commands_blocked();
                 let icon_picture = model.picture(&card.entry.icon_url).cloned();

@@ -6,8 +6,9 @@ use std::path::PathBuf;
 use async_channel::{Receiver, Sender};
 use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
 use hedgerow_backend::{
-    AppCard, AppUpdate, CatalogInfo, CatalogSource, Command, Event, LauncherState, OpError,
-    OpErrorKind, OpEvent, QueueItem, QueueItemStatus, SelfUpdateState, UpdateQueue,
+    AppCard, AppUpdate, CatalogInfo, CatalogSource, Command, Event, InstallSelection,
+    LauncherState, OpError, OpErrorKind, OpEvent, QueueItem, QueueItemStatus, SelfUpdateState,
+    UpdateQueue,
 };
 use hedgerow_catalog::{AppEntry, AppId, Freshness, NewsItem};
 use hedgerow_core::{app_view, InstallKind, Installation, Managed, Offer, Target};
@@ -275,6 +276,16 @@ fn update_overview_counts_enabled_buttons_and_separates_external_apps(cx: &mut T
     assert!(h.cx.debug_bounds("card-wise-wren").is_some());
     assert!(h.cx.debug_bounds("nav-update-dot-wise-wren").is_none());
 
+    h.push(Event::InstallSlot(Some(newt.clone())));
+    h.draw();
+    assert!(h.cx.debug_bounds("nav-update-count-2").is_none());
+    let waiting = h.cx.debug_bounds("primary-patient-partridge").unwrap();
+    h.cx.simulate_click(waiting.center(), gpui::Modifiers::default());
+    h.cx.run_until_parked();
+    assert!(h.sent().is_empty());
+    h.push(Event::InstallSlot(None));
+    h.draw();
+
     let primary = h.cx.debug_bounds("primary-nimble-newt").unwrap();
     assert!(primary.right() <= gpui::px(crate::WINDOW_MIN_SIZE.0));
     h.cx.simulate_click(primary.center(), gpui::Modifiers::default());
@@ -311,6 +322,103 @@ fn update_overview_counts_enabled_buttons_and_separates_external_apps(cx: &mut T
     h.cx.simulate_click(ready.center(), gpui::Modifiers::default());
     h.cx.run_until_parked();
     assert_eq!(h.sent(), [Command::Install(id("patient-partridge"))]);
+}
+
+#[gpui::test]
+fn an_active_download_keeps_its_selected_release_across_refresh(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    let pp = id("patient-partridge");
+    let mut initial = state();
+    let mut old_news = news("patient-partridge-0-4-0", "Patient Partridge", None);
+    old_news.app_id = Some(pp.clone());
+    initial.news.push(old_news);
+    h.push(Event::State(initial.clone()));
+    h.root(|v, cx| v.go(Page::Updates, cx));
+    h.draw();
+    assert!(h.cx.debug_bounds("update-news-patient-partridge").is_some());
+    let button = h.cx.debug_bounds("primary-patient-partridge").unwrap();
+    h.cx.simulate_click(button.center(), gpui::Modifiers::default());
+    h.cx.run_until_parked();
+    assert_eq!(h.sent(), [Command::Install(pp.clone())]);
+    h.draw();
+    assert!(h.cx.debug_bounds("update-news-patient-partridge").is_none());
+    assert!(h.cx.debug_bounds("update-versions-0.3.0 → 0.4.0").is_none());
+    assert!(h
+        .cx
+        .debug_bounds("download-title-Patient Partridge")
+        .is_some());
+
+    h.push(Event::InstallSelected {
+        id: pp.clone(),
+        release: InstallSelection {
+            installed: Some(ver("0.3.0")),
+            version: ver("0.4.0"),
+            download_bytes: Some(9 * 1024 * 1024),
+        },
+    });
+    h.push(Event::Progress {
+        id: pp.clone(),
+        ev: OpEvent::Downloading {
+            received: 1024,
+            total: Some(9 * 1024 * 1024),
+        },
+    });
+    let mut refreshed = initial;
+    refreshed.apps[1] = card(
+        "patient-partridge",
+        "Patient Partridge",
+        Some("0.3.0"),
+        "0.5.0",
+    );
+    refreshed.apps[1].entry.latest_version = ver("0.5.0");
+    refreshed.apps[1]
+        .entry
+        .platforms
+        .windows_x86_64
+        .as_mut()
+        .unwrap()
+        .download_bytes = Some(15 * 1024 * 1024);
+    let mut new_news = news("patient-partridge-0-5-0", "Patient Partridge", None);
+    new_news.app_id = Some(pp);
+    refreshed.news = vec![new_news];
+    h.push(Event::State(refreshed));
+    h.draw();
+    assert!(h.cx.debug_bounds("update-versions-0.3.0 → 0.4.0").is_some());
+    assert!(h.cx.debug_bounds("update-versions-0.3.0 → 0.5.0").is_none());
+    assert!(h.cx.debug_bounds("update-size-9.0 MB").is_some());
+    assert!(h.cx.debug_bounds("update-size-15 MB").is_none());
+    assert!(h.cx.debug_bounds("update-news-patient-partridge").is_none());
+    assert!(h
+        .cx
+        .debug_bounds("download-title-Patient Partridge 0.4.0")
+        .is_some());
+}
+
+#[gpui::test]
+fn the_partial_overview_distinguishes_valid_failed_and_external_apps(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::Nb);
+    let mut s = state();
+    s.apps[0] = card("nimble-newt", "Nimble Newt", Some("0.5.0"), "0.5.1");
+    s.update_check.status = hedgerow_backend::UpdateCheckStatus::Incomplete;
+    let mut external = card("wise-wren", "Wise Wren", Some("1.2.0"), "1.2.0");
+    external.view.status = hedgerow_core::AppStatus::Installed {
+        version: Some(ver("1.2.0")),
+        managed: Managed::ByApp,
+    };
+    external.view.actions = hedgerow_core::Actions {
+        open: true,
+        ..hedgerow_core::Actions::NONE
+    };
+    s.apps.push(external);
+    h.push(Event::State(s));
+    h.root(|v, cx| v.go(Page::Updates, cx));
+    h.draw();
+    assert!(h.cx.debug_bounds("updates-incomplete").is_some());
+    assert!(h.cx.debug_bounds("nav-update-count-1").is_some());
+    assert!(h.cx.debug_bounds("card-patient-partridge").is_some());
+    assert!(h.cx.debug_bounds("card-nimble-newt").is_none());
+    assert!(h.cx.debug_bounds("card-wise-wren").is_some());
+    assert!(h.cx.debug_bounds("nav-update-dot-wise-wren").is_none());
 }
 
 #[gpui::test]

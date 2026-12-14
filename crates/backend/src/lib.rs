@@ -113,6 +113,14 @@ pub enum OpEvent {
     Installing,
 }
 
+/// The release chosen for an installation after fetching its current manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallSelection {
+    pub installed: Option<semver::Version>,
+    pub version: semver::Version,
+    pub download_bytes: Option<u64>,
+}
+
 /// What the backend tells the window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
@@ -120,6 +128,10 @@ pub enum Event {
     State(LauncherState),
     /// The app that holds the shared installation slot, if any.
     InstallSlot(Option<AppId>),
+    InstallSelected {
+        id: AppId,
+        release: InstallSelection,
+    },
     Progress {
         id: AppId,
         ev: OpEvent,

@@ -11,10 +11,11 @@ use std::time::{Duration, Instant};
 
 use gpui::{App, AppContext as _, Context, Entity, Image, ImageFormat};
 use hedgerow_backend::{
-    AppCard, Command, Event, LauncherState, OpError, OpErrorKind, OpEvent, SelfUpdateState,
-    UpdateCheckStatus, UpdateQueue, MAX_IMAGE_BYTES,
+    AppCard, Command, Event, InstallSelection, LauncherState, OpError, OpErrorKind, OpEvent,
+    SelfUpdateState, UpdateCheckStatus, UpdateQueue, MAX_IMAGE_BYTES,
 };
 use hedgerow_catalog::AppId;
+use hedgerow_core::AppStatus;
 use hedgerow_ui_model::{
     format, is_picture, message_for, picture_aspect, t, updates_status, Activity, CardModel,
     Locale, MenuAction, PrimaryAction, SelfUpdateTracker, UpdatesModel,
@@ -79,6 +80,8 @@ pub struct LauncherModel {
     /// What the installs that are running have done so far.
     pub progress: HashMap<AppId, OpEvent>,
     installing_slot: Option<AppId>,
+    install_releases: HashMap<AppId, InstallSelection>,
+    requested_updates: HashSet<AppId>,
     /// Apps that are being removed.
     pub uninstalling: HashSet<AppId>,
     pub update_queue: UpdateQueue,
@@ -128,6 +131,8 @@ impl LauncherModel {
             state: None,
             progress: HashMap::new(),
             installing_slot: None,
+            install_releases: HashMap::new(),
+            requested_updates: HashSet::new(),
             uninstalling: HashSet::new(),
             update_queue: UpdateQueue::default(),
             queue_requested: false,
@@ -227,6 +232,17 @@ impl LauncherModel {
         }
     }
 
+    pub fn install_release(&self, id: &AppId) -> Option<&InstallSelection> {
+        self.install_releases.get(id)
+    }
+
+    pub fn update_in_progress(&self, id: &AppId) -> bool {
+        self.install_release(id)
+            .is_some_and(|release| release.installed.is_some())
+            || (self.progress.contains_key(id)
+                && (self.requested_updates.contains(id) || self.update_queue.running() == Some(id)))
+    }
+
     pub fn queue_busy(&self) -> bool {
         self.queue_requested || self.update_queue.active
     }
@@ -236,7 +252,10 @@ impl LauncherModel {
     }
 
     pub fn install_blocked(&self) -> bool {
-        self.app_commands_blocked() || self.installing_slot.is_some() || !self.progress.is_empty()
+        self.app_commands_blocked()
+            || self.installing_slot.is_some()
+            || !self.install_releases.is_empty()
+            || !self.progress.is_empty()
     }
 
     /// The shared installer rules for buttons, counts, dots and versions offered for approval.
@@ -283,6 +302,11 @@ impl LauncherModel {
     pub fn sent(&mut self, command: &Command, cx: &mut Context<Self>) {
         match command {
             Command::Install(id) => {
+                if self.card(id).is_some_and(|card| {
+                    matches!(card.view.status, AppStatus::UpdateAvailable { .. })
+                }) {
+                    self.requested_updates.insert(id.clone());
+                }
                 self.last_command.insert(id.clone(), command.clone());
                 // Shown at once, before the first word from the backend.
                 self.progress
@@ -365,6 +389,9 @@ impl LauncherModel {
             Event::InstallSlot(id) => {
                 self.installing_slot = id;
                 self.restart_if_free();
+            }
+            Event::InstallSelected { id, release } => {
+                self.install_releases.insert(id, release);
             }
             Event::Progress { id, ev } => {
                 self.tracks.entry(id.clone()).or_insert_with(|| Track {
@@ -451,6 +478,7 @@ impl LauncherModel {
     pub fn apps_busy(&self) -> bool {
         self.queue_busy()
             || self.installing_slot.is_some()
+            || !self.install_releases.is_empty()
             || !self.progress.is_empty()
             || !self.uninstalling.is_empty()
     }
@@ -480,6 +508,8 @@ impl LauncherModel {
     }
 
     fn finish(&mut self, id: &AppId) {
+        self.install_releases.remove(id);
+        self.requested_updates.remove(id);
         self.progress.remove(id);
         self.uninstalling.remove(id);
         self.tracks.remove(id);
@@ -496,6 +526,8 @@ impl LauncherModel {
             return;
         }
         if let Some(id) = &id {
+            self.install_releases.remove(id);
+            self.requested_updates.remove(id);
             self.progress.remove(id);
             self.uninstalling.remove(id);
             self.tracks.remove(id);

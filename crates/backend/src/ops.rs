@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 
 use hedgerow_catalog::{AppId, Freshness};
 use hedgerow_core::{
-    app_view, check_artifact_metadata, check_offer, parse_latest, select_asset,
-    signed_file_name_hint, verify_artifact, AppStatus, Installation, Managed, Offer,
+    app_view, check_artifact_metadata, check_offer, parse_latest, select_asset_entry_for_arch,
+    signed_file_name_hint, verify_artifact, AppStatus, Installation, Managed, Offer, Target,
     UnavailableReason, MAX_ARTIFACT_BYTES, MAX_LATEST_BYTES,
 };
 use semver::Version;
@@ -35,8 +35,8 @@ use url::Url;
 use crate::engine::{Ctx, OpGuard};
 use crate::errors::{OpError, OpErrorKind};
 use crate::fsutil::ensure_private_dir;
-use crate::state::installer_kind;
-use crate::{Event, OpEvent};
+use crate::state::{installer_kind, measured_asset};
+use crate::{Event, InstallSelection, OpEvent};
 
 /// The longest a download may take in all, however slowly the bytes come.
 const DOWNLOAD_DEADLINE: Duration = Duration::from_secs(45 * 60);
@@ -266,7 +266,9 @@ impl Ctx {
             Offer::UpToDate => return Ok(InstallOutcome::Current),
             Offer::Available(version) => version,
         };
-        let asset = select_asset(&manifest, target)?.clone();
+        let (asset_key, asset) =
+            select_asset_entry_for_arch(&manifest, target, std::env::consts::ARCH)?;
+        let asset = asset.clone();
         let kind = installer_kind(target);
         if approved.is_some() {
             check_artifact_metadata(&asset.signature, &version, kind)?;
@@ -289,6 +291,30 @@ impl Ctx {
         ensure_private_dir(&op_dir)?;
         let path = op_dir.join(&file_name);
 
+        let download_bytes = if version == app.latest_version && measured_asset(target, asset_key) {
+            match target {
+                Target::WindowsX64 => app
+                    .platforms
+                    .windows_x86_64
+                    .as_ref()
+                    .and_then(|p| p.download_bytes),
+                Target::MacUniversal => app
+                    .platforms
+                    .darwin_universal
+                    .as_ref()
+                    .and_then(|p| p.download_bytes),
+            }
+        } else {
+            None
+        };
+        self.send(Event::InstallSelected {
+            id: id.clone(),
+            release: InstallSelection {
+                installed: installed_version.cloned(),
+                version: version.clone(),
+                download_bytes,
+            },
+        });
         self.download(id, &asset.url, &path, cancel).await?;
 
         self.send(Event::Progress {

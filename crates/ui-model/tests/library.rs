@@ -3,7 +3,7 @@ mod support;
 use std::collections::HashSet;
 use std::time::Duration;
 
-use hedgerow_backend::{OpErrorKind, OpEvent, UpdateCheckStatus};
+use hedgerow_backend::{InstallSelection, OpErrorKind, OpEvent, UpdateCheckStatus};
 use hedgerow_catalog::AppId;
 use hedgerow_core::{AppStatus, Managed};
 use hedgerow_ui_model::{
@@ -166,12 +166,32 @@ fn the_download_bar_has_name_version_sizes_and_time_left() {
         received: 18 * 1024 * 1024,
         total: Some(29 * 1024 * 1024),
     };
-    let bar = DownloadBarModel::new(&card, &event, Some(Duration::from_secs(12)), Locale::Nb);
-    assert_eq!(bar.title, "Patient Partridge 0.6.0");
+    let release = InstallSelection {
+        installed: Some(ver("0.4.0")),
+        version: ver("0.5.0"),
+        download_bytes: None,
+    };
+    let bar = DownloadBarModel::new(
+        &card.entry.id,
+        &card.entry.name,
+        Some(&release),
+        &event,
+        Some(Duration::from_secs(12)),
+        Locale::Nb,
+    );
+    assert_eq!(bar.title, "Patient Partridge 0.5.0");
     assert_eq!(bar.detail, "18 av 29 MB · 12 s igjen");
     assert!(bar.can_cancel);
     assert!((bar.fraction.unwrap() - 18.0 / 29.0).abs() < 0.001);
-    let en = DownloadBarModel::new(&card, &event, None, Locale::En);
+    let en = DownloadBarModel::new(
+        &card.entry.id,
+        &card.entry.name,
+        None,
+        &event,
+        None,
+        Locale::En,
+    );
+    assert_eq!(en.title, "Patient Partridge");
     assert_eq!(en.detail, "18 of 29 MB");
 }
 
@@ -179,7 +199,14 @@ fn the_download_bar_has_name_version_sizes_and_time_left() {
 fn only_a_download_can_be_cancelled() {
     let card = updatable("patient-partridge", "Patient Partridge");
     for event in [OpEvent::Verifying, OpEvent::Installing] {
-        let bar = DownloadBarModel::new(&card, &event, None, Locale::En);
+        let bar = DownloadBarModel::new(
+            &card.entry.id,
+            &card.entry.name,
+            None,
+            &event,
+            None,
+            Locale::En,
+        );
         assert!(!bar.can_cancel);
         assert_eq!(bar.fraction, None);
     }
