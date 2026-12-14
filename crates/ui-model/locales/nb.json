@@ -53,6 +53,12 @@
   "updates.no_installed": "Ingen apper er installert.",
   "updates.none_managed": "Ingen apper som Hedgerow kan oppdatere.",
   "updates.available": "Appoppdateringer er tilgjengelige.",
+  "updates.ready_one": "1 oppdatering klar",
+  "updates.ready_many": "{count} oppdateringer klare",
+  "updates.versions": "Installert {installed}, oppdater til {offered}",
+  "updates.download": "Nedlasting {size}",
+  "updates.managed_elsewhere": "Oppdateres andre steder",
+  "updates.action": "Oppdater {app}",
   "updates.none": "Alt er oppdatert.",
   "loading.title": "Henter katalog …",
 

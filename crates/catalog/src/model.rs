@@ -99,6 +99,15 @@ pub struct NewsItem {
     pub link: Option<Url>,
 }
 
+/// The ID for generated news about a plain release version. The source part is shortened to
+/// meet the catalog limit.
+pub fn release_news_id(source: &str, version: &Version) -> String {
+    let tail = format!("{}-{}-{}", version.major, version.minor, version.patch);
+    let room = 40usize.saturating_sub(tail.len() + 1);
+    let head: String = source.chars().take(room).collect();
+    format!("{}-{tail}", head.trim_end_matches('-'))
+}
+
 /// The identifier of an app: lowercase letters, digits and dashes, 1 to 40 characters. It is
 /// safe to use as a file name.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

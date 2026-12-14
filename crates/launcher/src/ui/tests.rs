@@ -242,6 +242,86 @@ fn check_now_refreshes_the_apps_and_waits_for_the_running_check(cx: &mut TestApp
 }
 
 #[gpui::test]
+fn update_overview_counts_enabled_buttons_and_separates_external_apps(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::Nb);
+    h.cx.simulate_resize(gpui::size(
+        gpui::px(crate::WINDOW_MIN_SIZE.0),
+        gpui::px(crate::WINDOW_MIN_SIZE.1),
+    ));
+    let mut s = state();
+    let newt = id("nimble-newt");
+    s.apps[0] = card("nimble-newt", "Nimble Newt", Some("0.5.0"), "0.5.1");
+    s.update_check.checked.insert(newt.clone());
+    let mut release = news("nimble-newt-0-5-1", "Nimble Newt", None);
+    release.app_id = Some(newt.clone());
+    s.news.push(release);
+
+    let mut external = card("wise-wren", "Wise Wren", Some("1.2.0"), "1.2.0");
+    external.view.status = hedgerow_core::AppStatus::Installed {
+        version: Some(ver("1.2.0")),
+        managed: Managed::ByStore,
+    };
+    external.view.actions = hedgerow_core::Actions {
+        open: true,
+        ..hedgerow_core::Actions::NONE
+    };
+    s.apps.push(external);
+    h.push(Event::State(s));
+    h.root(|v, cx| v.go(Page::Updates, cx));
+    h.draw();
+    assert!(h.cx.debug_bounds("nav-update-count-2").is_some());
+    assert!(h.cx.debug_bounds("update-news-nimble-newt").is_some());
+    assert!(h.cx.debug_bounds("update-news-patient-partridge").is_none());
+    assert!(h.cx.debug_bounds("card-wise-wren").is_some());
+    assert!(h.cx.debug_bounds("nav-update-dot-wise-wren").is_none());
+
+    let primary = h.cx.debug_bounds("primary-nimble-newt").unwrap();
+    assert!(primary.right() <= gpui::px(crate::WINDOW_MIN_SIZE.0));
+    h.cx.simulate_click(primary.center(), gpui::Modifiers::default());
+    h.cx.run_until_parked();
+    assert_eq!(h.sent(), [Command::Install(newt)]);
+
+    h.draw();
+    assert!(h.cx.debug_bounds("nav-update-count-1").is_some());
+    assert!(h.cx.debug_bounds("nav-update-dot-nimble-newt").is_none());
+    assert!(h.cx.debug_bounds("card-nimble-newt").is_some());
+    let busy = h.cx.debug_bounds("primary-nimble-newt").unwrap();
+    h.cx.simulate_click(busy.center(), gpui::Modifiers::default());
+    h.cx.run_until_parked();
+    assert!(h.sent().is_empty());
+}
+
+#[gpui::test]
+fn the_dark_update_overview_can_update_an_app_from_the_keyboard(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.root(|view, cx| {
+        view.theme = crate::theme::Theme::new(crate::theme::Mode::Dark);
+        view.go(Page::Updates, cx);
+    });
+    h.draw();
+    let root = h.root.clone();
+    h.cx.update(|window, cx| {
+        window.activate_window();
+        let focus = root.read(cx).focus.clone();
+        window.focus(&focus, cx);
+    });
+    // Three main pages, one installed app, Settings, Check now, and then Update.
+    h.cx.simulate_keystrokes("tab tab tab tab tab tab tab");
+    h.draw();
+    h.cx.simulate_keystrokes("enter");
+    h.cx.update(|window, cx| {
+        let keystroke = gpui::Keystroke::parse("enter").unwrap();
+        window.dispatch_event(
+            gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
+            cx,
+        );
+    });
+    h.cx.run_until_parked();
+    assert_eq!(h.sent(), [Command::Install(id("patient-partridge"))]);
+}
+
+#[gpui::test]
 fn primary_button_sends_install(cx: &mut TestAppContext) {
     let mut h = Harness::new(cx, Locale::En);
     h.push(Event::State(state()));

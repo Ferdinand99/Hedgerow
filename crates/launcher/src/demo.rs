@@ -2,6 +2,7 @@
 //! without a network, a catalog or installed apps. `HEDGEROW_DEMO=<scenario>` picks one:
 //!
 //! - `catalog`: a library with an app that has an update, news from the family, other apps
+//! - `overview`: the Updates page with two offers, download sizes, and an externally managed app
 //! - `installing`: an update downloading at 62 %, with the bar at the bottom
 //! - `carousel`: eight news slides
 //! - `empty`: nothing installed and no news (the welcome banner)
@@ -58,11 +59,13 @@ pub fn requested() -> Option<DemoRequest> {
     } else {
         scenario
     };
+    let page = std::env::var("HEDGEROW_DEMO_PAGE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| (scenario == "overview").then(|| "updates".to_string()));
     Some(DemoRequest {
         scenario,
-        page: std::env::var("HEDGEROW_DEMO_PAGE")
-            .ok()
-            .filter(|s| !s.is_empty()),
+        page,
         list_view: std::env::var("HEDGEROW_DEMO_VIEW").as_deref() == Ok("list"),
     })
 }
@@ -370,7 +373,25 @@ fn app_cards(target: Option<Target>, fresh: Freshness, scenario: &str) -> Vec<Ap
                 version: Some(version(v)),
                 location: PathBuf::from("C:/Apps"),
             });
-            let offer = Some(Ok(Offer::Available(version(demo.latest))));
+            if scenario == "overview" {
+                let sizes = match demo.id {
+                    "nimble-newt" => {
+                        entry.latest_version = version("0.5.1");
+                        Some((9, 12))
+                    }
+                    "patient-partridge" => Some((15, 18)),
+                    _ => None,
+                };
+                if let Some((windows_mib, mac_mib)) = sizes {
+                    if let Some(windows) = &mut entry.platforms.windows_x86_64 {
+                        windows.download_bytes = Some(windows_mib * 1024 * 1024);
+                    }
+                    if let Some(mac) = &mut entry.platforms.darwin_universal {
+                        mac.download_bytes = Some(mac_mib * 1024 * 1024);
+                    }
+                }
+            }
+            let offer = Some(Ok(Offer::Available(entry.latest_version.clone())));
             let view = app_view(
                 &entry,
                 target,
@@ -403,7 +424,7 @@ type NewsRow = (
 fn news(scenario: &str) -> Vec<NewsItem> {
     let items: &[NewsRow] = &[
         (
-            "pp-annotations",
+            "patient-partridge-0-4-0",
             "Patient Partridge",
             Some("patient-partridge"),
             "Annotations in Patient Partridge",
@@ -480,7 +501,7 @@ fn news(scenario: &str) -> Vec<NewsItem> {
         "carousel" => items.len(),
         _ => 3,
     };
-    items
+    let mut published: Vec<NewsItem> = items
         .iter()
         .take(count)
         .enumerate()
@@ -504,7 +525,18 @@ fn news(scenario: &str) -> Vec<NewsItem> {
                 serde_json::from_value(item).expect("a demo news item")
             },
         )
-        .collect()
+        .collect();
+    if scenario == "overview" {
+        published.insert(0, serde_json::from_value(json!({
+            "id": "nimble-newt-0-5-1",
+            "app_name": "Nimble Newt",
+            "app_id": "nimble-newt",
+            "title": {"en": "Faster search", "nb": "Raskere søk"},
+            "text": {"en": "Results appear sooner when you search in large files.", "nb": "Treffene vises raskere når du søker i store filer."},
+            "published_at": "2026-12-13T10:00:00Z"
+        })).expect("a demo news item"));
+    }
+    published
 }
 
 pub(crate) fn clock() -> Timestamp {
@@ -645,7 +677,9 @@ pub fn start(scenario: &str) -> BackendHandle {
                             hedgerow_backend::UpdateCheckStatus::Checking;
                         let _ = event_tx.try_send(Event::State(checking));
                         std::thread::sleep(Duration::from_millis(350));
-                        current = state(&scenario, clock());
+                        if current.update_check.last_success.is_some() {
+                            current.update_check.last_success = Some(clock());
+                        }
                         let _ = event_tx.try_send(Event::State(current.clone()));
                     }
                     Command::CheckSelfUpdate { .. } => {
@@ -693,12 +727,29 @@ pub fn start(scenario: &str) -> BackendHandle {
                         ev: OpEvent::Installing,
                     });
                     std::thread::sleep(Duration::from_millis(800));
+                    if scenario == "overview" {
+                        complete_overview_update(&mut current, &id);
+                        let _ = event_tx.try_send(Event::State(current.clone()));
+                    }
                     let _ = event_tx.try_send(Event::Done { id });
                 }
             }
         })
         .expect("the thread of the demo");
     BackendHandle { commands, events }
+}
+
+fn complete_overview_update(state: &mut LauncherState, id: &hedgerow_catalog::AppId) {
+    let Some(card) = state.apps.iter_mut().find(|card| &card.entry.id == id) else {
+        return;
+    };
+    if let hedgerow_core::AppStatus::UpdateAvailable { latest, .. } = &card.view.status {
+        card.view.status = hedgerow_core::AppStatus::Installed {
+            version: Some(latest.clone()),
+            managed: Managed::ByLauncher,
+        };
+        card.view.actions.update = false;
+    }
 }
 
 #[cfg(test)]
@@ -740,5 +791,27 @@ mod tests {
         assert_eq!(complete.update_check.status, UpdateCheckStatus::Complete);
         assert_eq!(complete.update_check.last_success, Some(clock()));
         assert!(complete.catalog.unwrap().expires_at > clock());
+    }
+
+    #[test]
+    fn overview_demo_has_two_offers_and_updates_them_individually() {
+        use hedgerow_ui_model::{update_row, updates_status, Locale};
+        let mut demo = state("overview", clock());
+        let overview = updates_status(Some(&demo), false, false, clock());
+        assert_eq!(overview.apps.len(), 2);
+        assert_eq!(overview.managed_elsewhere.len(), 1);
+        assert!(overview
+            .summary(&Default::default(), demo.target)
+            .total_bytes
+            .is_some());
+        assert!(overview.apps.iter().all(|card| {
+            update_row(card, demo.target, &demo.news, Locale::En)
+                .is_some_and(|row| row.whats_new.is_some())
+        }));
+        let updated = overview.apps[0].entry.id.clone();
+        complete_overview_update(&mut demo, &updated);
+        let remaining = updates_status(Some(&demo), false, false, clock());
+        assert_eq!(remaining.apps.len(), 1);
+        assert_ne!(remaining.apps[0].entry.id, updated);
     }
 }

@@ -4,7 +4,7 @@
 //! one, what the progress says) are tested here without a window.
 
 use hedgerow_backend::{AppCard, OpEvent};
-use hedgerow_catalog::{AppId, License, Localized, NewsItem, Theme};
+use hedgerow_catalog::{AppEntry, AppId, License, Localized, NewsItem, Theme};
 use hedgerow_core::{AppStatus, Managed, Target, UnavailableReason};
 use url::Url;
 
@@ -329,6 +329,39 @@ pub struct WhatsNew {
     pub text: String,
 }
 
+impl WhatsNew {
+    pub(crate) fn from_item(item: &NewsItem, locale: Locale) -> Self {
+        Self {
+            date: format::date_label(item.published_at),
+            title: pick(&item.title, locale).to_string(),
+            text: pick(&item.text, locale).to_string(),
+        }
+    }
+}
+
+/// The catalog's measured size applies only to this exact version and installer target.
+pub(crate) fn catalog_download_bytes(
+    entry: &AppEntry,
+    offered: &semver::Version,
+    target: Option<Target>,
+) -> Option<u64> {
+    if offered != &entry.latest_version {
+        return None;
+    }
+    match target? {
+        Target::WindowsX64 => entry.platforms.windows_x86_64.as_ref()?.download_bytes,
+        Target::MacUniversal => entry.platforms.darwin_universal.as_ref()?.download_bytes,
+    }
+}
+
+pub(crate) fn download_size_label(bytes: Option<u64>, locale: Locale) -> String {
+    match bytes {
+        Some(n) if n < 1024 => format!("{n} B"),
+        Some(n) => format::bytes_label(n, locale),
+        None => t(locale, "detail.unknown").to_string(),
+    }
+}
+
 pub fn detail_model(
     card: &AppCard,
     target: Option<Target>,
@@ -438,27 +471,15 @@ pub fn detail_model_for(
     }
     let bytes = match activity {
         Some(Activity::Op(OpEvent::Downloading { total: Some(n), .. })) => Some(*n),
-        _ if view.latest.as_ref() != Some(&entry.latest_version) => None,
-        _ => match target {
-            Some(Target::WindowsX64) => entry
-                .platforms
-                .windows_x86_64
-                .as_ref()
-                .and_then(|p| p.download_bytes),
-            Some(Target::MacUniversal) => entry
-                .platforms
-                .darwin_universal
-                .as_ref()
-                .and_then(|p| p.download_bytes),
-            None => None,
-        },
+        _ => view
+            .latest
+            .as_ref()
+            .and_then(|offered| catalog_download_bytes(entry, offered, target)),
     };
-    let size = match bytes {
-        Some(n) if n < 1024 => format!("{n} B"),
-        Some(n) => format::bytes_label(n, locale),
-        None => t(locale, "detail.unknown").to_string(),
-    };
-    info_rows.push((t(locale, "detail.download_size").into(), size));
+    info_rows.push((
+        t(locale, "detail.download_size").into(),
+        download_size_label(bytes, locale),
+    ));
     if let Some(managed) = managed.or(match &view.status {
         AppStatus::UpdateAvailable { .. } => Some(Managed::ByLauncher),
         _ => None,
@@ -485,11 +506,7 @@ pub fn detail_model_for(
         .iter()
         .filter(|item| item.app_id.as_ref() == Some(&card.entry.id))
         .max_by_key(|item| item.published_at)
-        .map(|item| WhatsNew {
-            date: crate::format::date_label(item.published_at),
-            title: pick(&item.title, locale).to_string(),
-            text: pick(&item.text, locale).to_string(),
-        });
+        .map(|item| WhatsNew::from_item(item, locale));
 
     DetailModel {
         whats_new,

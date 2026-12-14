@@ -258,6 +258,20 @@ impl RootView {
         }
     }
 
+    /// The update row must still have an actionable offer when the button is pressed.
+    pub(crate) fn on_update_offer(&mut self, id: &AppId, cx: &mut Context<Self>) {
+        let actionable = {
+            let model = self.model.read(cx);
+            model
+                .app_updates()
+                .actionable_apps(&model.busy_apps())
+                .any(|app| &app.entry.id == id)
+        };
+        if actionable {
+            self.send(Command::Install(id.clone()), cx);
+        }
+    }
+
     /// Opens the page of an app.
     pub fn on_open_detail(&mut self, id: &AppId, cx: &mut Context<Self>) {
         self.go(Page::App(id.clone()), cx);

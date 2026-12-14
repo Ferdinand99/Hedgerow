@@ -16,8 +16,8 @@ use hedgerow_backend::{
 };
 use hedgerow_catalog::AppId;
 use hedgerow_ui_model::{
-    format, is_picture, message_for, picture_aspect, updates_status, Locale, SelfUpdateTracker,
-    UpdatesModel,
+    format, is_picture, message_for, picture_aspect, updates_status, Activity, Locale,
+    SelfUpdateTracker, UpdatesModel,
 };
 use jiff::Timestamp;
 use url::Url;
@@ -209,6 +209,14 @@ impl LauncherModel {
             .chain(self.uninstalling.iter())
             .cloned()
             .collect()
+    }
+
+    pub fn activity(&self, id: &AppId) -> Option<Activity<'_>> {
+        if self.uninstalling.contains(id) {
+            Some(Activity::Uninstalling)
+        } else {
+            self.progress.get(id).map(Activity::Op)
+        }
     }
 
     pub fn picture(&self, url: &Url) -> Option<&Picture> {

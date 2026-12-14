@@ -53,6 +53,12 @@
   "updates.no_installed": "No apps installed.",
   "updates.none_managed": "No apps that Hedgerow can update.",
   "updates.available": "App updates available.",
+  "updates.ready_one": "1 update ready",
+  "updates.ready_many": "{count} updates ready",
+  "updates.versions": "Installed {installed}, update to {offered}",
+  "updates.download": "Download {size}",
+  "updates.managed_elsewhere": "Updated elsewhere",
+  "updates.action": "Update {app}",
   "updates.none": "Everything is up to date.",
   "loading.title": "Loading the catalog…",
 

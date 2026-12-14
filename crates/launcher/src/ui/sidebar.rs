@@ -27,16 +27,18 @@ impl RootView {
             let model = self.model.read(cx);
             let state = model.state.as_ref();
             let updates = model.app_updates();
-            let update_count = updates.apps.len();
+            let busy = model.busy_apps();
+            let actionable: Vec<_> = updates.actionable_apps(&busy).collect();
+            let update_count = actionable.len();
             let installed: Vec<(AppId, String, bool, Option<crate::model::Picture>)> = state
                 .map(|s| {
-                    hedgerow_ui_model::library(s, &model.busy_apps())
+                    hedgerow_ui_model::library(s, &busy)
                         .into_iter()
                         .map(|c| {
                             (
                                 c.entry.id.clone(),
                                 c.entry.name.clone(),
-                                updates.apps.iter().any(|app| app.entry.id == c.entry.id),
+                                actionable.iter().any(|app| app.entry.id == c.entry.id),
                                 model.picture(&c.entry.icon_url).cloned(),
                             )
                         })
@@ -277,7 +279,7 @@ impl RootView {
             .child(icon(icon_path, 17.0, icon_color))
             .child(div().flex_1().child(label))
             .when_some(badge, |row, count| {
-                row.child(
+                row.aria_label(format!("{label} ({count})")).child(
                     div()
                         .debug_selector(move || format!("nav-update-count-{count}"))
                         .min_w(px(20.0))

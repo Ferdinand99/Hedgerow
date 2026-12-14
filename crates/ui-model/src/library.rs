@@ -4,11 +4,11 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use hedgerow_backend::{AppCard, LauncherState, OpErrorKind, OpEvent, UpdateCheckStatus};
-use hedgerow_catalog::{AppId, Freshness};
-use hedgerow_core::AppStatus;
+use hedgerow_catalog::{release_news_id, AppId, Freshness, NewsItem};
+use hedgerow_core::{AppStatus, Managed, Target};
 use jiff::{tz::TimeZone, Timestamp, ZonedDateTime};
 
-use crate::cards::pick;
+use crate::cards::{catalog_download_bytes, download_size_label, pick, WhatsNew};
 use crate::format;
 use crate::i18n::{t, tf, Locale};
 
@@ -79,10 +79,35 @@ impl UpdatesStatus {
 pub struct UpdatesModel<'a> {
     pub status: UpdatesStatus,
     pub apps: Vec<&'a AppCard>,
+    pub managed_elsewhere: Vec<&'a AppCard>,
     pub last_success: Option<Timestamp>,
 }
 
-impl UpdatesModel<'_> {
+impl<'a> UpdatesModel<'a> {
+    /// In-progress rows remain visible, but their disabled actions do not count toward the total.
+    pub fn actionable_apps<'s>(
+        &'s self,
+        busy: &'s HashSet<AppId>,
+    ) -> impl Iterator<Item = &'a AppCard> + 's {
+        self.apps
+            .iter()
+            .copied()
+            .filter(|app| !busy.contains(&app.entry.id))
+    }
+
+    pub fn summary(&self, busy: &HashSet<AppId>, target: Option<Target>) -> UpdateSummary {
+        let mut count = 0;
+        let mut bytes = Some(0u64);
+        for app in self.actionable_apps(busy) {
+            count += 1;
+            bytes = bytes.and_then(|sum| sum.checked_add(update_download_bytes(app, target)?));
+        }
+        UpdateSummary {
+            count,
+            total_bytes: bytes.filter(|_| count != 0),
+        }
+    }
+
     pub fn last_success_text(&self, locale: Locale) -> Option<String> {
         let checked = ZonedDateTime::new(self.last_success?, TimeZone::system());
         let pattern = match locale {
@@ -92,6 +117,81 @@ impl UpdatesModel<'_> {
         let time = checked.strftime(pattern).to_string();
         Some(tf(locale, "updates.last_success", &[("time", &time)]))
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UpdateSummary {
+    pub count: usize,
+    pub total_bytes: Option<u64>,
+}
+
+impl UpdateSummary {
+    pub fn text(self, locale: Locale) -> String {
+        let count = if self.count == 1 {
+            t(locale, "updates.ready_one").to_string()
+        } else {
+            tf(
+                locale,
+                "updates.ready_many",
+                &[("count", &self.count.to_string())],
+            )
+        };
+        match self.total_bytes {
+            Some(bytes) => format!("{count} · {}", download_size_label(Some(bytes), locale)),
+            None => count,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateRow {
+    pub versions: String,
+    pub version_description: String,
+    pub download_size: String,
+    pub whats_new: Option<WhatsNew>,
+}
+
+fn update_download_bytes(card: &AppCard, target: Option<Target>) -> Option<u64> {
+    match &card.view.status {
+        AppStatus::UpdateAvailable { latest, .. } => {
+            catalog_download_bytes(&card.entry, latest, target)
+        }
+        _ => None,
+    }
+}
+
+pub fn update_row(
+    card: &AppCard,
+    target: Option<Target>,
+    news: &[NewsItem],
+    locale: Locale,
+) -> Option<UpdateRow> {
+    let AppStatus::UpdateAvailable { installed, latest } = &card.view.status else {
+        return None;
+    };
+    // Generated items for these apps use their app ID as the news source ID. The published
+    // catalog has no separate version field, so other IDs and non-plain releases are unproven.
+    let whats_new = if latest.pre.is_empty() && latest.build.is_empty() {
+        let news_id = release_news_id(card.entry.id.as_str(), latest);
+        news.iter()
+            .find(|item| item.id == news_id && item.app_id.as_ref() == Some(&card.entry.id))
+            .map(|item| WhatsNew::from_item(item, locale))
+    } else {
+        None
+    };
+    Some(UpdateRow {
+        versions: format!("{installed} → {latest}"),
+        version_description: tf(
+            locale,
+            "updates.versions",
+            &[
+                ("installed", &installed.to_string()),
+                ("offered", &latest.to_string()),
+            ],
+        ),
+        download_size: download_size_label(update_download_bytes(card, target), locale),
+        whats_new,
+    })
 }
 
 /// The page, the menu count and the per-app dots use only current answers from the same check.
@@ -107,6 +207,20 @@ pub fn updates_status(
     let mut model = UpdatesModel {
         status: Status::Pending,
         apps: Vec::new(),
+        managed_elsewhere: state
+            .into_iter()
+            .flat_map(|s| &s.apps)
+            .filter(|card| {
+                card.view.actions.open
+                    && matches!(
+                        card.view.status,
+                        AppStatus::Installed {
+                            managed: Managed::ByApp | Managed::ByStore,
+                            ..
+                        }
+                    )
+            })
+            .collect(),
         last_success: state.and_then(|s| s.update_check.last_success),
     };
     if startup_failed {

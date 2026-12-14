@@ -182,16 +182,16 @@ fn the_newest_is_by_publication_time_then_version() {
 #[test]
 fn item_ids_follow_the_version_and_fit() {
     assert_eq!(
-        item_id("vigilant-vole", &Version::new(0, 19, 0)),
+        release_news_id("vigilant-vole", &Version::new(0, 19, 0)),
         "vigilant-vole-0-19-0"
     );
     let long = "a-very-long-source-name-that-goes-on-and-on-and-on";
-    let id = item_id(long, &Version::new(12, 345, 6789));
+    let id = release_news_id(long, &Version::new(12, 345, 6789));
     assert!(id.len() <= 40, "{id}");
     assert!(id.ends_with("-12-345-6789"));
     assert!(hedgerow_catalog::AppId::new(id.as_str()).is_ok());
     // A cut that ends in a dash does not leave a double dash.
-    let id = item_id(
+    let id = release_news_id(
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-b",
         &Version::new(1, 2, 3),
     );
