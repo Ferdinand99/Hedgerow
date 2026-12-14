@@ -2,6 +2,8 @@
 # [licenses].allow mirrors the allowlist in about.toml (a test keeps them equal); about.toml is
 # what CI enforces for the notices.
 [advisories]
+# Keep checking transitive dependencies after cargo-deny 0.22 changed the default.
+unmaintained = "all"
 # An ignore that no longer matches anything in Cargo.lock fails the check, so stale ignores get
 # removed.
 unused-ignored-advisory = "deny"
