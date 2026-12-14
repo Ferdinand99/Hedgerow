@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.1](https://github.com/Ferdinand99/Hedgerow/compare/v0.1.0...v0.1.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* **launcher:** draw release notes with headings and bullets that wrap cleanly ([#27](https://github.com/Ferdinand99/Hedgerow/issues/27)) ([ee82647](https://github.com/Ferdinand99/Hedgerow/commit/ee8264778beb8ab5171621fba853e12a0d512901))
+
 ## 0.1.0 (2026-12-14)
 
 
