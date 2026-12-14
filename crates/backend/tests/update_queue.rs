@@ -5,10 +5,10 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use hedgerow_backend::{
-    AppUpdate, Command, Event, OpErrorKind, QueueItemStatus as Status, SelfUpdateDeps,
-    SelfUpdateState, UpdateCheckStatus, UpdateQueue,
+    acquire_instance_lock, spawn_backend, AppDeps, AppUpdate, Command, Event, OpErrorKind,
+    QueueItemStatus as Status, SelfUpdateDeps, SelfUpdateState, UpdateCheckStatus, UpdateQueue,
 };
-use hedgerow_core::AppStatus;
+use hedgerow_core::{AppStatus, Target};
 use hedgerow_platform::PlatformError;
 use support::tls_server::Reply;
 use support::*;
@@ -158,6 +158,75 @@ async fn stopping_keeps_the_current_update_and_retry_takes_only_the_waiting_app(
     let recovered = queue_event(&w, |q| !q.active).await;
     assert_eq!(statuses(&recovered), [Status::Updated, Status::Updated]);
     assert_eq!(&*order.lock().unwrap(), &[NEWT, PARTRIDGE]);
+}
+
+#[tokio::test]
+async fn reopening_the_same_data_folder_does_not_resume_a_stopped_queue() {
+    let w = World::start(options()).await;
+    checked(&w).await;
+    let (started, release, _) = hold_first(&w);
+    w.send(updates());
+    wait_started(&started).await;
+    w.send(Command::StopUpdates);
+    queue_event(&w, |q| q.stopping).await;
+    release.send(()).unwrap();
+    let stopped = queue_event(&w, |q| !q.active).await;
+    assert_eq!(statuses(&stopped), [Status::Updated, Status::Stopped]);
+
+    w.handle.commands.close();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while w.handle.events.recv().await.is_ok() {}
+    })
+    .await
+    .unwrap();
+    let data_dir = w.data();
+    let instance_lock = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match acquire_instance_lock(&data_dir) {
+                Ok(lock) => break lock,
+                Err(err) if err.kind == OpErrorKind::Busy => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(err) => panic!("{err}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let handle = spawn_backend(AppDeps {
+        net_catalog: net_for(&w.server, 0),
+        net_releases: net_for(&w.server, 5),
+        keys: keys(),
+        platform: Box::new(w.fake.clone()),
+        data_dir,
+        clock: Box::new(now),
+        launcher_version: ver("1.0.0"),
+        target: Some(Target::WindowsX64),
+        instance_lock,
+        self_update: SelfUpdateDeps::disabled(),
+        url_map: Some(url_map(w.server.port)),
+        mutation_timeout: None,
+    });
+    let events = collect_until(&handle, |event| {
+        matches!(event, Event::State(s) if s.update_check.status == UpdateCheckStatus::Complete)
+    })
+    .await;
+    assert!(events
+        .iter()
+        .all(|event| !matches!(event, Event::UpdateQueue(_))));
+    assert!(matches!(events.last(), Some(Event::State(s)) if s.apps[1].view.actions.update));
+    handle.commands.try_send(Command::Relaunch).unwrap();
+    let reply = collect_until(&handle, |event| matches!(event, Event::SelfUpdate(_))).await;
+    assert!(matches!(
+        reply.last(),
+        Some(Event::SelfUpdate(SelfUpdateState::Failed(
+            OpErrorKind::NotAvailable
+        )))
+    ));
+    assert!(reply
+        .iter()
+        .all(|event| !matches!(event, Event::UpdateQueue(_))));
+    assert_eq!(w.download_hits(), 1);
 }
 
 #[tokio::test]

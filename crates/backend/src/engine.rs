@@ -778,7 +778,7 @@ impl Ctx {
             let mut busy = self.lock_busy();
             let overlaps = busy.queue.active
                 || (relaunch && !busy.apps.is_empty())
-                || (!relaunch && (busy.relaunches != 0 || busy.relaunch_started));
+                || (!relaunch && busy.relaunch_started);
             if overlaps {
                 drop(busy);
                 self.announce(SelfUpdateState::Failed(OpErrorKind::Busy));
