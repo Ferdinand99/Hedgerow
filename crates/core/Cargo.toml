@@ -13,7 +13,7 @@ description = "Network access with a host allowlist, latest.json and the check o
 test-support = []
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 hedgerow-catalog = { path = "../catalog" }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 minisign-verify = "0.2.5"
