@@ -99,13 +99,11 @@
     },
     {
       "name": "minisign-verify",
-      "version": "0.2.5",
+      "version": "0.3.2",
       "license": "MIT",
-      "basis": "authors",
-      "authors": [
-        "Frank Denis <github@pureftpd.org>"
-      ],
-      "holder": "Frank Denis <github@pureftpd.org>"
+      "basis": "repository",
+      "source": "https://github.com/jedisct1/rust-minisign-verify/blob/98b672329991efbed8714b3ca8850670faaeddd8/LICENSE",
+      "holder": "2019-2026 Frank Denis"
     },
     {
       "name": "objc-sys",
