@@ -177,13 +177,15 @@ pub fn sign_catalog(bytes: &[u8], key: &TestKey) -> String {
 
 /// The signature of an app file, with the trusted comment the release tooling writes.
 pub fn sign_app_file(bytes: &[u8], key: &TestKey, file: &str, version: &str) -> String {
-    sign(
+    sign_app_comment(
         bytes,
-        &key.secret,
-        PASSWORD,
+        key,
         &format!("timestamp:1\tfile:{file}\tversion:{version}"),
     )
-    .expect("signing works")
+}
+
+pub fn sign_app_comment(bytes: &[u8], key: &TestKey, comment: &str) -> String {
+    sign(bytes, &key.secret, PASSWORD, comment).expect("signing works")
 }
 
 // ---- the server ------------------------------------------------------------------------------

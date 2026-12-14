@@ -42,8 +42,8 @@ pub mod status;
 
 pub use archive::{extract_app_bundle, ArchiveError, ExtractLimits};
 pub use artifact::{
-    signed_file_name_hint, verify_artifact, ArtifactError, ArtifactKind, VerifiedArtifact,
-    MAX_ARTIFACT_BYTES,
+    check_artifact_metadata, signed_file_name_hint, verify_artifact, ArtifactError, ArtifactKind,
+    VerifiedArtifact, MAX_ARTIFACT_BYTES,
 };
 pub use latest::{
     check_offer, current_target, parse_latest, select_asset, select_asset_for_arch, LatestManifest,

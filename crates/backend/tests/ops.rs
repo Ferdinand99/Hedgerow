@@ -116,6 +116,68 @@ async fn older_or_unusable_installer_offers_do_not_complete_the_check() {
 }
 
 #[tokio::test]
+async fn refresh_requires_exactly_one_signature_version_matching_the_manifest() {
+    let w = World::start(Options {
+        installed: Some(nsis_user("1.2.2")),
+        ..Options::default()
+    })
+    .await;
+    let first = wait_state(&w.handle, |s| {
+        s.update_check.status == UpdateCheckStatus::Complete
+    })
+    .await;
+    assert!(first.apps[0].view.actions.update);
+    w.set_clock("2026-12-14T01:00:00Z");
+
+    for (offered, fields, installed) in [
+        ("1.2.3", "", "1.2.2"),
+        ("1.2.3", "\tversion:invalid", "1.2.2"),
+        ("1.2.3", "\tversion:1.2.3\tversion:1.2.3", "1.2.2"),
+        ("1.2.3", "\tversion:1.2.2", "1.2.3"),
+        ("1.2.3+manifest", "\tversion:1.2.3+other", "1.2.2"),
+    ] {
+        w.fake.set_installation(Some(nsis_user(installed)));
+        let comment = format!("timestamp:1\tfile:{}{fields}", setup_name(offered));
+        let signature = sign_app_comment(&payload(), app_key(), &comment);
+        let manifest = serde_json::json!({
+            "version": offered,
+            "platforms": {
+                "windows-x86_64": {
+                    "signature": signature,
+                    "url": format!("https://localhost:{}/dl/{NN}/setup.exe", w.server.port),
+                },
+            },
+        });
+        w.routes.set(NEWT_LATEST, Reply::Ok(bytes_of(&manifest)));
+        let incomplete = refresh_apps(&w).await;
+        assert_eq!(
+            incomplete.update_check.status,
+            UpdateCheckStatus::Incomplete,
+            "{fields}"
+        );
+        assert_eq!(
+            incomplete.update_check.last_success,
+            first.update_check.last_success
+        );
+        assert!(!incomplete.update_check.checked.contains(&id(NN)));
+        assert!(!incomplete.apps[0].view.actions.update);
+        assert!(incomplete.apps[0].view.latest.is_none());
+    }
+
+    publish_release(&w.routes, w.server.port, NN, "1.2.3+manifest", app_key());
+    let recovered = refresh_apps(&w).await;
+    assert_eq!(recovered.update_check.status, UpdateCheckStatus::Complete);
+    assert_eq!(
+        recovered.update_check.last_success,
+        Some("2026-12-14T01:00:00Z".parse().unwrap())
+    );
+    assert!(recovered.update_check.checked.contains(&id(NN)));
+    assert_eq!(recovered.apps[0].view.latest, Some(ver("1.2.3+manifest")));
+    assert!(recovered.apps[0].view.actions.update);
+    assert_eq!(w.download_hits(), 0);
+}
+
+#[tokio::test]
 async fn a_late_scan_cannot_overwrite_an_install_or_resurrect_a_removed_app() {
     assert_scan_loses_to_operation(Command::Install(id(NN)), false, false).await;
     assert_scan_loses_to_operation(Command::Uninstall(id(NN)), false, false).await;

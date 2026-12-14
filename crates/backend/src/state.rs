@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use hedgerow_catalog::{freshness, AppEntry, AppId, Freshness, NewsItem, VerifiedCatalog};
 use hedgerow_core::{
-    app_view, check_offer, select_asset, signed_file_name_hint, AppStatus, ArtifactError,
+    app_view, check_artifact_metadata, check_offer, select_asset, AppStatus, ArtifactError,
     ArtifactKind, Installation, LatestManifest, Managed, Offer, Target,
 };
 use jiff::Timestamp;
@@ -114,9 +114,7 @@ fn check_visible_offer(
     }
     if let Some(target) = target {
         let asset = select_asset(manifest, target)?;
-        // This checks the envelope and file kind. The installer still verifies the actual bytes.
-        signed_file_name_hint(&asset.signature, installer_kind(target))
-            .ok_or(ArtifactError::BadSignatureEncoding)?;
+        check_artifact_metadata(&asset.signature, &manifest.version, installer_kind(target))?;
     }
     check_offer(manifest, &app.min_version, installed)
 }
