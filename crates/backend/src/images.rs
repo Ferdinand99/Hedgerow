@@ -2,7 +2,8 @@
 //!
 //! The window gets no network client: the backend fetches the pictures (only from the catalog
 //! host, which the network policy enforces) and the window draws them from the file. What is
-//! kept must really be a picture: PNG or SVG, recognised by its first bytes, at most 5 MiB.
+//! kept must really be a picture: a PNG (an SVG is never taken from the network), recognised by
+//! its first bytes and its header, at most 5 MiB.
 //! Nothing else is ever written to the cache, and the name of a file is the SHA-256 of the address
 //! it came from, so a name can not lead out of the folder.
 
@@ -44,9 +45,9 @@ pub fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
 }
 
 /// Whether these bytes are a picture that may be kept and drawn: a PNG whose header says at
-/// least 1 and at most [`MAX_IMAGE_SIDE`] pixels each way. Only PNG is taken from the network:
-/// a PNG is decoded by a small decoder with limits, where an SVG is a program for a renderer
-/// that can be made to take for ever.
+/// least 1 and at most [`MAX_IMAGE_SIDE`] pixels each way. Only PNG is taken from the network,
+/// and nothing else is kept: a PNG is decoded by a small decoder with limits, where an SVG is a
+/// program for a renderer that can be made to take for ever.
 pub fn is_acceptable_png(bytes: &[u8]) -> bool {
     matches!(png_size(bytes), Some((w, h)) if (1..=MAX_IMAGE_SIDE).contains(&w) && (1..=MAX_IMAGE_SIDE).contains(&h))
 }

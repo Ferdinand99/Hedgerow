@@ -41,8 +41,10 @@
 //! `%LOCALAPPDATA%`) is not touched by the launcher, and the uninstaller of the apps keeps it too
 //! when it runs silently.
 //!
-//! Nothing here follows a link: an install folder, an installer or a program that is a symbolic
-//! link, a junction or any other reparse point is refused.
+//! Nothing here follows a link: an install folder, the program of an app or its uninstaller that is
+//! a symbolic link, a junction or any other reparse point is refused. The installer is not looked at
+//! that way: it is the file that was verified, named as its signature says, and held open by the
+//! `VerifiedArtifact` while it runs.
 
 use std::fs;
 use std::path::{Path, PathBuf};

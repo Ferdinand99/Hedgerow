@@ -8,6 +8,9 @@
 #
 # <out folder> holds Hedgerow.app and one .dmg; Hedgerow.app.tar.gz is added.
 set -euo pipefail
+# Only the tools of the system: a step that ran before (an action that adds a folder to PATH) can not
+# put another program in their place, and the Apple tools below are called by their full path too.
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 cd "$(dirname "$0")/.."
 
 out="${1:?usage: scripts/macos-verify.sh <out folder>}"
@@ -19,16 +22,16 @@ dmgs=("$out"/*.dmg)
 dmg="${dmgs[0]}"
 
 set -x
-codesign --verify --deep --strict --verbose=2 "$app"
+/usr/bin/codesign --verify --deep --strict --verbose=2 "$app"
 # The name of the certificate is not printed (Authority lines): the runner masks it anyway.
-codesign --display --verbose=4 "$app" 2>&1 | grep -E 'Timestamp|flags'
-codesign --display --verbose=4 "$app" 2>&1 | grep -q 'flags=.*runtime'
-spctl --assess --type execute --verbose=4 "$app"
-xcrun stapler validate "$app"
+/usr/bin/codesign --display --verbose=4 "$app" 2>&1 | grep -E 'Timestamp|flags'
+/usr/bin/codesign --display --verbose=4 "$app" 2>&1 | grep -q 'flags=.*runtime'
+/usr/bin/spctl --assess --type execute --verbose=4 "$app"
+/usr/bin/xcrun stapler validate "$app"
 # The disk image is signed, notarized and stapled as well.
-codesign --verify --verbose=2 "$dmg"
-xcrun stapler validate "$dmg"
-spctl --assess --type open --context context:primary-signature --verbose=4 "$dmg"
+/usr/bin/codesign --verify --verbose=2 "$dmg"
+/usr/bin/xcrun stapler validate "$dmg"
+/usr/bin/spctl --assess --type open --context context:primary-signature --verbose=4 "$dmg"
 set +x
 
 # The file the launcher updates itself with: the signature and the ticket must be as good after it
@@ -37,16 +40,16 @@ scripts/package-launcher.sh macos-targz "$app" "$out/Hedgerow.app.tar.gz"
 check="$(mktemp -d)"
 trap 'rm -rf "$check"' EXIT
 tar -xzf "$out/Hedgerow.app.tar.gz" -C "$check"
-codesign --verify --deep --strict --verbose=2 "$check/Hedgerow.app"
-xcrun stapler validate "$check/Hedgerow.app"
+/usr/bin/codesign --verify --deep --strict --verbose=2 "$check/Hedgerow.app"
+/usr/bin/xcrun stapler validate "$check/Hedgerow.app"
 
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   {
     echo "### macOS signing check"
     echo
     echo '```'
-    spctl --assess --type execute --verbose=4 "$app" 2>&1
-    spctl --assess --type open --context context:primary-signature --verbose=4 "$dmg" 2>&1
+    /usr/bin/spctl --assess --type execute --verbose=4 "$app" 2>&1
+    /usr/bin/spctl --assess --type open --context context:primary-signature --verbose=4 "$dmg" 2>&1
     echo '```'
   } >> "$GITHUB_STEP_SUMMARY"
 fi

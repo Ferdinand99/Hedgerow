@@ -9,6 +9,9 @@
 #
 # The app ends up as <folder to unpack into>/Hedgerow.app. Runs on a Mac (shasum, plutil).
 set -euo pipefail
+# Only the tools of the system: a step that ran before (an action that adds a folder to PATH) can not
+# put another program in their place, and the Apple tools below are called by their full path too.
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 
 die() {
   echo "macos-take-over.sh: $*" >&2
@@ -46,9 +49,9 @@ app="$dest/Hedgerow.app"
 if find "$app" -type l | grep -q .; then
   die "the app holds a symbolic link"
 fi
-id="$(plutil -extract CFBundleIdentifier raw -o - "$app/Contents/Info.plist")"
+id="$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$app/Contents/Info.plist")"
 [ "$id" = "net.opland.hedgerow.desktop" ] || die "the bundle id is $id"
-exe="$(plutil -extract CFBundleExecutable raw -o - "$app/Contents/Info.plist")"
+exe="$(/usr/bin/plutil -extract CFBundleExecutable raw -o - "$app/Contents/Info.plist")"
 [ "$exe" = "hedgerow" ] && [ -f "$app/Contents/MacOS/hedgerow" ] || die "the program of the app is not hedgerow"
 # What can be run in the app is the one program; the signing step signs exactly that.
 if [ "$(find "$app/Contents/MacOS" -type f | wc -l | tr -d ' ')" != "1" ]; then
