@@ -107,3 +107,59 @@ fn real_mac_entries_name_the_app_archive() {
         key_id_of_line(text_of(NN_PUBKEY).lines().nth(1).unwrap())
     );
 }
+
+// Public prehashed "test" vector from minisign-verify's verify_prehashed test.
+// It authenticates the bytes but deliberately lacks a launcher filename and version.
+#[test]
+fn launcher_reserve_only_changes_which_key_can_authenticate_the_file() {
+    use hedgerow_core::artifact::verify_artifact_with_reserve;
+
+    let key = STANDARD.encode(
+        "untrusted comment: minisign public key E7620F1842B4E81F\n\
+         RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3",
+    );
+    let sig = STANDARD.encode(
+        "untrusted comment: signature from minisign secret key\n\
+         RUQf6LRCGA9i559r3g7V1qNyJDApGip8MfqcadIgT9CuhV3EMhHoN1mGTkUidF/\
+         z7SrlQgXdy8ofjb7bNJJylDOocrCo8KLzZwo=\n\
+         trusted comment: timestamp:1556193335\tfile:test\n\
+         y/rUw2y8/hOUYjZU71eHp/Wo1KZ40fGy2VJEDl34XMJM+TX48Ss/17u3IvIfbVR1FkZZSNCisQbuQY+bHwhEBg==",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("download");
+    std::fs::write(&path, b"test").unwrap();
+    let verify = |primary: &str, reserve: Option<&str>, signature: &str| {
+        verify_artifact_with_reserve(
+            &path,
+            signature,
+            primary,
+            reserve,
+            &semver::Version::new(1, 0, 0),
+            ArtifactKind::LauncherZip,
+        )
+        .unwrap_err()
+    };
+    use ArtifactError::*;
+    assert!(matches!(verify(NN_PUBKEY, None, &sig), SignatureMismatch));
+    assert!(matches!(
+        verify(NN_PUBKEY, Some(NN_PUBKEY), &sig),
+        SignatureMismatch
+    ));
+    assert!(matches!(verify("!", Some(&key), &sig), BadPublicKey));
+    assert!(matches!(verify(NN_PUBKEY, Some("!"), &sig), BadPublicKey));
+    assert!(matches!(
+        verify(NN_PUBKEY, Some(&key), "!"),
+        BadSignatureEncoding
+    ));
+    assert!(matches!(verify(&key, Some("!"), &sig), WrongFileKind(_)));
+    assert!(matches!(
+        verify(NN_PUBKEY, Some(&key), &sig),
+        WrongFileKind(_)
+    ));
+    std::fs::write(&path, b"Test").unwrap();
+    assert!(matches!(
+        verify(NN_PUBKEY, Some(&key), &sig),
+        SignatureMismatch
+    ));
+    assert!(matches!(verify(&key, Some("!"), &sig), SignatureMismatch));
+}

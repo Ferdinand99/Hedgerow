@@ -48,9 +48,10 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
+use hedgerow_core::artifact::verify_artifact_with_reserve;
 use hedgerow_core::{
-    check_offer, parse_latest, select_asset, signed_file_name_hint, verify_artifact, ArtifactError,
-    ArtifactKind, Offer, PlatformAsset, Target, VerifiedArtifact, MAX_LATEST_BYTES,
+    check_offer, parse_latest, select_asset, signed_file_name_hint, ArtifactError, ArtifactKind,
+    Offer, PlatformAsset, Target, VerifiedArtifact, MAX_LATEST_BYTES,
 };
 use hedgerow_platform::macos::install_bundle;
 use hedgerow_platform::windows::set_display_version_at;
@@ -83,6 +84,8 @@ pub const RELAUNCHED_ARG: &str = "--relaunched";
 /// The key the launcher's own releases are signed with, as it is committed
 /// (`crates/launcher/keys/update.pub`).
 const EMBEDDED_UPDATE_KEY: &str = include_str!("../../launcher/keys/update.pub");
+/// Disabled until a dedicated launcher reserve public key is pinned here.
+const EMBEDDED_UPDATE_RESERVE: Option<&str> = None;
 /// What stands in the key file until the real key exists.
 const PLACEHOLDER_PREFIX: &str = "REPLACE_WITH_";
 /// The longest key (base64) that is looked at.
@@ -754,7 +757,14 @@ impl Ctx {
                 offer.kind,
             );
             self.blocking(VERIFY_TIMEOUT, move || {
-                verify_artifact(&path, &signature, &key, &version, kind)
+                verify_artifact_with_reserve(
+                    &path,
+                    &signature,
+                    &key,
+                    EMBEDDED_UPDATE_RESERVE.and_then(launcher_update_key_from),
+                    &version,
+                    kind,
+                )
             })
             .await??
         };
