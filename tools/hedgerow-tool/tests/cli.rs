@@ -670,7 +670,7 @@ async fn build_validates_what_it_writes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn build_copies_illustration_and_news_unchanged() {
+async fn build_copies_illustration_and_news_newest_first() {
     let env = Env::start(release("0.3.0")).await;
     let source = env.source(|_| {});
     let mut cmd = env.build(&source);
@@ -687,24 +687,25 @@ async fn build_copies_illustration_and_news_unchanged() {
         "https://hedgerow.tools/assets/apps/nimble-newt-illustration-dark.png"
     );
     assert_eq!(c.news.len(), 2);
-    let first = &c.news[0];
-    assert_eq!(first.id, "nn-new");
-    assert_eq!(first.app_name, "Nimble Newt");
-    assert_eq!(first.app_id.as_ref().unwrap().as_str(), "nimble-newt");
-    assert_eq!(first.title.en, "Something new");
-    assert_eq!(first.title.nb, "Noe nytt");
-    assert_eq!(first.text.en, "A short line about it.");
-    assert_eq!(first.text.nb, "En kort linje om det.");
-    assert_eq!(first.published_at.to_string(), "2026-12-10T12:00:00Z");
-    let art = first.illustration.as_ref().expect("news illustration");
+    // Newest nn: the item of 11 December comes before the one of 10 December.
+    let nn = &c.news[1];
+    assert_eq!(nn.id, "nn-new");
+    assert_eq!(nn.app_name, "Nimble Newt");
+    assert_eq!(nn.app_id.as_ref().unwrap().as_str(), "nimble-newt");
+    assert_eq!(nn.title.en, "Something new");
+    assert_eq!(nn.title.nb, "Noe nytt");
+    assert_eq!(nn.text.en, "A short line about it.");
+    assert_eq!(nn.text.nb, "En kort linje om det.");
+    assert_eq!(nn.published_at.to_string(), "2026-12-10T12:00:00Z");
+    let art = nn.illustration.as_ref().expect("news illustration");
     assert!(art.light.path().ends_with("-illustration-light.png"));
     assert!(art.dark.path().ends_with("-illustration-dark.png"));
-    assert!(first.link.is_none());
-    let second = &c.news[1];
-    assert_eq!(second.app_name, "Vigilant Vole");
-    assert!(second.app_id.is_none());
+    assert!(nn.link.is_none());
+    let vv = &c.news[0];
+    assert_eq!(vv.app_name, "Vigilant Vole");
+    assert!(vv.app_id.is_none());
     assert_eq!(
-        second.link.as_ref().unwrap().as_str(),
+        vv.link.as_ref().unwrap().as_str(),
         "https://hedgerow.tools/Vigilant-Vole/"
     );
 }
@@ -794,6 +795,749 @@ async fn build_refuses_a_misspelled_field_in_a_news_item() {
             .stderr(contains("not valid"));
         assert!(!env.path("catalog.json").exists());
     }
+}
+
+// ---- news from releases --------------------------------------------------------------------
+
+const VOLE_BODY: &str = "## [0.19.0](https://github.com/Ferdinand99/Vigilant-Vole/compare/v0.18.1...v0.19.0) (2026-12-12)\n\n\n### Features\n\n* **kit:** move vole-kit and Vigilant Vole to jiff 1 ([#124](https://github.com/Ferdinand99/Vigilant-Vole/issues/124)) ([bbded34](https://github.com/Ferdinand99/Vigilant-Vole/commit/bbded341d64ef90fc858389890a6bea956dc339a))\n* the Hedgerow side menu and Ferret-style pages ([#126](https://github.com/Ferdinand99/Vigilant-Vole/issues/126)) ([3ad7695](https://github.com/Ferdinand99/Vigilant-Vole/commit/3ad7695fd43d4e8b6f83a22b0c9cdbf13943a1af))\n\n\n### Bug Fixes\n\n* **kit:** stop a stranger from holding back a user's sign-in code ([#114](https://github.com/Ferdinand99/Vigilant-Vole/issues/114))";
+const FERRET_BODY: &str = "## [0.15.0](https://github.com/Ferdinand99/Faithful-Ferret/compare/v0.14.0...v0.15.0) (2026-12-03)\n\n\n### Features\n\n* share single items between accounts ([#354](https://github.com/Ferdinand99/Faithful-Ferret/issues/354)) ([d866aef](https://github.com/Ferdinand99/Faithful-Ferret/commit/d866aef9f4859cabd84c95a5478471980e116493))";
+const FIXES_BODY: &str = "## [0.3.1](https://github.com/Ferdinand99/Keen-Kestrel/compare/v0.3.0...v0.3.1) (2026-11-02)\n\n\n### Bug Fixes\n\n* **api:** keep the order of the events ([#12](https://github.com/Ferdinand99/Keen-Kestrel/issues/12))";
+
+fn releases_path(repo: &str) -> String {
+    format!("/api.github.com/repos/Ferdinand99/{repo}/releases?per_page=30")
+}
+
+/// One release as the GitHub API lists it (more fields than the tool reads).
+fn gh_release(tag: &str, published: &str, body: &str, draft: bool, prerelease: bool) -> Value {
+    serde_json::json!({
+        "id": 1, "tag_name": tag, "name": tag, "draft": draft, "prerelease": prerelease,
+        "created_at": published, "published_at": published, "body": body,
+        "author": { "login": "someone" }, "assets": [ { "name": "x.zip", "size": 3 } ],
+    })
+}
+
+fn releases_reply(releases: Vec<Value>) -> Reply {
+    Reply::Ok(serde_json::to_vec(&releases).unwrap())
+}
+
+fn vole_releases() -> Reply {
+    releases_reply(vec![
+        gh_release("v0.20.0", "2026-12-13T09:00:00Z", "pre", false, true),
+        gh_release(
+            "vole-kit-v0.11.0",
+            "2026-12-12T14:28:49Z",
+            "kit",
+            false,
+            false,
+        ),
+        gh_release("v0.19.0", "2026-12-12T14:04:32Z", VOLE_BODY, false, false),
+        gh_release("v0.18.1", "2026-11-19T19:08:24Z", "old", false, false),
+    ])
+}
+
+fn source_entry(id: &str, name: &str, repo: &str) -> Value {
+    serde_json::json!({
+        "id": id, "app_name": name, "repo": format!("Ferdinand99/{repo}"), "tag_prefix": "v",
+        "app_id": null,
+        "illustration": {
+            "light": format!("https://hedgerow.tools/assets/apps/{id}-illustration-light.png"),
+            "dark": format!("https://hedgerow.tools/assets/apps/{id}-illustration-light.png"),
+        },
+        "link": null,
+    })
+}
+
+/// The fixture without its hand-written news, with these news sources.
+fn with_sources(v: &mut Value, sources: Vec<Value>) {
+    v.as_object_mut().unwrap().remove("news");
+    v["news_sources"] = Value::Array(sources);
+}
+
+async fn build_news(routes: Routes, tweak: impl FnOnce(&mut Value)) -> (Env, Output) {
+    let mut all = release("0.3.0");
+    all.extend(routes);
+    let env = Env::start(all).await;
+    let source = env.source(tweak);
+    let mut cmd = env.build(&source);
+    cmd.arg("--no-artifacts");
+    let out = run(cmd).await;
+    (env, out)
+}
+
+/// Like [`build_news`], with a previous catalog (a file) that has these news items.
+async fn build_news_after(
+    routes: Routes,
+    previous_news: Vec<Value>,
+    tweak: impl FnOnce(&mut Value),
+) -> (Env, Output) {
+    let mut all = release("0.3.0");
+    all.extend(routes);
+    let env = Env::start(all).await;
+    let source = env.source(tweak);
+    let previous = env.path("previous.json");
+    let text = serde_json::json!({ "schema": 1, "seq": 5, "news": previous_news });
+    std::fs::write(&previous, serde_json::to_vec(&text).unwrap()).unwrap();
+    let mut cmd = env.build(&source);
+    cmd.arg("--no-artifacts").arg("--previous").arg(&previous);
+    let out = run(cmd).await;
+    (env, out)
+}
+
+fn old_item(id: &str, published: &str) -> Value {
+    serde_json::json!({
+        "id": id, "app_name": "Vigilant Vole",
+        "title": { "en": "Vigilant Vole 0.18.1", "nb": "Vigilant Vole 0.18.1" },
+        "text": { "en": "Bug fixes and improvements.", "nb": "Feilrettinger og forbedringer." },
+        "published_at": published,
+    })
+}
+
+/// A change to a JSON value, for a table of cases.
+type Tweak = Box<dyn FnOnce(&mut Value)>;
+
+fn stderr_of(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_makes_news_from_the_latest_releases() {
+    let routes = HashMap::from([
+        (releases_path("Vigilant-Vole"), vole_releases()),
+        (
+            releases_path("Faithful-Ferret"),
+            releases_reply(vec![gh_release(
+                "v0.15.0",
+                "2026-12-03T13:47:24Z",
+                FERRET_BODY,
+                false,
+                false,
+            )]),
+        ),
+    ]);
+    let (env, out) = build_news(routes, |v| {
+        let mut ferret = source_entry("faithful-ferret", "Faithful Ferret", "Faithful-Ferret");
+        ferret["link"] = "https://hedgerow.tools/Faithful-Ferret/".into();
+        with_sources(
+            v,
+            vec![
+                source_entry("vigilant-vole", "Vigilant Vole", "Vigilant-Vole"),
+                ferret,
+            ],
+        );
+    })
+    .await;
+    out.clone().assert().success();
+    let c = env.built();
+    assert_eq!(c.news.len(), 2, "{}", stderr_of(&out));
+    // Newest first.
+    let vole = &c.news[0];
+    assert_eq!(vole.id, "vigilant-vole-0-19-0");
+    assert_eq!(vole.app_name, "Vigilant Vole");
+    assert_eq!(vole.title.en, "Vigilant Vole 0.19.0");
+    assert_eq!(vole.title.nb, "Vigilant Vole 0.19.0");
+    assert_eq!(
+        vole.text.en,
+        "The Hedgerow side menu and Ferret-style pages."
+    );
+    assert_eq!(vole.text.nb, vole.text.en);
+    assert_eq!(vole.published_at.to_string(), "2026-12-12T14:04:32Z");
+    assert!(vole.app_id.is_none() && vole.link.is_none());
+    assert!(vole.illustration.is_some());
+    let ferret = &c.news[1];
+    assert_eq!(ferret.id, "faithful-ferret-0-15-0");
+    assert_eq!(ferret.text.en, "Share single items between accounts.");
+    assert_eq!(
+        ferret.link.as_ref().unwrap().as_str(),
+        "https://hedgerow.tools/Faithful-Ferret/"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_news_without_a_feature_says_bug_fixes_in_each_language() {
+    let routes = HashMap::from([(
+        releases_path("Keen-Kestrel"),
+        releases_reply(vec![
+            gh_release("v0.3.1", "2026-11-02T10:00:00Z", FIXES_BODY, false, false),
+            gh_release("v0.3.0", "2026-11-01T10:00:00Z", "", false, false),
+        ]),
+    )]);
+    let (env, out) = build_news(routes, |v| {
+        with_sources(
+            v,
+            vec![source_entry("keen-kestrel", "Keen Kestrel", "Keen-Kestrel")],
+        );
+    })
+    .await;
+    out.assert().success();
+    let item = &env.built().news[0];
+    assert_eq!(item.text.en, "Bug fixes and improvements.");
+    assert_eq!(item.text.nb, "Feilrettinger og forbedringer.");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_news_from_a_body_with_no_sections_or_no_body() {
+    let mut no_body = gh_release("v1.0.0", "2026-11-02T10:00:00Z", "", false, false);
+    no_body["body"] = Value::Null;
+    let routes = HashMap::from([
+        (
+            releases_path("Keen-Kestrel"),
+            releases_reply(vec![gh_release(
+                "v0.3.1",
+                "2026-11-02T10:00:00Z",
+                "Just words.",
+                false,
+                false,
+            )]),
+        ),
+        (releases_path("Wise-Wren"), releases_reply(vec![no_body])),
+    ]);
+    let (env, out) = build_news(routes, |v| {
+        with_sources(
+            v,
+            vec![
+                source_entry("keen-kestrel", "Keen Kestrel", "Keen-Kestrel"),
+                source_entry("wise-wren", "Wise Wren", "Wise-Wren"),
+            ],
+        );
+    })
+    .await;
+    out.assert().success();
+    let c = env.built();
+    assert_eq!(c.news.len(), 2);
+    assert!(c
+        .news
+        .iter()
+        .all(|n| n.text.en == "Bug fixes and improvements."));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_news_override_replaces_the_text_of_that_version_only() {
+    let routes = HashMap::from([(releases_path("Vigilant-Vole"), vole_releases())]);
+    let over = |version: &str| {
+        serde_json::json!([{
+            "source": "vigilant-vole", "version": version,
+            "title": { "en": "A new menu", "nb": "En ny meny" },
+            "text": { "en": "Find your way faster.", "nb": "Finn fram raskere." },
+        }])
+    };
+    let (env, out) = build_news(routes.clone(), |v| {
+        with_sources(
+            v,
+            vec![source_entry(
+                "vigilant-vole",
+                "Vigilant Vole",
+                "Vigilant-Vole",
+            )],
+        );
+        v["news_overrides"] = over("0.19.0");
+    })
+    .await;
+    out.assert().success();
+    let item = &env.built().news[0];
+    assert_eq!(item.id, "vigilant-vole-0-19-0");
+    assert_eq!(item.title.nb, "En ny meny");
+    assert_eq!(item.text.en, "Find your way faster.");
+    assert_eq!(item.text.nb, "Finn fram raskere.");
+    // An override for another version is not used.
+    let (env, out) = build_news(routes, |v| {
+        with_sources(
+            v,
+            vec![source_entry(
+                "vigilant-vole",
+                "Vigilant Vole",
+                "Vigilant-Vole",
+            )],
+        );
+        v["news_overrides"] = over("0.18.1");
+    })
+    .await;
+    out.assert().success();
+    assert_eq!(env.built().news[0].title.en, "Vigilant Vole 0.19.0");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_stops_for_an_override_that_breaks_a_rule() {
+    let routes = HashMap::from([(releases_path("Vigilant-Vole"), vole_releases())]);
+    let (env, out) = build_news(routes, |v| {
+        with_sources(
+            v,
+            vec![source_entry(
+                "vigilant-vole",
+                "Vigilant Vole",
+                "Vigilant-Vole",
+            )],
+        );
+        v["news_overrides"] = serde_json::json!([{
+            "source": "vigilant-vole", "version": "0.19.0",
+            "title": { "en": "x".repeat(61), "nb": "ok" },
+            "text": { "en": "ok", "nb": "ok" },
+        }]);
+    })
+    .await;
+    out.assert().failure().stderr(contains("news.title.en"));
+    assert!(!env.path("catalog.json").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_leaves_out_a_source_that_cannot_be_read_and_goes_on() {
+    // Ferret: 404. Kestrel: not JSON. Wren: no matching tag (silently). Vole: fine.
+    let routes = HashMap::from([
+        (releases_path("Vigilant-Vole"), vole_releases()),
+        (
+            releases_path("Keen-Kestrel"),
+            Reply::Ok(b"<html>not json</html>".to_vec()),
+        ),
+        (
+            releases_path("Wise-Wren"),
+            releases_reply(vec![gh_release(
+                "wren-v1.0.0",
+                "2026-11-02T10:00:00Z",
+                "x",
+                false,
+                false,
+            )]),
+        ),
+    ]);
+    let (env, out) = build_news(routes, |v| {
+        with_sources(
+            v,
+            vec![
+                source_entry("faithful-ferret", "Faithful Ferret", "Faithful-Ferret"),
+                source_entry("keen-kestrel", "Keen Kestrel", "Keen-Kestrel"),
+                source_entry("wise-wren", "Wise Wren", "Wise-Wren"),
+                source_entry("vigilant-vole", "Vigilant Vole", "Vigilant-Vole"),
+            ],
+        );
+    })
+    .await;
+    out.clone()
+        .assert()
+        .success()
+        .stderr(contains("news source faithful-ferret"))
+        .stderr(contains("news source keen-kestrel"))
+        .stderr(contains("it is left out"));
+    assert!(!stderr_of(&out).contains("news source wise-wren"));
+    let c = env.built();
+    assert_eq!(c.news.len(), 1);
+    assert_eq!(c.news[0].id, "vigilant-vole-0-19-0");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_stops_for_a_news_source_that_breaks_a_rule() {
+    // Written by hand, so a mistake stops the build even when the releases could not be read.
+    let changes: Vec<Tweak> = vec![
+        Box::new(|s: &mut Value| s["app_id"] = "no-such-app".into()),
+        Box::new(|s: &mut Value| s["app_name"] = "x".repeat(41).into()),
+        Box::new(|s: &mut Value| s["app_name"] = " padded ".into()),
+        Box::new(|s: &mut Value| s["link"] = "https://example.com/".into()),
+        Box::new(|s: &mut Value| s["illustration"]["dark"] = "https://example.com/d.png".into()),
+        Box::new(|s: &mut Value| {
+            s["app_id"] = "nimble-newt".into();
+            s["link"] = "https://hedgerow.tools/Nimble-Newt/".into();
+        }),
+    ];
+    for change in changes {
+        let (env, out) = build_news(HashMap::new(), |v| {
+            let mut source = source_entry("vigilant-vole", "Vigilant Vole", "Vigilant-Vole");
+            change(&mut source);
+            with_sources(v, vec![source]);
+        })
+        .await;
+        out.assert()
+            .failure()
+            .stderr(contains("news_sources vigilant-vole"));
+        assert!(!env.path("catalog.json").exists());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_stops_for_an_override_that_breaks_a_rule_even_for_a_version_not_out_yet() {
+    let routes = HashMap::from([(releases_path("Vigilant-Vole"), vole_releases())]);
+    let (env, out) = build_news(routes, |v| {
+        with_sources(
+            v,
+            vec![source_entry(
+                "vigilant-vole",
+                "Vigilant Vole",
+                "Vigilant-Vole",
+            )],
+        );
+        v["news_overrides"] = serde_json::json!([{
+            "source": "vigilant-vole", "version": "9.9.9",
+            "title": { "en": "ok", "nb": "x".repeat(61) },
+            "text": { "en": "ok", "nb": "ok" },
+        }]);
+    })
+    .await;
+    out.assert()
+        .failure()
+        .stderr(contains("news_overrides vigilant-vole 9.9.9"))
+        .stderr(contains("news.title.nb"));
+    assert!(!env.path("catalog.json").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_stops_for_hand_written_news_that_breaks_a_rule() {
+    let item = |i: usize| {
+        serde_json::json!({
+            "id": format!("manual-{i:02}"), "app_name": "Someone",
+            "title": { "en": "t", "nb": "t" }, "text": { "en": "t", "nb": "t" },
+            "published_at": format!("2026-12-{:02}T00:00:00Z", i + 1),
+        })
+    };
+    let cases: Vec<(&str, Tweak)> = vec![
+        (
+            "13 items",
+            Box::new(move |v: &mut Value| v["news"] = Value::Array((0..13).map(item).collect())),
+        ),
+        (
+            "listed twice",
+            Box::new(move |v: &mut Value| v["news"] = Value::Array(vec![item(1), item(1)])),
+        ),
+        // The oldest item breaks a rule and would have been cut off if nothing checked it.
+        (
+            "news.title.en",
+            Box::new(move |v: &mut Value| {
+                let mut items: Vec<Value> = (1..12).map(item).collect();
+                let mut bad = item(0);
+                bad["title"]["en"] = "x".repeat(61).into();
+                items.push(bad);
+                v["news"] = Value::Array(items);
+            }),
+        ),
+    ];
+    for (needle, change) in cases {
+        let (env, out) = build_news(HashMap::new(), |v| {
+            with_sources(v, vec![]);
+            change(v);
+        })
+        .await;
+        out.assert().failure().stderr(contains(needle));
+        assert!(!env.path("catalog.json").exists(), "{needle}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_leaves_out_an_item_whose_text_comes_from_a_release_that_breaks_a_rule() {
+    // The app name is fine, but with the version the title is longer than 60 characters.
+    let name = "n".repeat(40);
+    let routes = HashMap::from([(releases_path("Vigilant-Vole"), vole_releases())]);
+    let (env, out) = build_news(routes, |v| {
+        with_sources(
+            v,
+            vec![source_entry("vigilant-vole", &name, "Vigilant-Vole")],
+        );
+    })
+    .await;
+    // "<40 characters> 0.19.0" is 47: fits. Use a version that does not.
+    out.assert().success();
+    assert_eq!(env.built().news.len(), 1);
+    let routes = HashMap::from([(
+        releases_path("Vigilant-Vole"),
+        releases_reply(vec![gh_release(
+            "v1000000000.1000000000.1000000000",
+            "2026-12-12T00:00:00Z",
+            "",
+            false,
+            false,
+        )]),
+    )]);
+    let (env, out) = build_news(routes, |v| {
+        with_sources(
+            v,
+            vec![source_entry("vigilant-vole", &name, "Vigilant-Vole")],
+        );
+    })
+    .await;
+    out.clone()
+        .assert()
+        .success()
+        .stderr(contains("breaks a rule"));
+    assert!(env.built().news.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_skips_a_reply_over_the_size_limit() {
+    let too_big = Reply::Ok(vec![b' '; (4 << 20) + 1]);
+    let routes = HashMap::from([
+        (releases_path("Faithful-Ferret"), too_big),
+        (releases_path("Vigilant-Vole"), vole_releases()),
+    ]);
+    let (env, out) = build_news(routes, |v| {
+        with_sources(
+            v,
+            vec![
+                source_entry("faithful-ferret", "Faithful Ferret", "Faithful-Ferret"),
+                source_entry("vigilant-vole", "Vigilant Vole", "Vigilant-Vole"),
+            ],
+        );
+    })
+    .await;
+    out.assert()
+        .success()
+        .stderr(contains("news source faithful-ferret"));
+    let c = env.built();
+    assert_eq!(c.news.len(), 1);
+    assert_eq!(c.news[0].id, "vigilant-vole-0-19-0");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_keeps_the_item_of_the_previous_catalog_when_the_releases_cannot_be_read() {
+    // Ferret: 404 now, an item before. Kestrel: 404 now, an item before that breaks a rule.
+    // Wren: 404 now, nothing before. Vole: readable, so the old item is not used.
+    let mut bad_old = old_item("keen-kestrel-0-3-0", "2026-11-01T00:00:00Z");
+    bad_old["title"]["en"] = "x".repeat(61).into();
+    let previous = vec![
+        old_item("faithful-ferret-0-14-0", "2026-11-01T00:00:00Z"),
+        old_item("faithful-ferret-0-13-0", "2026-10-01T00:00:00Z"),
+        // Another source whose id only starts with this one's, and one that is not a version.
+        old_item("faithful-ferret-kit-0-1-0", "2026-11-20T00:00:00Z"),
+        bad_old,
+        old_item("vigilant-vole-0-18-1", "2026-11-19T19:08:24Z"),
+    ];
+    let routes = HashMap::from([(releases_path("Vigilant-Vole"), vole_releases())]);
+    let (env, out) = build_news_after(routes, previous, |v| {
+        with_sources(
+            v,
+            vec![
+                source_entry("faithful-ferret", "Faithful Ferret", "Faithful-Ferret"),
+                source_entry("keen-kestrel", "Keen Kestrel", "Keen-Kestrel"),
+                source_entry("wise-wren", "Wise Wren", "Wise-Wren"),
+                source_entry("vigilant-vole", "Vigilant Vole", "Vigilant-Vole"),
+            ],
+        );
+    })
+    .await;
+    out.clone().assert().success().stderr(contains(
+        "the item faithful-ferret-0-14-0 of the previous catalog is kept",
+    ));
+    let ids: Vec<String> = env.built().news.iter().map(|n| n.id.clone()).collect();
+    assert_eq!(
+        ids,
+        vec!["vigilant-vole-0-19-0", "faithful-ferret-0-14-0"],
+        "{}",
+        stderr_of(&out)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_news_belongs_to_an_app_of_the_catalog_when_it_names_one() {
+    let routes = HashMap::from([(
+        releases_path("Nimble-Newt"),
+        releases_reply(vec![gh_release(
+            "v0.3.0",
+            "2026-12-01T00:00:00Z",
+            FERRET_BODY,
+            false,
+            false,
+        )]),
+    )]);
+    let (env, out) = build_news(routes, |v| {
+        let mut source = source_entry("nimble-newt", "Nimble Newt", "Nimble-Newt");
+        source["app_id"] = "nimble-newt".into();
+        with_sources(v, vec![source]);
+    })
+    .await;
+    out.assert().success();
+    assert_eq!(
+        env.built().news[0].app_id.as_ref().unwrap().as_str(),
+        "nimble-newt"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_clamps_a_release_time_in_the_future_to_the_build_time() {
+    let routes = HashMap::from([(
+        releases_path("Vigilant-Vole"),
+        releases_reply(vec![gh_release(
+            "v0.19.0",
+            "2027-06-01T00:00:00Z",
+            VOLE_BODY,
+            false,
+            false,
+        )]),
+    )]);
+    let (env, out) = build_news(routes, |v| {
+        with_sources(
+            v,
+            vec![source_entry(
+                "vigilant-vole",
+                "Vigilant Vole",
+                "Vigilant-Vole",
+            )],
+        );
+    })
+    .await;
+    out.assert().success();
+    assert_eq!(env.built().news[0].published_at.to_string(), NOW);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_news_mixes_hand_written_items_and_cuts_to_twelve() {
+    let routes = HashMap::from([(releases_path("Vigilant-Vole"), vole_releases())]);
+    let (env, out) = build_news(routes, |v| {
+        with_sources(
+            v,
+            vec![source_entry(
+                "vigilant-vole",
+                "Vigilant Vole",
+                "Vigilant-Vole",
+            )],
+        );
+        let items: Vec<Value> = (0..12)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("manual-{i:02}"), "app_name": "Someone",
+                    "title": { "en": "t", "nb": "t" }, "text": { "en": "t", "nb": "t" },
+                    "published_at": format!("2026-12-{:02}T00:00:00Z", i + 1),
+                })
+            })
+            .collect();
+        v["news"] = Value::Array(items);
+    })
+    .await;
+    out.assert().success();
+    let c = env.built();
+    assert_eq!(c.news.len(), 12);
+    // The release of 12 December 14:04 is newer than every hand-written item, and manual-11 (12 Dec 00:00) comes next.
+    assert_eq!(c.news[0].id, "vigilant-vole-0-19-0");
+    assert_eq!(c.news[1].id, "manual-11");
+    // The oldest hand-written item no longer fits.
+    assert!(c.news.iter().all(|n| n.id != "manual-00"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_keeps_a_hand_written_item_with_the_id_of_a_generated_one() {
+    let routes = HashMap::from([(releases_path("Vigilant-Vole"), vole_releases())]);
+    let (env, out) = build_news(routes, |v| {
+        with_sources(
+            v,
+            vec![source_entry(
+                "vigilant-vole",
+                "Vigilant Vole",
+                "Vigilant-Vole",
+            )],
+        );
+        v["news"] = serde_json::json!([{
+            "id": "vigilant-vole-0-19-0", "app_name": "Vigilant Vole",
+            "title": { "en": "Mine", "nb": "Min" }, "text": { "en": "By hand.", "nb": "For hånd." },
+            "published_at": "2026-12-01T00:00:00Z",
+        }]);
+    })
+    .await;
+    out.assert().success();
+    let c = env.built();
+    assert_eq!(c.news.len(), 1);
+    assert_eq!(c.news[0].title.en, "Mine");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_refuses_a_news_source_outside_the_account_of_the_apps() {
+    for repo in ["Someone/Vigilant-Vole", "Ferdinand99/../x"] {
+        let (env, out) = build_news(HashMap::new(), |v| {
+            let mut source = source_entry("vigilant-vole", "Vigilant Vole", "Vigilant-Vole");
+            source["repo"] = repo.into();
+            with_sources(v, vec![source]);
+        })
+        .await;
+        out.assert().failure().stderr(contains("repo must be"));
+        assert!(!env.path("catalog.json").exists());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_refuses_a_misspelled_field_in_a_news_source_or_override() {
+    let (_, out) = build_news(HashMap::new(), |v| {
+        let mut source = source_entry("vigilant-vole", "Vigilant Vole", "Vigilant-Vole");
+        let prefix = source
+            .as_object_mut()
+            .unwrap()
+            .remove("tag_prefix")
+            .unwrap();
+        source["tag_prefx"] = prefix;
+        with_sources(v, vec![source]);
+    })
+    .await;
+    out.assert().failure().stderr(contains("tag_prefx"));
+    let (_, out) = build_news(HashMap::new(), |v| {
+        with_sources(
+            v,
+            vec![source_entry(
+                "vigilant-vole",
+                "Vigilant Vole",
+                "Vigilant-Vole",
+            )],
+        );
+        v["news_overrides"] = serde_json::json!([{
+            "source": "vigilant-vole", "version": "0.19.0", "titel": {},
+            "title": { "en": "a", "nb": "b" }, "text": { "en": "a", "nb": "b" },
+        }]);
+    })
+    .await;
+    out.assert().failure().stderr(contains("titel"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_asks_for_the_list_of_releases_as_json_and_for_installers_as_files() {
+    // The API of GitHub answers a list of releases with 415 to the media type that a file is
+    // asked for, so the two requests must differ.
+    let routes = HashMap::from([(releases_path("Vigilant-Vole"), vole_releases())]);
+    let mut all = release("0.3.0");
+    all.extend(routes);
+    let env = Env::start(all).await;
+    let source = env.source(|v| {
+        with_sources(
+            v,
+            vec![source_entry(
+                "vigilant-vole",
+                "Vigilant Vole",
+                "Vigilant-Vole",
+            )],
+        );
+    });
+    run(env.build(&source)).await.assert().success();
+    let accept_of = |path: &str| -> Vec<Option<String>> {
+        env.server
+            .requests()
+            .into_iter()
+            .filter(|r| r.path == path)
+            .map(|r| r.header("accept").map(String::from))
+            .collect()
+    };
+    assert_eq!(
+        accept_of(&releases_path("Vigilant-Vole")),
+        vec![Some("application/vnd.github+json".to_string())]
+    );
+    let file = Some("application/octet-stream".to_string());
+    assert_eq!(accept_of(WIN_PATH), vec![file.clone()]);
+    assert_eq!(accept_of(LATEST_PATH), vec![file]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_news_sends_the_token_to_the_api_host_like_the_other_requests() {
+    let routes = HashMap::from([(releases_path("Vigilant-Vole"), vole_releases())]);
+    let mut all = release("0.3.0");
+    all.extend(routes);
+    let env = Env::start(all).await;
+    let source = env.source(|v| {
+        with_sources(
+            v,
+            vec![source_entry(
+                "vigilant-vole",
+                "Vigilant Vole",
+                "Vigilant-Vole",
+            )],
+        );
+    });
+    let mut cmd = env.build(&source);
+    cmd.arg("--no-artifacts").env("GITHUB_TOKEN", TOKEN);
+    let out = run(cmd).await;
+    out.clone().assert().success();
+    assert_eq!(
+        authorization_of(&env, &releases_path("Vigilant-Vole")),
+        vec![Some(format!("Bearer {TOKEN}"))]
+    );
+    assert!(!String::from_utf8_lossy(&out.stderr).contains(TOKEN));
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -225,6 +225,8 @@ impl LauncherModel {
                 self.progress.insert(id, ev);
             }
             Event::Done { id } => self.finish(&id),
+            // The window for self-update is Task 10b; until then the news is not used.
+            Event::SelfUpdate(_) => {}
             Event::Failed { id, err } => self.failed(id, err, cx),
             Event::ImageReady { url, path } => self.load_picture(url, path, cx),
         }

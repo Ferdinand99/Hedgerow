@@ -12,16 +12,12 @@ Releases are published on the [GitHub Releases](https://github.com/Ferdinand99/H
 
 Move Hedgerow to the Applications folder before you start it for the first time, so that it can update itself there.
 
-### Installing an unsigned build
+### The first start
 
-The first versions are not code-signed. Your system will warn you once.
+- **macOS:** the app is signed with a Developer ID certificate and notarized by Apple, so it opens without a warning.
+- **Windows:** the installer is not code-signed yet, so SmartScreen shows "Windows protected your PC" the first time. Choose **More info**, then **Run anyway**.
 
-- **Windows:** SmartScreen shows "Windows protected your PC". Choose **More info**, then **Run anyway**.
-- **macOS:** Open the disk image, drag Hedgerow to Applications, then right-click Hedgerow and choose **Open**. Or open **System Settings → Privacy & Security** and choose **Open Anyway**. If macOS says the app is "damaged", remove the quarantine flag and try again:
-
-  ```sh
-  xattr -dr com.apple.quarantine "/Applications/Hedgerow.app"
-  ```
+How the signing works, and what is checked, is in [docs/signing.md](docs/signing.md); how the launcher updates itself is in [docs/updates.md](docs/updates.md).
 
 ## Privacy
 

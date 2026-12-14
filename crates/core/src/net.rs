@@ -41,6 +41,11 @@ use url::{Host, Url};
 /// The longest signature file that is downloaded. A signature is a few hundred bytes.
 pub const MAX_SIGNATURE_BYTES: usize = 4096;
 
+/// What a request for a file asks for. api.github.com/.../releases/assets/<id>, the address that
+/// tauri-action writes in latest.json, answers with JSON about the asset unless the file itself is
+/// asked for.
+const ACCEPT_FILE: &str = "application/octet-stream";
+
 const USER_AGENT: &str = concat!("Hedgerow/", env!("CARGO_PKG_VERSION"));
 /// How long a connection may take to be made.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -351,14 +356,12 @@ impl Net {
     }
 
     /// Sends the request and checks where it ended up and what the server said.
-    async fn send(&self, url: &Url) -> Result<reqwest::Response, NetError> {
+    async fn send(&self, url: &Url, accept: &'static str) -> Result<reqwest::Response, NetError> {
         self.policy.check_url(url)?;
         let mut request = self
             .client
             .get(url.clone())
-            // api.github.com/.../releases/assets/<id>, the address that tauri-action writes in
-            // latest.json, answers with JSON about the asset unless the file itself is asked for.
-            .header(ACCEPT, HeaderValue::from_static("application/octet-stream"));
+            .header(ACCEPT, HeaderValue::from_static(accept));
         if let Some(bearer) = &self.bearer {
             // Only the address that was asked for, never a redirect target: reqwest drops the
             // header when a redirect goes to another host or port.
@@ -382,17 +385,34 @@ impl Net {
     /// Downloads a small file into memory: the catalog, `latest.json`, a signature. The whole
     /// request may take two minutes at the most, however slowly the bytes come.
     pub async fn get_small(&self, url: &Url, max_bytes: usize) -> Result<Vec<u8>, NetError> {
+        self.get_small_accepting(url, max_bytes, ACCEPT_FILE).await
+    }
+
+    /// [`Net::get_small`] for an address that answers with a document of this media type and not
+    /// with a file: the API of GitHub refuses `application/octet-stream` for a list of releases
+    /// (status 415) and wants `application/vnd.github+json`.
+    pub async fn get_small_accepting(
+        &self,
+        url: &Url,
+        max_bytes: usize,
+        accept: &'static str,
+    ) -> Result<Vec<u8>, NetError> {
         self.policy.check_url(url)?;
         tokio::time::timeout(
             self.timeouts.total_small,
-            self.get_small_inner(url, max_bytes),
+            self.get_small_inner(url, max_bytes, accept),
         )
         .await
         .map_err(|_| NetError::Timeout)?
     }
 
-    async fn get_small_inner(&self, url: &Url, max_bytes: usize) -> Result<Vec<u8>, NetError> {
-        let mut response = self.send(url).await?;
+    async fn get_small_inner(
+        &self,
+        url: &Url,
+        max_bytes: usize,
+        accept: &'static str,
+    ) -> Result<Vec<u8>, NetError> {
+        let mut response = self.send(url, accept).await?;
         if let Some(declared) = response.content_length() {
             if declared > max_bytes as u64 {
                 return Err(NetError::TooLarge);
@@ -432,7 +452,7 @@ impl Net {
         progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
     ) -> Result<u64, NetError> {
         self.policy.check_url(url)?;
-        let mut response = self.send(url).await?;
+        let mut response = self.send(url, ACCEPT_FILE).await?;
         let total = response.content_length();
         if total.is_some_and(|t| t > max_bytes) {
             return Err(NetError::TooLarge);

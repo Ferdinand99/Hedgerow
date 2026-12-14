@@ -29,6 +29,7 @@ use crate::errors::{OpError, OpErrorKind};
 use crate::fsutil::{clear_dir, ensure_private_dir};
 use crate::images::ImageCache;
 use crate::instance::InstanceLock;
+use crate::self_update::SelfUpdate;
 use crate::state::{build_state, CatalogSource, Inputs, LauncherState};
 use crate::{Command, Event, HEDGEROW_ILLUSTRATION_URL};
 
@@ -93,6 +94,8 @@ pub(crate) struct Ctx {
     pub busy: Mutex<Busy>,
     /// Set when the backend stops: running downloads end.
     pub shutdown: watch::Sender<bool>,
+    /// The update of the launcher itself.
+    pub self_update: SelfUpdate,
     /// Held for as long as the backend runs.
     _instance_lock: InstanceLock,
     #[cfg(feature = "test-support")]
@@ -163,6 +166,7 @@ impl Ctx {
             }),
             busy: Mutex::new(Busy::default()),
             shutdown: watch::channel(false).0,
+            self_update: SelfUpdate::new(deps.self_update),
             _instance_lock: deps.instance_lock,
             #[cfg(feature = "test-support")]
             url_map: deps.url_map,
@@ -615,6 +619,15 @@ impl Ctx {
                     }
                 });
             }
+            Command::CheckSelfUpdate { manual } => {
+                tokio::spawn(async move { ctx.check_self_update(manual).await });
+            }
+            Command::InstallSelfUpdate => {
+                tokio::spawn(async move { ctx.install_self_update().await });
+            }
+            Command::Relaunch => {
+                tokio::spawn(async move { ctx.relaunch_self().await });
+            }
             Command::Cancel(id) => {
                 if let Some(cancel) = self.lock_busy().cancels.get(&id) {
                     let _ = cancel.send(true);
@@ -683,6 +696,10 @@ pub(crate) async fn run(deps: AppDeps, commands: Receiver<Command>, events: Send
     {
         let ctx = ctx.clone();
         tokio::spawn(async move { ctx.refresh().await });
+    }
+    {
+        let ctx = ctx.clone();
+        tokio::spawn(async move { ctx.self_update_loop().await });
     }
     loop {
         tokio::select! {

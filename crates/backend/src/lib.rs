@@ -12,6 +12,7 @@
 //! - install, update, uninstall and open: one operation per app and one install at a time, only
 //!   from a fresh catalog, only with a file that [`hedgerow_core::verify_artifact`] has checked.
 //! - [`acquire_instance_lock`]: one launcher at a time.
+//! - [`self_update`]: the launcher replacing itself, with its own key and its own `latest.json`.
 //!
 //! The backend can not be started without the instance lock ([`AppDeps::instance_lock`]): it
 //! cleans up downloads and unfinished installs when it starts, which is only right while no other
@@ -30,6 +31,7 @@ mod fsutil;
 mod images;
 mod instance;
 mod ops;
+mod self_update;
 mod state;
 
 pub use catalog_store::CatalogStore;
@@ -38,8 +40,16 @@ pub use deps::UrlMap;
 pub use deps::{default_data_dir, AppDeps};
 pub use errors::{OpError, OpErrorKind};
 pub use images::{is_acceptable_png, png_size, ImageCache, MAX_IMAGE_BYTES, MAX_IMAGE_SIDE};
-pub use instance::{acquire_instance_lock, InstanceLock};
+pub use instance::{acquire_instance_lock, acquire_instance_lock_waiting, InstanceLock};
 pub use ops::is_homepage_url;
+#[doc(hidden)]
+pub use self_update::enabled_for as self_update_enabled_for;
+pub use self_update::{
+    classify_location, cleanup_old, extract_launcher_zip, launcher_update_key,
+    launcher_update_key_from, windows_swap, InstallLocation, SelfUpdateDeps, SelfUpdateState,
+    LAUNCHER_APP_NAME, LAUNCHER_BUNDLE_ID, LAUNCHER_DISPLAY_KEY, LAUNCHER_LATEST_URL,
+    LAUNCHER_ZIP_FILES, RELAUNCHED_ARG,
+};
 
 /// The drawing of the hedge that the launcher shows in the news banner when the catalog has no
 /// news. It is on the catalog host, so the image cache fetches it like any other picture.
@@ -70,6 +80,19 @@ pub enum Command {
     /// Stop the download of the app that is running. Once the file is downloaded and being
     /// checked or installed, it can no longer be stopped.
     Cancel(AppId),
+    /// Ask whether a newer launcher is published. `manual` is true when the user asked (a menu
+    /// item): then the answer is always shown (`Checking`, then `UpToDate`, `Available` or
+    /// `Failed`); a check the program makes on its own is quiet unless there is something to offer
+    /// or a signature is wrong.
+    CheckSelfUpdate {
+        manual: bool,
+    },
+    /// Download, verify and put in place the newer launcher that `SelfUpdateState::Available`
+    /// announced. The program keeps running; the state ends in `Ready`.
+    InstallSelfUpdate,
+    /// Start the new launcher (after `SelfUpdateState::Ready`). The state becomes `Relaunching`,
+    /// and then the window should close and the process end.
+    Relaunch,
 }
 
 /// How far an install has come.
@@ -103,6 +126,9 @@ pub enum Event {
         url: Url,
         path: PathBuf,
     },
+    /// How the update of the launcher itself stands. Not about an app, so it never comes as
+    /// `Failed`.
+    SelfUpdate(SelfUpdateState),
 }
 
 /// The two ends of the channels to the backend.

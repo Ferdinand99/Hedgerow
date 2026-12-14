@@ -210,6 +210,7 @@ async fn offline_start_uses_cache() {
         launcher_version: ver("1.0.0"),
         target: Some(hedgerow_core::Target::WindowsX64),
         instance_lock: hedgerow_backend::acquire_instance_lock(&data).unwrap(),
+        self_update: hedgerow_backend::SelfUpdateDeps::disabled(),
         // The addresses lead to a port where nobody listens.
         url_map: Some(url_map(port)),
     };

@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use hedgerow_backend::{
     acquire_instance_lock, spawn_backend, AppDeps, BackendHandle, Command, Event, LauncherState,
-    OpError, OpErrorKind, UrlMap,
+    OpError, OpErrorKind, SelfUpdateDeps, UrlMap,
 };
 use hedgerow_catalog::{generate_keypair, sign, AppId, TrustedKeys};
 use hedgerow_core::{
@@ -527,6 +527,7 @@ impl World {
             launcher_version: ver(options.launcher),
             target: options.target,
             instance_lock,
+            self_update: SelfUpdateDeps::disabled(),
             url_map: Some(url_map(port)),
         };
         let handle = spawn_backend(deps);
