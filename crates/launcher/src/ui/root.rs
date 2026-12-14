@@ -8,8 +8,8 @@
 use std::time::Duration;
 
 use gpui::{
-    div, point, prelude::*, px, Context, Entity, FocusHandle, FontWeight, KeyDownEvent, Pixels,
-    Point, ScrollHandle, Subscription, Window,
+    div, point, prelude::*, px, Context, Entity, FocusHandle, FontWeight, Pixels, Point,
+    ScrollHandle, Subscription, Window,
 };
 use hedgerow_backend::{BackendHandle, Command, OpError};
 use hedgerow_catalog::AppId;
@@ -92,7 +92,9 @@ pub struct RootView {
     /// Where the page of an app goes back to.
     pub(crate) back_to: Page,
     pub(crate) view_mode: ViewMode,
-    pub(crate) query: String,
+    pub(crate) query: hedgerow_ui_model::search::Search,
+    pub(crate) search_layout: Option<super::search::Layout>,
+    pub(crate) selecting: bool,
     pub(crate) menu: Option<OpenMenu>,
     pub(crate) carousel: Carousel,
     pub(crate) focus: FocusHandle,
@@ -151,6 +153,11 @@ impl RootView {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let search_focus = cx.focus_handle().tab_stop(true);
+        let blur = cx.on_blur(&search_focus, window, |this, _, cx| {
+            this.query.unmark();
+            this.selecting = false;
+            cx.notify();
+        });
         let news_focus = cx.focus_handle();
         let view = RootView {
             locale,
@@ -161,7 +168,9 @@ impl RootView {
             page: Page::Home,
             back_to: Page::AllApps,
             view_mode: ViewMode::Grid,
-            query: String::new(),
+            query: Default::default(),
+            search_layout: None,
+            selecting: false,
             menu: None,
             carousel: Carousel {
                 index: 0,
@@ -177,7 +186,7 @@ impl RootView {
             quit_sent: false,
             notes_scroll: ScrollHandle::new(),
             menu_busy: false,
-            _subscriptions: vec![appearance, observed, activation],
+            _subscriptions: vec![appearance, observed, activation, blur],
         };
         view.start_carousel(cx);
         view
@@ -339,9 +348,13 @@ impl RootView {
             self.close_sheet(cx);
         } else if self.menu.take().is_some() {
             cx.notify();
-        } else if !self.query.is_empty() {
-            self.query.clear();
-            cx.notify();
+        } else if self.query.marked().is_some() {
+            // Escape during composition cancels the preedit, preserving the rest of the query.
+            self.query.replace(None, "", false, None);
+            self.search_changed(window, cx);
+        } else if !self.query.text().is_empty() {
+            self.query = Default::default();
+            self.search_changed(window, cx);
         } else {
             window.focus(&self.focus, cx);
         }
@@ -374,27 +387,6 @@ impl RootView {
             self.page = Page::Home;
         }
         window.focus(&self.search_focus, cx);
-        cx.notify();
-    }
-
-    // ---- the search field ---------------------------------------------------------------
-
-    /// Typing into the search field. gpui has no text field, so this takes the keys itself:
-    /// letters are added, Backspace takes one away. (No input method; version 1.)
-    pub(crate) fn on_search_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        let key = &event.keystroke;
-        if key.modifiers.control || key.modifiers.platform || key.modifiers.alt {
-            return;
-        }
-        match key.key.as_str() {
-            "backspace" => {
-                self.query.pop();
-            }
-            _ => match &key.key_char {
-                Some(text) if !text.chars().any(char::is_control) => self.query.push_str(text),
-                _ => return,
-            },
-        }
         cx.notify();
     }
 

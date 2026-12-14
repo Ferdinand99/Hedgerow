@@ -522,24 +522,50 @@ fn typing_filters_the_apps(cx: &mut TestAppContext) {
     h.push(Event::State(state()));
     h.root(|v, cx| v.go(Page::AllApps, cx));
     h.draw();
-    h.root(|v, _| v.query.clear());
-    let key = |text: &'static str| gpui::KeyDownEvent {
-        keystroke: gpui::Keystroke::parse(text).unwrap(),
-        is_held: false,
-        prefer_character_input: false,
-    };
-    h.root(|v, cx| {
-        let mut ev = key("n");
-        ev.keystroke.key_char = Some("n".into());
-        v.on_search_key(&ev, cx);
-        let mut ev = key("o");
-        ev.keystroke.key_char = Some("o".into());
-        v.on_search_key(&ev, cx);
-    });
-    assert_eq!(h.root(|v, _| v.query.clone()), "no");
+    h.cx.dispatch_action(actions::FocusSearch);
     h.draw();
-    h.root(|v, cx| v.on_search_key(&key("backspace"), cx));
-    assert_eq!(h.root(|v, _| v.query.clone()), "n");
+    h.cx.simulate_keystrokes("n e w t");
+    assert_eq!(h.root(|v, cx| v.visible_apps(cx)), [id("nimble-newt")]);
+    h.cx.simulate_keystrokes("left shift-left backspace");
+    assert_eq!(h.root(|v, _| v.query.text().to_owned()), "net");
+    let (cut, paste) = if cfg!(target_os = "macos") {
+        ("cmd-a cmd-x", "cmd-v")
+    } else {
+        ("ctrl-a ctrl-x", "ctrl-v")
+    };
+    h.cx.simulate_keystrokes(cut);
+    assert!(h.root(|v, _| v.query.text().is_empty()));
+    h.cx.simulate_keystrokes(paste);
+    assert_eq!(h.root(|v, _| v.query.text().to_owned()), "net");
+    h.cx.simulate_keystrokes("escape");
+    assert_eq!(h.root(|v, cx| v.visible_apps(cx).len()), 2);
+}
+
+#[gpui::test]
+fn search_composition_uses_platform_offsets(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler;
+    let mut h = Harness::new(cx, Locale::Nb);
+    h.push(Event::State(state()));
+    h.cx.dispatch_action(actions::FocusSearch);
+    h.draw();
+    let root = h.root.clone();
+    h.cx.update(|window, cx| {
+        root.update(cx, |v, cx| {
+            v.replace_text_in_range(None, "🦔", window, cx);
+            v.replace_and_mark_text_in_range(None, "に", Some(0..1), window, cx);
+            assert_eq!(v.marked_text_range(window, cx), Some(2..3));
+            assert_eq!(
+                v.selected_text_range(false, window, cx).unwrap().range,
+                2..3
+            );
+            v.replace_text_in_range(None, "日本", window, cx);
+            assert_eq!(v.query.text(), "🦔日本");
+            assert_eq!(v.marked_text_range(window, cx), None);
+        })
+    });
+    h.draw();
+    h.cx.simulate_keystrokes("home delete");
+    assert_eq!(h.root(|v, _| v.query.text().to_owned()), "日本");
 }
 
 #[gpui::test]
