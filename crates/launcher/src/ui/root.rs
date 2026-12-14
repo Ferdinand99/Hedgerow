@@ -137,6 +137,17 @@ impl RootView {
                 this.quit_sent = true;
                 cx.quit();
             }
+            if let Some(menu) = &this.menu {
+                if model.read(cx).card(&menu.id).is_none() {
+                    this.menu = None;
+                    // The detail button is gone. Let overlay closing focus the window instead.
+                    if let Some(overlay) = &mut this.overlay {
+                        if matches!(overlay.kind, OverlayKind::Menu(_)) {
+                            overlay.restore = None;
+                        }
+                    }
+                }
+            }
             let busy = model.read(cx).self_update.is_busy();
             if busy != this.menu_busy {
                 this.menu_busy = busy;

@@ -696,6 +696,49 @@ fn multi_click_keeps_its_unit_until_dragged_past_it(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn removing_the_app_closes_its_detail_menu_and_frees_search(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    let app = id("patient-partridge");
+    h.root(|v, cx| v.on_open_detail(&app, cx));
+    h.draw();
+    let trigger = h.root(|v, _| v.detail_menu_focus.clone());
+    h.cx.update(|window, cx| window.focus(&trigger, cx));
+    h.root(|v, cx| {
+        v.menu = Some(super::root::OpenMenu {
+            id: app.clone(),
+            at: gpui::point(gpui::px(500.), gpui::px(400.)),
+        });
+        cx.notify();
+    });
+    h.draw();
+    h.cx.run_until_parked();
+    h.push(Event::State(state()));
+    h.draw();
+    assert_eq!(focused_overlay_button(&mut h), Some(0));
+
+    let mut changed = state();
+    changed.apps.retain(|card| card.entry.id != app);
+    h.push(Event::State(changed));
+    h.draw();
+    h.cx.run_until_parked();
+    h.cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-k"
+    } else {
+        "ctrl-k"
+    });
+    h.draw();
+    let search = h.root(|v, _| v.search_focus.clone());
+    assert!(h.cx.update(|window, _| search.is_focused(window)));
+
+    h.push(Event::State(state()));
+    h.draw();
+    h.cx.run_until_parked();
+    h.root(|v, _| assert!(v.menu.is_none() && v.overlay.is_none()));
+    assert!(h.cx.update(|window, _| search.is_focused(window)));
+}
+
+#[gpui::test]
 fn search_shortcut_respects_menus_and_sheets(cx: &mut TestAppContext) {
     let mut h = Harness::new(cx, Locale::En);
     h.push(Event::State(state()));
