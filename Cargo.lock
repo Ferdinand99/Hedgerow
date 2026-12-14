@@ -2449,7 +2449,7 @@ dependencies = [
 name = "hedgerow-catalog"
 version = "0.1.1"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "hedgerow-catalog",
  "jiff 1.1.1",
  "minisign",
@@ -2464,7 +2464,7 @@ dependencies = [
 name = "hedgerow-core"
 version = "0.1.1"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "flate2",
  "hedgerow-catalog",
  "hedgerow-core",
@@ -2508,7 +2508,7 @@ name = "hedgerow-tool"
 version = "0.1.1"
 dependencies = [
  "assert_cmd",
- "base64 0.22.1",
+ "base64 0.23.1",
  "clap",
  "hedgerow-catalog",
  "hedgerow-core",

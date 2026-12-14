@@ -13,7 +13,7 @@ description = "Builds, signs and verifies the Hedgerow catalog and the release f
 test-support = ["hedgerow-core/test-support"]
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 clap = { version = "4", features = ["derive"] }
 hedgerow-catalog = { path = "../../crates/catalog", features = ["sign"] }
 hedgerow-core = { path = "../../crates/core" }

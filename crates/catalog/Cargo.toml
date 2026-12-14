@@ -12,7 +12,7 @@ description = "The signed catalog of the Hedgerow apps: format, validation and s
 sign = ["dep:minisign"]
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 jiff = { version = "1", features = ["serde"] }
 minisign = { version = "0.11", optional = true }
 minisign-verify = "0.2.5"
