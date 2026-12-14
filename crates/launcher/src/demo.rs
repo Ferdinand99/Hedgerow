@@ -10,6 +10,11 @@
 //! - `uninstall`: the question before an app is removed
 //! - `error`: a message after a failed install
 //! - `startfail`: the backend could not be started (the banner with Try again)
+//! - `update`: a new version of Hedgerow is on offer (the pill in the side menu); `update-notes`
+//!   has the release notes open, `update-downloading` and `update-ready` are the next steps,
+//!   `update-failed` a download that failed, `update-move` a program that can not replace itself
+//!   where it is, and `update-uptodate` the answer to "Check for updates" (best on the settings
+//!   page). In the demo the buttons walk through the steps, and "Restart" closes the window.
 //!
 //! `HEDGEROW_DEMO_PAGE` (`home`, `apps`, `updates`, `settings`, `app:<id>`) and
 //! `HEDGEROW_DEMO_VIEW` (`grid`, `list`) choose what is shown. Debug builds only; the program
@@ -20,13 +25,20 @@ use std::time::Duration;
 
 use hedgerow_backend::{
     AppCard, BackendHandle, CatalogInfo, CatalogSource, Command, Event, LauncherState, OpError,
-    OpErrorKind, OpEvent, HEDGEROW_ILLUSTRATION_URL,
+    OpErrorKind, OpEvent, SelfUpdateState, HEDGEROW_ILLUSTRATION_URL,
 };
 use hedgerow_catalog::{AppEntry, Freshness, NewsItem};
 use hedgerow_core::{app_view, InstallKind, Installation, Managed, Offer, Target};
 use semver::Version;
 use serde_json::json;
 use url::Url;
+
+/// The release notes of the update that the demo offers (also what the sheet of `update-notes`
+/// shows).
+pub const SELF_NOTES: &str = "New in this version\n\n- The side menu shows when a new version of Hedgerow is out.\n- Updates are checked against the signature of the release before anything is replaced.\n- Release notes can be read before updating.\n\nFixed\n\n- The window no longer flickers when the catalog is fetched again.";
+
+/// The version that the demo offers.
+const SELF_VERSION: &str = "1.2.0";
 
 /// What the demo asks of the window besides the backend.
 pub struct DemoRequest {
@@ -531,6 +543,30 @@ fn state(scenario: &str) -> LauncherState {
     }
 }
 
+/// What the backend says about the update of Hedgerow in a scenario of the demo.
+fn self_update_events(scenario: &str) -> Vec<SelfUpdateState> {
+    let available = SelfUpdateState::Available {
+        version: version(SELF_VERSION),
+        notes: SELF_NOTES.to_string(),
+    };
+    let downloading = SelfUpdateState::Downloading {
+        received: 18 * 1024 * 1024,
+        total: Some(29 * 1024 * 1024),
+    };
+    match scenario {
+        "update-downloading" => vec![available, downloading],
+        "update-ready" => vec![available, downloading, SelfUpdateState::Ready],
+        "update-failed" => vec![
+            available,
+            downloading,
+            SelfUpdateState::Failed(OpErrorKind::Offline),
+        ],
+        "update-move" => vec![available, SelfUpdateState::Failed(OpErrorKind::NotWritable)],
+        "update-uptodate" => vec![SelfUpdateState::UpToDate],
+        _ => vec![available],
+    }
+}
+
 /// What the scenario `startfail` says went wrong.
 pub fn start_failure() -> OpError {
     OpError::new(OpErrorKind::PermissionDenied, "demo")
@@ -572,11 +608,41 @@ pub fn start(scenario: &str) -> BackendHandle {
                         err: OpError::new(OpErrorKind::SignatureInvalid, "demo"),
                     });
                 }
+                other if other.starts_with("update") => {
+                    for event in self_update_events(other) {
+                        let _ = event_tx.try_send(Event::SelfUpdate(event));
+                    }
+                }
                 _ => {}
             }
             // The commands of the window: an install walks through its steps, nothing else
             // changes the demo.
             while let Ok(command) = command_rx.recv_blocking() {
+                match &command {
+                    Command::CheckSelfUpdate { .. } => {
+                        let _ = event_tx.try_send(Event::SelfUpdate(SelfUpdateState::Checking));
+                        std::thread::sleep(Duration::from_millis(1200));
+                        let _ = event_tx.try_send(Event::SelfUpdate(SelfUpdateState::UpToDate));
+                    }
+                    Command::InstallSelfUpdate => {
+                        for step in 1..=10u64 {
+                            let _ = event_tx.try_send(Event::SelfUpdate(
+                                SelfUpdateState::Downloading {
+                                    received: step * 3 * 1024 * 1024,
+                                    total: Some(30 * 1024 * 1024),
+                                },
+                            ));
+                            std::thread::sleep(Duration::from_millis(300));
+                        }
+                        let _ = event_tx.try_send(Event::SelfUpdate(SelfUpdateState::Installing));
+                        std::thread::sleep(Duration::from_millis(800));
+                        let _ = event_tx.try_send(Event::SelfUpdate(SelfUpdateState::Ready));
+                    }
+                    Command::Relaunch => {
+                        let _ = event_tx.try_send(Event::SelfUpdate(SelfUpdateState::Relaunching));
+                    }
+                    _ => {}
+                }
                 if let Command::Install(id) = command {
                     for step in 1..=10u64 {
                         let _ = event_tx.try_send(Event::Progress {

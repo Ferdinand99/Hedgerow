@@ -174,6 +174,7 @@ impl RootView {
         }
         nav = nav.child(list);
 
+        let self_update = self.render_self_update_pill(cx);
         let (status_kind, status_text) = status;
         let (status_icon, status_color) = match status_kind {
             SidebarStatus::Verified | SidebarStatus::VerifiedOffline => {
@@ -187,6 +188,7 @@ impl RootView {
                 .flex()
                 .flex_col()
                 .gap(px(12.0))
+                .children(self_update)
                 .child(
                     div()
                         .h(px(46.0))

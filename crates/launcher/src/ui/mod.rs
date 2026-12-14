@@ -7,6 +7,7 @@ pub mod catalog_list;
 pub mod components;
 pub mod news;
 pub mod root;
+pub mod self_update;
 pub mod settings;
 pub mod sheet;
 pub mod sidebar;
@@ -34,6 +35,7 @@ pub fn demo_setup(
         None => None,
     };
     let uninstall = scenario == "uninstall";
+    let notes = scenario == "update-notes";
     let _ = handle.update(cx, |root, _window, cx| {
         if let Some(page) = page {
             root.page = page;
@@ -45,6 +47,15 @@ pub fn demo_setup(
             if let Ok(id) = AppId::new("nimble-newt") {
                 root.on_uninstall_requested(&id, cx);
             }
+        }
+        if notes {
+            root.model.update(cx, |model, cx| {
+                model.sheet = Some(crate::model::Sheet::SelfUpdateNotes {
+                    version: "1.2.0".to_string(),
+                    notes: crate::demo::SELF_NOTES.to_string(),
+                });
+                cx.notify();
+            });
         }
         cx.notify();
     });

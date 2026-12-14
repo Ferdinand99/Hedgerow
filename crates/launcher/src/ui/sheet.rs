@@ -5,7 +5,7 @@ use gpui::{
     anchored, deferred, div, prelude::*, px, Anchor, AnyElement, Context, Div, FocusHandle,
     FontWeight, IntoElement, Role, Stateful, Window,
 };
-use hedgerow_ui_model::{card_model_for, t, tf, Activity, CardModel};
+use hedgerow_ui_model::{card_model_for, notes_lines, notes_title, t, tf, Activity, CardModel};
 
 use super::app_card::menu_panel;
 use super::components::{button, ButtonKind};
@@ -21,9 +21,14 @@ impl RootView {
     ) -> Vec<AnyElement> {
         let menu_card = self.menu_card(cx);
         let sheet_open = self.model.read(cx).sheet.is_some();
+        // The release notes are a third stop of the keyboard (they scroll).
+        let sheet_stops = match self.model.read(cx).sheet {
+            Some(Sheet::SelfUpdateNotes { .. }) => 3,
+            _ => 2,
+        };
         // Whatever is on top has the keyboard: a sheet before a menu.
         let want = if sheet_open {
-            Some((OverlayKind::Sheet, 2))
+            Some((OverlayKind::Sheet, sheet_stops))
         } else {
             menu_card
                 .as_ref()
@@ -194,6 +199,8 @@ impl RootView {
             None => button,
         };
 
+        // What a sheet has between its text and its buttons: the release notes, which scroll.
+        let mut body: Option<AnyElement> = None;
         let (title, text, buttons): (String, String, Vec<AnyElement>) = match sheet {
             Sheet::CloseApp { id, name, retry } => {
                 let name = name_of(&id, &name, cx);
@@ -255,6 +262,68 @@ impl RootView {
                     ],
                 )
             }
+            Sheet::SelfUpdateNotes { version, notes } => {
+                let close = button(
+                    "sheet-close",
+                    t(locale, "common.close"),
+                    ButtonKind::Plain,
+                    true,
+                    40.0,
+                    &th,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.close_sheet(cx)));
+                let update = button(
+                    "sheet-self-install",
+                    t(locale, "selfupdate.install"),
+                    ButtonKind::Primary,
+                    true,
+                    40.0,
+                    &th,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.on_self_install(cx)));
+                // Plain text, line by line: nothing in the notes is read as markup.
+                let lines = notes_lines(&notes, locale).into_iter().map(|line| {
+                    if line.is_empty() {
+                        div().h(px(8.0)).into_any_element()
+                    } else {
+                        div().w_full().child(line).into_any_element()
+                    }
+                });
+                let ring = th.brand;
+                let notes_stop = handles.get(2).cloned();
+                body = Some(
+                    div()
+                        .id("sheet-notes")
+                        .role(Role::Document)
+                        .aria_label(t(locale, "selfupdate.notes_link"))
+                        .when_some(notes_stop, |d, handle| d.track_focus(&handle))
+                        .on_key_down(cx.listener(|this, event, _, cx| this.on_notes_key(event, cx)))
+                        .track_scroll(&self.notes_scroll)
+                        .max_h(px(300.0))
+                        .p(px(4.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(gpui::rgba(0x00000000))
+                        .focus_visible(move |s| s.border_color(ring))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .text_size(px(13.5))
+                        .line_height(px(20.0))
+                        .text_color(th.text_secondary)
+                        .children(lines)
+                        .into_any_element(),
+                );
+                (
+                    notes_title(&version, locale),
+                    String::new(),
+                    vec![
+                        track(close, &safe).into_any_element(),
+                        track(update, &other).into_any_element(),
+                    ],
+                )
+            }
         };
 
         Some(
@@ -296,13 +365,16 @@ impl RootView {
                                     .font_weight(FontWeight::BOLD)
                                     .child(title),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(14.0))
-                                    .line_height(px(21.0))
-                                    .text_color(th.text_secondary)
-                                    .child(text),
-                            )
+                            .when(!text.is_empty(), |sheet| {
+                                sheet.child(
+                                    div()
+                                        .text_size(px(14.0))
+                                        .line_height(px(21.0))
+                                        .text_color(th.text_secondary)
+                                        .child(text.clone()),
+                                )
+                            })
+                            .children(body)
                             .child(
                                 div()
                                     .mt(px(14.0))

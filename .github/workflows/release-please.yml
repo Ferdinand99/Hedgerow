@@ -3,21 +3,36 @@
 # `publish` job, after everything is attached and checked:
 #
 #   release-please  -> the release PR, and the draft when the PR is merged
-#   preflight       -> the keys and secrets are in place, the update key belongs to the key in the
-#                      launcher, the versions agree (nothing is built if not); builds hedgerow-tool
-#   build           -> the installers (NSIS, dmg) and the files the launcher updates itself with
-#                      (a zip for Windows, the signed and notarized .app.tar.gz for macOS)
-#   sign            -> signs the two update files with the launcher update key, writes latest.json
+#   lockfile        -> refreshes Cargo.lock on the release PR (compiles nothing)
+#   preflight       -> the keys and secrets are in place (it is only told whether a secret is set,
+#                      never its value), the versions agree; builds hedgerow-tool
+#   keycheck        -> the update key belongs to the key in the launcher (the update key; compiles
+#                      nothing; runs the tool that preflight built, after checking its hash)
+#   build-windows   -> the NSIS installer and the zip the launcher updates itself with (no secret,
+#                      read-only token)
+#   build-macos     -> the universal app, NOT signed (no secret, read-only token)
+#   macos-sign      -> signs, notarizes and staples the app, makes the dmg (signed, notarized,
+#                      stapled) and the .app.tar.gz the launcher updates itself with (the Apple
+#                      secrets; compiles nothing; read-only token)
+#   sign            -> signs the two update files with the launcher update key, writes latest.json,
+#                      and attaches the installers, the update files and latest.json to the draft
+#                      (the update key and the write token; compiles nothing)
 #   publish         -> checks everything once more, from the draft as it is, and publishes it
 #
 # Everything runs in this workflow because tags/releases created with GITHUB_TOKEN do not trigger
 # other workflows. The release is described in docs/updates.md and docs/signing.md.
 #
-# Who sees what. Compiling (cargo, build scripts of the dependencies) happens in steps with no secret
-# and no token. The Apple secrets are only in the step that signs and notarizes, the update key is
-# only in the steps that sign with it (in `preflight` to check it, in `sign` to use it), and the
-# token with write access is only in the steps that call GitHub. `sign` compiles nothing and has no
-# build cache: it uses the tool that `preflight` built, whose hash it checks.
+# Who sees what. The jobs that compile (`preflight`, `build-windows`, `build-macos`; the program, the
+# dependencies and their build scripts) have no secret and a read-only token: a step-level secret
+# would not be safe from a build script that ran earlier in the same job. The jobs that have a
+# secret compile nothing and have no build cache: `keycheck` and `sign` have the update key and run
+# only the tool that `preflight` built, `macos-sign` has the Apple secrets and runs only Apple's tools
+# and the scripts of this repository. The token that writes (`release-please`, `lockfile`, `sign`,
+# `publish`) is only in jobs that compile nothing. What a job takes over from a job that compiled is data: it is checked
+# against a hash that comes as an output of the job that made it (not from the artifact itself),
+# and a file that is signed or published is looked at again before that. What is left: the crates
+# that are linked into `hedgerow-tool` run in `keycheck` and `sign` with the update key in the
+# environment, so the dependencies of the tool (which should stay few) can see it.
 #
 # A dry run (Run workflow, on main) does all of this on the code of main, with the version
 # 0.0.0-dryrun, and uploads nothing: no draft, no tag, no release.
@@ -29,7 +44,8 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: release
+  # A dry run has a group of its own, so that it never cancels a release that is waiting.
+  group: ${{ github.event_name == 'workflow_dispatch' && 'release-dry-run' || 'release' }}
   cancel-in-progress: false
 
 permissions: {}
@@ -130,21 +146,22 @@ jobs:
           fi
       - name: Check the keys and the secrets
         env:
-          # Indirection, so that the shell can test whether a secret is set without it being a
-          # variable under its real name. Only the names are tested; the values are never printed.
-          IN_HEDGEROW_UPDATE_KEY: ${{ secrets.HEDGEROW_UPDATE_KEY }}
-          IN_HEDGEROW_UPDATE_KEY_PASSWORD: ${{ secrets.HEDGEROW_UPDATE_KEY_PASSWORD }}
-          IN_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          IN_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          IN_APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          IN_APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-          IN_APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
-          IN_APPLE_API_KEY_CONTENT: ${{ secrets.APPLE_API_KEY_CONTENT }}
+          # Only whether a secret is set ("true" or "false") reaches this step, never its value: the
+          # expressions are evaluated by the runner. The Apple secrets themselves are only in the
+          # job `macos-sign`.
+          IN_HEDGEROW_UPDATE_KEY: ${{ secrets.HEDGEROW_UPDATE_KEY != '' }}
+          IN_HEDGEROW_UPDATE_KEY_PASSWORD: ${{ secrets.HEDGEROW_UPDATE_KEY_PASSWORD != '' }}
+          IN_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE != '' }}
+          IN_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD != '' }}
+          IN_APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY != '' }}
+          IN_APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER != '' }}
+          IN_APPLE_API_KEY: ${{ secrets.APPLE_API_KEY != '' }}
+          IN_APPLE_API_KEY_CONTENT: ${{ secrets.APPLE_API_KEY_CONTENT != '' }}
         run: |
           fail=0
           # The key that signs the update files of the launcher.
           for v in IN_HEDGEROW_UPDATE_KEY IN_HEDGEROW_UPDATE_KEY_PASSWORD; do
-            if [ -z "${!v}" ]; then
+            if [ "${!v}" != "true" ]; then
               echo "::error title=Missing secret::${v#IN_} is empty. Add it as a repository secret; see docs/updates.md."
               fail=1
             fi
@@ -153,7 +170,7 @@ jobs:
           # without the Apple secrets is stopped here and not built unsigned.
           for v in IN_APPLE_CERTIFICATE IN_APPLE_CERTIFICATE_PASSWORD IN_APPLE_SIGNING_IDENTITY \
                    IN_APPLE_API_ISSUER IN_APPLE_API_KEY IN_APPLE_API_KEY_CONTENT; do
-            if [ -z "${!v}" ]; then
+            if [ "${!v}" != "true" ]; then
               echo "::error title=Missing secret::${v#IN_} is empty. The macOS app is signed and notarized; see docs/signing.md."
               fail=1
             fi
@@ -191,6 +208,37 @@ jobs:
       # no build cache, and the jobs that use it check its hash.
       - name: Build hedgerow-tool
         run: cargo build --release --locked -p hedgerow-tool
+      - name: Hash of the tool
+        id: tool
+        run: scripts/sha256-output.sh sha256 target/release/hedgerow-tool
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: hedgerow-tool
+          path: target/release/hedgerow-tool
+          if-no-files-found: error
+          retention-days: 1
+
+  # The update key belongs to the public key that is built into the launcher. Compiles nothing: it
+  # runs the tool that `preflight` built, after checking the hash that `preflight` gave. The builds
+  # wait for it, so a wrong key stops the release before anything is built.
+  keycheck:
+    name: Check the update key
+    needs: [release-please, preflight]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: hedgerow-tool
+          path: tool
+      - name: The tool is the one that was built
+        env:
+          TOOL_SHA256: ${{ needs.preflight.outputs.tool_sha256 }}
+        run: |
+          scripts/check-hash.sh "$TOOL_SHA256" tool/hedgerow-tool
+          chmod +x tool/hedgerow-tool
       - name: The update key belongs to the key that is built into the launcher
         env:
           HEDGEROW_UPDATE_KEY: ${{ secrets.HEDGEROW_UPDATE_KEY }}
@@ -204,36 +252,22 @@ jobs:
           trap 'rm -rf "$dir"' EXIT
           file="$dir/Hedgerow_0.0.0-keycheck_windows_x86_64.zip"
           head -c 4096 /dev/urandom > "$file"
-          target/release/hedgerow-tool sign-file --in "$file" --version 0.0.0-keycheck --key-env HEDGEROW_UPDATE_KEY
-          target/release/hedgerow-tool verify-file --in "$file" --sig "$file.sig" --version 0.0.0-keycheck \
+          tool/hedgerow-tool sign-file --in "$file" --version 0.0.0-keycheck --key-env HEDGEROW_UPDATE_KEY
+          tool/hedgerow-tool verify-file --in "$file" --sig "$file.sig" --version 0.0.0-keycheck \
             --kind launcher-zip --launcher-embedded
-      - name: Hash of the tool
-        id: tool
-        run: echo "sha256=$(sha256sum target/release/hedgerow-tool | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: hedgerow-tool
-          path: target/release/hedgerow-tool
-          if-no-files-found: error
-          retention-days: 1
 
-  build:
-    name: Build release (${{ matrix.name }})
-    needs: [release-please, preflight]
-    runs-on: ${{ matrix.os }}
+  # Compiles for Windows. No secret, and a read-only token: the installer goes on to `sign`, which
+  # attaches it to the draft.
+  build-windows:
+    name: Build release (windows)
+    needs: [release-please, preflight, keycheck]
+    runs-on: windows-latest
     timeout-minutes: 60
     permissions:
-      contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: windows
-            os: windows-latest
-            rust_targets: ""
-          - name: macos
-            os: macos-latest
-            rust_targets: aarch64-apple-darwin x86_64-apple-darwin
+      contents: read
+    outputs:
+      zip_sha256: ${{ steps.hashes.outputs.zip }}
+      installer_sha256: ${{ steps.hashes.outputs.installer }}
     env:
       TAG: ${{ needs.release-please.outputs.tag_name }}
     defaults:
@@ -254,128 +288,181 @@ jobs:
       - name: Install the pinned Rust toolchain
         run: |
           rustup toolchain install
-          for t in ${{ matrix.rust_targets }}; do rustup target add "$t"; done
           rustc --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: release-${{ matrix.name }}
+          key: release-windows
       - name: Install cargo-packager
         run: cargo install cargo-packager --locked --version 0.11.8
 
-      # ---- Windows: the NSIS installer (per user) and the zip the launcher updates itself with.
-      # Not signed: Windows code signing is not set up (docs/signing.md).
-      - name: Build and package (Windows)
-        if: runner.os == 'Windows'
+      # The NSIS installer (per user) and the zip the launcher updates itself with. Not signed:
+      # Windows code signing is not set up (docs/signing.md).
+      - name: Build and package
         run: |
           cargo build --release --locked -p hedgerow
           cargo packager --release --formats nsis
           scripts/package-launcher.sh windows-zip "$VERSION" target/release/hedgerow.exe LICENSE THIRD-PARTY-NOTICES out
           ls -la out
+      - name: The release binary has no test hooks
+        run: |
+          # The smoke mode of CI draws the window into a file and exits; it must not be in a release.
+          if grep -aq HEDGEROW_SMOKE_SCREENSHOT target/release/hedgerow.exe; then
+            echo "::error::the smoke test hook is in the release binary"
+            exit 1
+          fi
+          echo "No test hooks in target/release/hedgerow.exe"
+      - name: Unpack the installer
+        run: scripts/unpack-installer.sh windows out "$RUNNER_TEMP/unpacked"
+      - name: The installer carries the licence texts
+        run: node scripts/check-installer-legal.mjs windows "$RUNNER_TEMP/unpacked"
 
-      # ---- macOS: a universal app, signed with the Developer ID certificate and notarized, then the
-      # disk image around it. The compiling has no secret; cargo-packager signs and notarizes when it
-      # is given the identity (by configuration, scripts/packager-config.mjs) and the certificate and
-      # the notarization credentials (by environment, in the one step that signs). The certificate
-      # goes into a keychain that cargo-packager makes for the step and deletes again.
-      - name: Build the universal binary (macOS)
-        if: runner.os == 'macOS'
-        run: scripts/universal-macos.sh
-      - name: The configuration for signing (macOS)
-        if: runner.os == 'macOS'
+      # The installer and the update file go on to the `sign` job (the only one with a write token
+      # and the update key), as artifacts. Their hashes are outputs of this job, which that job
+      # checks; the sums file is a list of what each artifact holds.
+      - name: Hashes of what is handed over
+        id: hashes
+        run: |
+          shopt -s nullglob
+          installers=(out/*-setup.exe)
+          [ "${#installers[@]}" -eq 1 ] || { echo "::error::expected one installer, found ${#installers[@]}"; exit 1; }
+          (cd out && sha256sum "Hedgerow_${VERSION}_windows_x86_64.zip" > SHA256SUMS-windows && cat SHA256SUMS-windows)
+          scripts/sha256-output.sh zip "out/Hedgerow_${VERSION}_windows_x86_64.zip"
+          scripts/sha256-output.sh installer "${installers[0]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: update-windows
+          path: |
+            out/Hedgerow_*_windows_x86_64.zip
+            out/SHA256SUMS-windows
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: installer-windows
+          path: out/*-setup.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  # Compiles for macOS: the universal binary, and the app made from it, NOT signed. No secret and a
+  # read-only token: the next job takes over the app and signs it.
+  build-macos:
+    name: Build release (macos)
+    needs: [release-please, preflight, keycheck]
+    runs-on: macos-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      app_sha256: ${{ steps.handover.outputs.sha256 }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.release-please.outputs.tag_name || github.sha }}
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          rustc --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: release-macos
+      - name: Install cargo-packager
+        run: cargo install cargo-packager --locked --version 0.11.8
+      - name: Build the universal app (not signed)
+        run: scripts/macos-build-unsigned.sh "$RUNNER_TEMP/handover"
+      - name: Hash of the app
+        id: handover
+        run: scripts/sha256-output.sh sha256 "$RUNNER_TEMP/handover/Hedgerow.unsigned.app.tar"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: macos-unsigned
+          path: ${{ runner.temp }}/handover/Hedgerow.unsigned.app.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  # Signs, notarizes and staples the app, makes the dmg and the file the launcher updates itself
+  # with. Compiles nothing, has no build cache and no Rust toolchain steps: it runs the tools of
+  # macOS and the scripts of this repository. The Apple secrets are only in the one step that signs.
+  macos-sign:
+    name: Sign and notarize (macOS)
+    needs: [release-please, preflight, build-macos]
+    runs-on: macos-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      targz_sha256: ${{ steps.hashes.outputs.targz }}
+      dmg_sha256: ${{ steps.hashes.outputs.dmg }}
+    env:
+      TAG: ${{ needs.release-please.outputs.tag_name }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.release-please.outputs.tag_name || github.sha }}
+          persist-credentials: false
+      - name: The version of the files
+        run: |
+          if [ "$DRY" = "true" ]; then version=0.0.0-dryrun; else version="${TAG#v}"; fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: macos-unsigned
+          path: ${{ runner.temp }}/handover
+      - name: What was handed over is what was made
         env:
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-        run: node scripts/packager-config.mjs --identity "$APPLE_SIGNING_IDENTITY" --out "$RUNNER_TEMP/packager.json"
-      - name: Sign and notarize (macOS)
-        if: runner.os == 'macOS'
+          APP_SHA256: ${{ needs.build-macos.outputs.app_sha256 }}
+        run: scripts/macos-take-over.sh "$RUNNER_TEMP/handover" "$APP_SHA256" "$RUNNER_TEMP/unsigned"
+      - name: Sign and notarize
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
           APPLE_API_KEY_CONTENT: ${{ secrets.APPLE_API_KEY_CONTENT }}
+        run: scripts/macos-sign.sh "$RUNNER_TEMP/unsigned/Hedgerow.app" out "$VERSION"
+      - name: The app is signed, notarized and stapled, also after it is packed for the update
+        run: scripts/macos-verify.sh out
+      - name: Unpack the disk image
+        run: scripts/unpack-installer.sh macos out "$RUNNER_TEMP/unpacked"
+      - name: The disk image carries the licence texts
+        run: node scripts/check-installer-legal.mjs macos "$RUNNER_TEMP/unpacked"
+      # The disk image and the update file go on to the `sign` job, which attaches them to the draft
+      # and signs the update file. Their hashes are outputs of this job.
+      - name: Hashes of what is handed over
+        id: hashes
         run: |
-          key_path="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY}.p8"
-          trap 'rm -f "$key_path" "$RUNNER_TEMP/packager.json"' EXIT
-          printf '%s' "$APPLE_API_KEY_CONTENT" > "$key_path"
-          export APPLE_API_KEY_PATH="$key_path"
-          unset APPLE_API_KEY_CONTENT
-          cargo packager --release --formats app,dmg --config "$RUNNER_TEMP/packager.json"
-          ls -la out
-      - name: The app is signed, notarized and stapled (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          app="out/Hedgerow.app"
-          codesign --verify --deep --strict --verbose=2 "$app"
-          codesign --display --verbose=4 "$app" 2>&1 | grep -q 'flags=.*runtime'
-          spctl --assess --type execute --verbose=4 "$app"
-          xcrun stapler validate "$app"
-      - name: Name the disk image and pack the app for the launcher's update (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          # cargo-packager names the disk image after the processor of the runner; the app in it
-          # is universal.
-          shopt -s nullglob
-          dmgs=(out/*.dmg)
-          [ "${#dmgs[@]}" -eq 1 ] || { echo "::error::expected one disk image, found ${#dmgs[@]}"; exit 1; }
-          mv "${dmgs[0]}" "out/Hedgerow_${VERSION}_universal.dmg"
-          scripts/package-launcher.sh macos-targz out/Hedgerow.app out/Hedgerow.app.tar.gz
-          # What the launcher unpacks must be the same app: signature and ticket survive the file.
-          check="$RUNNER_TEMP/unpacked-update"
-          mkdir -p "$check"
-          tar -xzf out/Hedgerow.app.tar.gz -C "$check"
-          codesign --verify --deep --strict --verbose=2 "$check/Hedgerow.app"
-          xcrun stapler validate "$check/Hedgerow.app"
-
-      - name: The release binary has no test hooks
-        run: |
-          bin=""
-          for c in target/release/hedgerow.exe target/release/hedgerow; do
-            if [ -f "$c" ]; then bin="$c"; break; fi
-          done
-          [ -n "$bin" ] || { echo "::error::the release binary was not found"; exit 1; }
-          # The smoke mode of CI draws the window into a file and exits; it must not be in a release.
-          if grep -aq HEDGEROW_SMOKE_SCREENSHOT "$bin"; then
-            echo "::error::the smoke test hook is in the release binary: $bin"
-            exit 1
-          fi
-          echo "No test hooks in $bin"
-      - name: Unpack the installers
-        run: scripts/unpack-installer.sh ${{ matrix.name }} out "$RUNNER_TEMP/unpacked"
-      - name: The installers carry the licence texts
-        run: node scripts/check-installer-legal.mjs ${{ matrix.name }} "$RUNNER_TEMP/unpacked"
-
-      # The installers go to the draft as they are. The update files are signed by the next job,
-      # which is the only one that has the update key, so they go there as artifacts, with their
-      # hashes, which that job checks.
-      - name: Attach the installers to the draft release
-        if: env.DRY != 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          shopt -s nullglob
-          files=(out/*-setup.exe out/*.dmg)
-          [ "${#files[@]}" -gt 0 ] || { echo "::error::no installer was made"; exit 1; }
-          scripts/upload-release-asset.sh "${{ github.repository }}" "$TAG" "${files[@]}"
-      - name: Hashes of the update files
-        run: |
-          cd out
-          sum() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
-          sum Hedgerow_*_windows_x86_64.zip Hedgerow.app.tar.gz 2>/dev/null > "SHA256SUMS-${{ matrix.name }}" || true
-          cat "SHA256SUMS-${{ matrix.name }}"
-          [ -s "SHA256SUMS-${{ matrix.name }}" ] || { echo "::error::no update file was made"; exit 1; }
+          (cd out && shasum -a 256 Hedgerow.app.tar.gz > SHA256SUMS-macos && cat SHA256SUMS-macos)
+          scripts/sha256-output.sh targz out/Hedgerow.app.tar.gz
+          scripts/sha256-output.sh dmg "out/Hedgerow_${VERSION}_universal.dmg"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: update-${{ matrix.name }}
+          name: update-macos
           path: |
-            out/Hedgerow_*_windows_x86_64.zip
             out/Hedgerow.app.tar.gz
-            out/SHA256SUMS-*
+            out/SHA256SUMS-macos
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: installer-macos
+          path: out/*.dmg
           if-no-files-found: error
           retention-days: 7
 
   sign:
-    name: Sign the update files and write latest.json
-    needs: [release-please, preflight, build]
+    name: Sign the update files, write latest.json and attach everything
+    needs: [release-please, preflight, build-windows, macos-sign]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -384,7 +471,9 @@ jobs:
       TAG: ${{ needs.release-please.outputs.tag_name }}
       RELEASE_ID: ${{ needs.release-please.outputs.release_id }}
     steps:
-      # This job compiles nothing and restores no build cache: the one secret it has is the key.
+      # This job compiles nothing and restores no build cache. It has the update key (only in the
+      # step that signs) and the token that writes to the draft (only in the steps that call GitHub).
+      # It attaches the installers too, so that no job that compiled has a write token.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.release-please.outputs.tag_name || github.sha }}
@@ -399,19 +488,48 @@ jobs:
           path: update
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
+          pattern: installer-*
+          merge-multiple: true
+          path: update
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
           name: hedgerow-tool
           path: tool
       - name: What was handed over is what was made
         env:
           TOOL_SHA256: ${{ needs.preflight.outputs.tool_sha256 }}
+          ZIP_SHA256: ${{ needs.build-windows.outputs.zip_sha256 }}
+          WINDOWS_INSTALLER_SHA256: ${{ needs.build-windows.outputs.installer_sha256 }}
+          TARGZ_SHA256: ${{ needs.macos-sign.outputs.targz_sha256 }}
+          DMG_SHA256: ${{ needs.macos-sign.outputs.dmg_sha256 }}
         run: |
-          echo "$TOOL_SHA256  tool/hedgerow-tool" | sha256sum -c -
+          scripts/check-hash.sh "$TOOL_SHA256" tool/hedgerow-tool
           chmod +x tool/hedgerow-tool
           ls -la update
-          (cd update && for f in SHA256SUMS-*; do sha256sum -c "$f"; done)
           if [ "$DRY" = "true" ]; then version=0.0.0-dryrun; else version="${TAG#v}"; fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
-          [ -f "update/Hedgerow_${version}_windows_x86_64.zip" ] && [ -f update/Hedgerow.app.tar.gz ]
+          # The hashes of the files come as outputs of the jobs that made them, not from the
+          # artifacts: a job that is run later can not change them. An output that is empty or
+          # is not a hash fails here (check-hash.sh).
+          shopt -s nullglob
+          installers=(update/Hedgerow_*-setup.exe)
+          [ "${#installers[@]}" -eq 1 ] || { echo "::error::expected one Windows installer, found ${#installers[@]}"; exit 1; }
+          scripts/check-hash.sh "$ZIP_SHA256" "update/Hedgerow_${version}_windows_x86_64.zip"
+          scripts/check-hash.sh "$WINDOWS_INSTALLER_SHA256" "${installers[0]}"
+          scripts/check-hash.sh "$TARGZ_SHA256" update/Hedgerow.app.tar.gz
+          scripts/check-hash.sh "$DMG_SHA256" "update/Hedgerow_${version}_universal.dmg"
+          # Each file is checked against the sums that came with it, and each of the two update
+          # files must be listed in the sums of its own system (a sums file that left one out would
+          # check nothing for it).
+          for pair in "SHA256SUMS-windows:Hedgerow_${version}_windows_x86_64.zip" "SHA256SUMS-macos:Hedgerow.app.tar.gz"; do
+            sums="update/${pair%%:*}"
+            file="${pair#*:}"
+            [ -f "$sums" ] || { echo "::error::$sums was not handed over"; exit 1; }
+            [ -f "update/$file" ] || { echo "::error::$file was not handed over"; exit 1; }
+            awk -v f="$file" '$2 == f || $2 == "*" f { found = 1 } END { exit !found }' "$sums" \
+              || { echo "::error::$file is not listed in $sums"; exit 1; }
+            (cd update && sha256sum --strict -c "${pair%%:*}")
+          done
       - name: Sign the update files
         env:
           HEDGEROW_UPDATE_KEY: ${{ secrets.HEDGEROW_UPDATE_KEY }}
@@ -448,14 +566,19 @@ jobs:
       - name: Hashes of what is attached
         run: |
           cp latest.json update/latest.json
-          (cd update && sha256sum Hedgerow_*.zip Hedgerow_*.zip.sig Hedgerow.app.tar.gz Hedgerow.app.tar.gz.sig latest.json > SHA256SUMS && cat SHA256SUMS)
-      - name: Attach the update files and latest.json to the draft release
+          # The installers are in it too, so that `publish` checks what it downloads of them.
+          (cd update && sha256sum Hedgerow_*.zip Hedgerow_*.zip.sig Hedgerow.app.tar.gz Hedgerow.app.tar.gz.sig \
+            Hedgerow_*-setup.exe Hedgerow_*_universal.dmg latest.json > SHA256SUMS && cat SHA256SUMS)
+      - name: Attach the installers, the update files and latest.json to the draft release
         if: env.DRY != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          shopt -s nullglob
           cd update
+          installers=(Hedgerow_*-setup.exe)
           ../scripts/upload-release-asset.sh "${{ github.repository }}" "$TAG" \
+            "${installers[0]}" "Hedgerow_${VERSION}_universal.dmg" \
             "Hedgerow_${VERSION}_windows_x86_64.zip" "Hedgerow_${VERSION}_windows_x86_64.zip.sig" \
             Hedgerow.app.tar.gz Hedgerow.app.tar.gz.sig latest.json SHA256SUMS
 
@@ -486,7 +609,7 @@ jobs:
         env:
           TOOL_SHA256: ${{ needs.preflight.outputs.tool_sha256 }}
         run: |
-          echo "$TOOL_SHA256  tool/hedgerow-tool" | sha256sum -c -
+          scripts/check-hash.sh "$TOOL_SHA256" tool/hedgerow-tool
           chmod +x tool/hedgerow-tool
       # What is checked is the draft as it is on GitHub now, not what the earlier jobs had on their
       # disks: the files are downloaded from the release.
@@ -499,17 +622,26 @@ jobs:
           cut -d' ' -f2- assets.list | tee assets.txt
           while read -r id name; do
             case "$name" in
-              latest.json|SHA256SUMS|Hedgerow_*_windows_x86_64.zip|Hedgerow_*_windows_x86_64.zip.sig|Hedgerow.app.tar.gz|Hedgerow.app.tar.gz.sig)
+              latest.json|SHA256SUMS|Hedgerow_*_windows_x86_64.zip|Hedgerow_*_windows_x86_64.zip.sig|Hedgerow.app.tar.gz|Hedgerow.app.tar.gz.sig|Hedgerow_*-setup.exe|Hedgerow_*_universal.dmg)
                 gh api -H "Accept: application/octet-stream" "repos/${{ github.repository }}/releases/assets/$id" > "assets/$name" ;;
             esac
           done < assets.list
           ls -la assets
       - name: What was attached is what the sign job made
-        run: (cd assets && sha256sum -c SHA256SUMS)
-      - name: The installers are there
+        run: (cd assets && sha256sum --strict -c SHA256SUMS)
+      - name: The installers are there, and are in the sums
         run: |
-          grep -qE '^Hedgerow_.*-setup\.exe$' assets.txt || { echo "::error::Release $TAG has no Windows installer; leaving it as a draft."; exit 1; }
-          grep -qE '^Hedgerow_.*_universal\.dmg$' assets.txt || { echo "::error::Release $TAG has no macOS disk image; leaving it as a draft."; exit 1; }
+          shopt -s nullglob
+          exe=(assets/Hedgerow_*-setup.exe)
+          dmg=(assets/Hedgerow_*_universal.dmg)
+          [ "${#exe[@]}" -eq 1 ] || { echo "::error::Release $TAG needs one Windows installer, has ${#exe[@]}; leaving it as a draft."; exit 1; }
+          [ "${#dmg[@]}" -eq 1 ] || { echo "::error::Release $TAG needs one macOS disk image, has ${#dmg[@]}; leaving it as a draft."; exit 1; }
+          # Listed in SHA256SUMS, so that the check above looked at them.
+          for f in "${exe[0]}" "${dmg[0]}"; do
+            name="$(basename "$f")"
+            awk -v f="$name" '$2 == f || $2 == "*" f { found = 1 } END { exit !found }' assets/SHA256SUMS \
+              || { echo "::error::$name is not in SHA256SUMS; leaving it as a draft."; exit 1; }
+          done
       - name: latest.json is complete and names the files of this release
         run: node scripts/check-latest.mjs assets/latest.json --version "${TAG#v}" --repo "${{ github.repository }}" --assets assets.txt --sigs assets
       - name: The signatures hold against the key in the launcher

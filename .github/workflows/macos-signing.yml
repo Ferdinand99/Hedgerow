@@ -1,7 +1,9 @@
-# Checks the macOS code signing and notarization without publishing anything: builds the universal
-# app with the APPLE_* secrets (the same steps as the release workflow), then verifies the
-# signature, the hardened runtime, Gatekeeper's acceptance and the stapled notarization ticket,
-# and that all of this survives being packed into the .app.tar.gz that the launcher updates itself
+# Checks the macOS code signing and notarization without publishing anything. It is the release
+# workflow's way of signing, in two jobs as there: one builds the universal app WITHOUT signing it
+# (and has no secret), the other signs, notarizes and staples it (and compiles nothing), then
+# verifies the signature, the hardened runtime, Gatekeeper's acceptance and the stapled ticket of the
+# app and of the disk image (which is notarized too), opens the disk image, and checks that all of
+# this survives being packed into the .app.tar.gz that the launcher updates itself
 # with. Run it from the Actions tab after changing the certificate or the API key. It also runs when
 # this file or one of the scripts it uses changes, so a changed setup is tested before it is merged.
 name: macOS signing check
@@ -11,7 +13,10 @@ on:
   push:
     paths:
       - .github/workflows/macos-signing.yml
-      - scripts/packager-config.mjs
+      - scripts/macos-build-unsigned.sh
+      - scripts/macos-take-over.sh
+      - scripts/macos-sign.sh
+      - scripts/macos-verify.sh
       - scripts/package-launcher.sh
       - scripts/universal-macos.sh
 
@@ -19,13 +24,16 @@ permissions:
   contents: read
 
 jobs:
-  sign:
-    name: Sign and notarize (macOS)
+  # Compiles. No secret, and nothing here can see one.
+  build:
+    name: Build the app (macOS, not signed)
     # Dependabot's branches never get the repository secrets, so the check can not run there; it
     # runs again on main once the update is merged.
     if: github.actor != 'dependabot[bot]'
     runs-on: macos-latest
     timeout-minutes: 60
+    outputs:
+      app_sha256: ${{ steps.handover.outputs.sha256 }}
     defaults:
       run:
         shell: bash
@@ -40,92 +48,85 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: macos-signing
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
-        with:
-          node-version: 22
       - name: Install cargo-packager
         run: cargo install cargo-packager --locked --version 0.11.8
+      - name: Build the universal app (not signed)
+        run: scripts/macos-build-unsigned.sh "$RUNNER_TEMP/handover"
+      - name: Hash of the app
+        id: handover
+        run: scripts/sha256-output.sh sha256 "$RUNNER_TEMP/handover/Hedgerow.unsigned.app.tar"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: macos-unsigned
+          path: ${{ runner.temp }}/handover/Hedgerow.unsigned.app.tar
+          if-no-files-found: error
+          retention-days: 1
 
-      # Compiling has no secret. The Apple secrets are only in the two steps that need them.
+  # Compiles nothing: only the tools of macOS and the scripts of this repository run here. The
+  # Apple secrets are only in the one step that signs.
+  sign:
+    name: Sign and notarize (macOS)
+    needs: build
+    runs-on: macos-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - name: The secrets are set
         env:
-          IN_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          IN_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          IN_APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          IN_APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-          IN_APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
-          IN_APPLE_API_KEY_CONTENT: ${{ secrets.APPLE_API_KEY_CONTENT }}
+          # Only "true" or "false" reaches this step, never a value.
+          IN_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE != '' }}
+          IN_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD != '' }}
+          IN_APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY != '' }}
+          IN_APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER != '' }}
+          IN_APPLE_API_KEY: ${{ secrets.APPLE_API_KEY != '' }}
+          IN_APPLE_API_KEY_CONTENT: ${{ secrets.APPLE_API_KEY_CONTENT != '' }}
         run: |
           missing=""
           for v in IN_APPLE_CERTIFICATE IN_APPLE_CERTIFICATE_PASSWORD IN_APPLE_SIGNING_IDENTITY \
                    IN_APPLE_API_ISSUER IN_APPLE_API_KEY IN_APPLE_API_KEY_CONTENT; do
-            [ -n "${!v}" ] || missing="$missing ${v#IN_}"
+            [ "${!v}" = "true" ] || missing="$missing ${v#IN_}"
           done
           if [ -n "$missing" ]; then
             echo "::error title=Missing secrets::Set these repository secrets (see docs/signing.md):$missing"
             exit 1
           fi
-
-      - name: Build the universal binary
-        run: scripts/universal-macos.sh
-
-      # The identity is not read from the environment by cargo-packager but from its configuration,
-      # which replaces the one in Cargo.toml when it is given by --config.
-      - name: The configuration for signing
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: macos-unsigned
+          path: ${{ runner.temp }}/handover
+      - name: What was handed over is what was made
         env:
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-        run: node scripts/packager-config.mjs --identity "$APPLE_SIGNING_IDENTITY" --out "$RUNNER_TEMP/packager.json"
-
-      # What cargo-packager reads from the environment: the certificate (it makes a keychain of its
-      # own for it) and the credentials of the notary service.
+          APP_SHA256: ${{ needs.build.outputs.app_sha256 }}
+        run: scripts/macos-take-over.sh "$RUNNER_TEMP/handover" "$APP_SHA256" "$RUNNER_TEMP/unsigned"
       - name: Sign and notarize
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
           APPLE_API_KEY_CONTENT: ${{ secrets.APPLE_API_KEY_CONTENT }}
-        run: |
-          key_path="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY}.p8"
-          trap 'rm -f "$key_path" "$RUNNER_TEMP/packager.json"' EXIT
-          printf '%s' "$APPLE_API_KEY_CONTENT" > "$key_path"
-          export APPLE_API_KEY_PATH="$key_path"
-          unset APPLE_API_KEY_CONTENT
-          cargo packager --release --formats app,dmg --config "$RUNNER_TEMP/packager.json"
-          ls -la out
-
+        run: scripts/macos-sign.sh "$RUNNER_TEMP/unsigned/Hedgerow.app" out 0.0.0-signing-check
+      # The signature, the ticket and Gatekeeper, and the same after the app has been packed into
+      # the file of the launcher's self-update and unpacked again.
       - name: Verify
+        run: scripts/macos-verify.sh out
+      # The disk image as a user sees it when it is opened: the licence texts are in it, and so is
+      # the way to the Applications folder.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+      - name: Open the disk image
+        run: scripts/unpack-installer.sh macos out "$RUNNER_TEMP/unpacked"
+      - name: The disk image carries the licence texts and the Applications link
         run: |
-          APP="out/Hedgerow.app"
-          DMG=$(find out -maxdepth 1 -name '*.dmg' | head -1)
-          set -x
-          codesign --verify --deep --strict --verbose=2 "$APP"
-          codesign --display --verbose=4 "$APP" 2>&1 | grep -E 'Authority|TeamIdentifier|Timestamp|flags'
-          codesign --display --verbose=4 "$APP" 2>&1 | grep -q 'flags=.*runtime'
-          spctl --assess --type execute --verbose=4 "$APP"
-          xcrun stapler validate "$APP"
-          spctl --assess --type open --context context:primary-signature --verbose=4 "$DMG" \
-            || echo "::warning::The disk image itself is not signed; the app inside it is."
-          {
-            echo "### macOS signing check"
-            echo
-            echo '```'
-            codesign --display --verbose=2 "$APP" 2>&1 | grep -E 'Authority|TeamIdentifier'
-            spctl --assess --type execute --verbose=4 "$APP" 2>&1
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      # The file the launcher updates itself with: the signature and the ticket must be as good
-      # after it is packed and unpacked as they were before.
-      - name: The signature survives the .app.tar.gz of the self-update
-        run: |
-          scripts/package-launcher.sh macos-targz out/Hedgerow.app out/Hedgerow.app.tar.gz
-          check="$RUNNER_TEMP/unpacked-update"
-          mkdir -p "$check"
-          tar -xzf out/Hedgerow.app.tar.gz -C "$check"
-          codesign --verify --deep --strict --verbose=2 "$check/Hedgerow.app"
-          xcrun stapler validate "$check/Hedgerow.app"
-
+          node scripts/check-installer-legal.mjs macos "$RUNNER_TEMP/unpacked"
+          [ -L "$RUNNER_TEMP/unpacked/dmg/Applications" ] || { echo "::error::the disk image has no link to Applications"; exit 1; }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: hedgerow-macos-signed
