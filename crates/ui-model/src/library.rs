@@ -3,7 +3,9 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use hedgerow_backend::{AppCard, LauncherState, OpErrorKind, OpEvent, UpdateCheckStatus};
+use hedgerow_backend::{
+    AppCard, AppUpdate, LauncherState, OpErrorKind, OpEvent, UpdateCheckStatus,
+};
 use hedgerow_catalog::{release_news_id, AppId, Freshness, NewsItem};
 use hedgerow_core::{AppStatus, Managed, Target};
 use jiff::{tz::TimeZone, Timestamp, ZonedDateTime};
@@ -106,6 +108,18 @@ impl<'a> UpdatesModel<'a> {
             count,
             total_bytes: bytes.filter(|_| count != 0),
         }
+    }
+
+    pub fn approved_updates(&self, busy: &HashSet<AppId>) -> Vec<AppUpdate> {
+        self.actionable_apps(busy)
+            .filter_map(|app| match &app.view.status {
+                AppStatus::UpdateAvailable { latest, .. } => Some(AppUpdate {
+                    id: app.entry.id.clone(),
+                    version: latest.clone(),
+                }),
+                _ => None,
+            })
+            .collect()
     }
 
     pub fn last_success_text(&self, locale: Locale) -> Option<String> {

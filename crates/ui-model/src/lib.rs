@@ -16,6 +16,7 @@ pub mod picture;
 pub mod search;
 pub mod self_update;
 pub mod theme;
+pub mod update_queue;
 
 pub use banner::{
     banner_model, sidebar_status, startup_banner, BannerKind, BannerModel, SidebarStatus,
@@ -37,3 +38,4 @@ pub use self_update::{
     SelfButton, SelfOffer, SelfProgress, SelfTone, SelfUpdateModel, SelfUpdateTracker,
 };
 pub use theme::{contrast, focus_ring, Metrics, Palette, Paper, Rgba, DARK, LIGHT, METRICS, PAPER};
+pub use update_queue::queue_view;

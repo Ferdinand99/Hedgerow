@@ -232,6 +232,21 @@ impl RootView {
     /// Sends a command to the backend, and tells the model so that the window shows what it
     /// will cause (an install that has begun) at once.
     pub fn send(&mut self, command: Command, cx: &mut Context<Self>) {
+        let model = self.model.read(cx);
+        match &command {
+            Command::StartUpdates(_) | Command::RetryUpdates if !model.can_start_update_queue() => {
+                return
+            }
+            Command::Install(_) | Command::Uninstall(_) | Command::Open(_)
+                if model.app_commands_blocked() =>
+            {
+                return
+            }
+            Command::InstallSelfUpdate | Command::Relaunch if model.app_commands_blocked() => {
+                return
+            }
+            _ => {}
+        }
         self.model.update(cx, |model, cx| model.sent(&command, cx));
         // The channel has no limit; it only fails when the backend is gone.
         let _ = self.commands.try_send(command);

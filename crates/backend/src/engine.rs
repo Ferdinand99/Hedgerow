@@ -29,11 +29,11 @@ use crate::errors::{OpError, OpErrorKind};
 use crate::fsutil::{clear_dir, ensure_private_dir};
 use crate::images::ImageCache;
 use crate::instance::InstanceLock;
-use crate::self_update::{SelfUpdate, SelfWork};
+use crate::self_update::{SelfUpdate, SelfUpdateState, SelfWork};
 use crate::state::{
     build_state, has_target, CatalogSource, Inputs, LauncherState, UpdateCheckStatus,
 };
-use crate::{Command, Event, HEDGEROW_ILLUSTRATION_URL};
+use crate::{Command, Event, UpdateQueue, HEDGEROW_ILLUSTRATION_URL};
 
 /// How often the catalog is fetched again while the program runs.
 const REFRESH_EVERY: Duration = Duration::from_secs(6 * 3600);
@@ -124,6 +124,33 @@ pub(crate) struct Busy {
     pub apps: HashSet<AppId>,
     pub installing: Option<AppId>,
     pub cancels: HashMap<AppId, watch::Sender<bool>>,
+    pub queue: UpdateQueue,
+    self_installs: usize,
+    relaunches: usize,
+    pub relaunch_started: bool,
+}
+
+impl Busy {
+    pub(crate) fn self_work_pending(&self) -> bool {
+        self.self_installs != 0 || self.relaunches != 0 || self.relaunch_started
+    }
+}
+
+/// Reserves launcher self-update work at admission, even while it waits behind a self-check.
+pub(crate) struct SelfWorkGuard {
+    ctx: Arc<Ctx>,
+    relaunch: bool,
+}
+
+impl Drop for SelfWorkGuard {
+    fn drop(&mut self) {
+        let mut busy = self.ctx.lock_busy();
+        if self.relaunch {
+            busy.relaunches -= 1;
+        } else {
+            busy.self_installs -= 1;
+        }
+    }
 }
 
 pub(crate) struct Ctx {
@@ -320,7 +347,25 @@ impl Ctx {
 
     /// The app of the catalog and how fresh the catalog is now.
     pub(crate) fn app_entry(&self, id: &AppId) -> Result<(AppEntry, Freshness), OpError> {
+        self.app_entry_for_install(id, false)
+    }
+
+    pub(crate) fn app_entry_for_install(
+        &self,
+        id: &AppId,
+        queued: bool,
+    ) -> Result<(AppEntry, Freshness), OpError> {
         let shared = self.lock_shared();
+        if queued {
+            if let Some(
+                kind @ (OpErrorKind::SignatureInvalid
+                | OpErrorKind::CatalogInvalid
+                | OpErrorKind::CatalogOutdated),
+            ) = shared.last_error
+            {
+                return Err(OpError::new(kind, "the last catalog check was rejected"));
+            }
+        }
         let verified = shared.catalog.as_ref().ok_or_else(|| {
             OpError::new(OpErrorKind::CatalogOutdated, "there is no catalog to go by")
         })?;
@@ -345,8 +390,15 @@ impl Ctx {
         self: &Arc<Self>,
         id: &AppId,
         installing: bool,
+        queued: bool,
     ) -> Result<(Arc<OpGuard>, watch::Receiver<bool>), OpError> {
         let mut busy = self.lock_busy();
+        if busy.relaunches != 0 || busy.relaunch_started || (busy.queue.active && !queued) {
+            return Err(OpError::new(
+                OpErrorKind::Busy,
+                "an update queue or launcher restart is in progress",
+            ));
+        }
         if busy.apps.contains(id) {
             return Err(OpError::new(
                 OpErrorKind::Busy,
@@ -721,6 +773,34 @@ impl Ctx {
 
     // ---- commands -------------------------------------------------------------------------
 
+    fn request_self_change(self: &Arc<Self>, relaunch: bool) {
+        {
+            let mut busy = self.lock_busy();
+            let overlaps = busy.queue.active
+                || (relaunch && !busy.apps.is_empty())
+                || (!relaunch && (busy.relaunches != 0 || busy.relaunch_started));
+            if overlaps {
+                drop(busy);
+                self.announce(SelfUpdateState::Failed(OpErrorKind::Busy));
+                return;
+            }
+            if relaunch {
+                busy.relaunches += 1;
+            } else {
+                busy.self_installs += 1;
+            }
+        }
+        let reservation = SelfWorkGuard {
+            ctx: self.clone(),
+            relaunch,
+        };
+        self.queue_self_work(if relaunch {
+            SelfWork::Relaunch(reservation)
+        } else {
+            SelfWork::Install(reservation)
+        });
+    }
+
     fn dispatch(self: &Arc<Self>, command: Command) {
         let ctx = self.clone();
         match command {
@@ -728,6 +808,9 @@ impl Ctx {
                 tokio::spawn(async move { ctx.refresh().await });
             }
             Command::Install(id) => Self::run_op(ctx, id, Op::Install),
+            Command::StartUpdates(updates) => ctx.start_updates(Some(updates)),
+            Command::RetryUpdates => ctx.start_updates(None),
+            Command::StopUpdates => ctx.stop_updates(),
             Command::Uninstall(id) => Self::run_op(ctx, id, Op::Uninstall),
             Command::Open(id) => Self::run_op(ctx, id, Op::Open),
             Command::OpenHomepage(id) => Self::run_op(ctx, id, Op::OpenHomepage),
@@ -742,8 +825,8 @@ impl Ctx {
             Command::CheckSelfUpdate { manual } => {
                 ctx.queue_self_work(SelfWork::Check { manual });
             }
-            Command::InstallSelfUpdate => ctx.queue_self_work(SelfWork::Install),
-            Command::Relaunch => ctx.queue_self_work(SelfWork::Relaunch),
+            Command::InstallSelfUpdate => ctx.request_self_change(false),
+            Command::Relaunch => ctx.request_self_change(true),
             Command::Cancel(id) => {
                 if let Some(cancel) = self.lock_busy().cancels.get(&id) {
                     let _ = cancel.send(true);
@@ -755,15 +838,28 @@ impl Ctx {
     /// Runs an operation in a task of its own, so that one that panics still ends with a
     /// `Failed` and not with a window that waits for ever.
     fn run_op(ctx: Arc<Ctx>, id: AppId, op: Op) {
+        let reservation = match op {
+            Op::OpenHomepage => None,
+            _ => match ctx.acquire(&id, matches!(op, Op::Install), false) {
+                Ok(reservation) => Some(reservation),
+                Err(err) => {
+                    ctx.send(Event::Failed { id: Some(id), err });
+                    return;
+                }
+            },
+        };
         tokio::spawn(async move {
             let inner = {
                 let (ctx, id) = (ctx.clone(), id.clone());
                 tokio::spawn(async move {
-                    match op {
-                        Op::Install => ctx.install(&id).await,
-                        Op::Uninstall => ctx.uninstall(&id).await,
-                        Op::Open => ctx.open(&id).await,
-                        Op::OpenHomepage => ctx.open_homepage(&id).await,
+                    match (op, reservation) {
+                        (Op::Install, Some((guard, cancel))) => {
+                            ctx.install(&id, guard, cancel, None).await.map(|_| ())
+                        }
+                        (Op::Uninstall, Some((guard, _))) => ctx.uninstall(&id, guard).await,
+                        (Op::Open, Some((guard, _))) => ctx.open(&id, guard).await,
+                        (Op::OpenHomepage, None) => ctx.open_homepage(&id).await,
+                        _ => unreachable!("only app operations reserve a slot"),
                     }
                 })
             };

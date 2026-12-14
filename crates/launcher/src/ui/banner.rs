@@ -78,8 +78,10 @@ impl RootView {
             let (id, event) = model.active_download()?;
             let card = model.card(id)?;
             let eta = model.time_left(id);
+            let mut bar = DownloadBarModel::new(card, event, eta, locale);
+            bar.can_cancel &= !model.queue_busy();
             (
-                DownloadBarModel::new(card, event, eta, locale),
+                bar,
                 model.picture(&card.entry.icon_url).cloned(),
                 card.entry.name.clone(),
             )

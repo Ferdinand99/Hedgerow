@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use async_channel::{Receiver, Sender};
 use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
 use hedgerow_backend::{
-    AppCard, CatalogInfo, CatalogSource, Command, Event, LauncherState, OpError, OpErrorKind,
-    OpEvent, SelfUpdateState,
+    AppCard, AppUpdate, CatalogInfo, CatalogSource, Command, Event, LauncherState, OpError,
+    OpErrorKind, OpEvent, QueueItem, QueueItemStatus, SelfUpdateState, UpdateQueue,
 };
 use hedgerow_catalog::{AppEntry, AppId, Freshness, NewsItem};
 use hedgerow_core::{app_view, InstallKind, Installation, Managed, Offer, Target};
@@ -319,6 +319,89 @@ fn the_dark_update_overview_can_update_an_app_from_the_keyboard(cx: &mut TestApp
     });
     h.cx.run_until_parked();
     assert_eq!(h.sent(), [Command::Install(id("patient-partridge"))]);
+}
+
+#[gpui::test]
+fn the_queue_is_keyboard_started_with_the_displayed_versions_and_offers_stop_and_retry(
+    cx: &mut TestAppContext,
+) {
+    let mut h = Harness::new(cx, Locale::Nb);
+    let mut s = state();
+    s.apps[0] = card("nimble-newt", "Nimble Newt", Some("0.5.0"), "0.5.1");
+    s.update_check.checked.insert(id("nimble-newt"));
+    h.push(Event::State(s));
+    h.root(|v, cx| v.go(Page::Updates, cx));
+    h.draw();
+    let root = h.root.clone();
+    h.cx.update(|window, cx| {
+        window.activate_window();
+        let focus = root.read(cx).focus.clone();
+        window.focus(&focus, cx);
+    });
+    // Three pages, two installed apps, Settings, Check now and then Update all.
+    h.cx.simulate_keystrokes("tab tab tab tab tab tab tab tab");
+    h.draw();
+    h.cx.simulate_keystrokes("enter");
+    h.cx.update(|window, cx| {
+        let keystroke = gpui::Keystroke::parse("enter").unwrap();
+        window.dispatch_event(
+            gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
+            cx,
+        );
+    });
+    h.cx.run_until_parked();
+    let approved = vec![
+        AppUpdate {
+            id: id("nimble-newt"),
+            version: ver("0.5.1"),
+        },
+        AppUpdate {
+            id: id("patient-partridge"),
+            version: ver("0.4.0"),
+        },
+    ];
+    assert_eq!(h.sent(), [Command::StartUpdates(approved.clone())]);
+    h.root(|v, cx| v.send(Command::StartUpdates(approved.clone()), cx));
+    assert!(h.sent().is_empty());
+
+    let mut queue = UpdateQueue {
+        items: approved
+            .into_iter()
+            .map(|update| QueueItem {
+                update,
+                status: QueueItemStatus::Waiting,
+            })
+            .collect(),
+        active: true,
+        stopping: false,
+    };
+    queue.items[0].status = QueueItemStatus::Running;
+    h.push(Event::UpdateQueue(queue.clone()));
+    h.push(Event::Progress {
+        id: id("nimble-newt"),
+        ev: OpEvent::Installing,
+    });
+    h.push(Event::SelfUpdate(SelfUpdateState::Ready));
+    h.root(|v, cx| v.on_self_restart(cx));
+    assert!(h.sent().is_empty());
+    h.draw();
+    assert!(h.cx.debug_bounds("update-queue-nimble-newt").is_some());
+    assert!(h.cx.debug_bounds("nav-update-count-2").is_none());
+    let stop = h.cx.debug_bounds("queue-stop").unwrap();
+    h.cx.simulate_click(stop.center(), gpui::Modifiers::default());
+    h.cx.run_until_parked();
+    assert_eq!(h.sent(), [Command::StopUpdates]);
+
+    queue.active = false;
+    queue.items[0].status = QueueItemStatus::Updated;
+    queue.items[1].status = QueueItemStatus::Stopped;
+    h.push(Event::UpdateQueue(queue));
+    assert!(h.sent().is_empty(), "the queue never requests a restart");
+    h.draw();
+    let retry = h.cx.debug_bounds("queue-retry").unwrap();
+    h.cx.simulate_click(retry.center(), gpui::Modifiers::default());
+    h.cx.run_until_parked();
+    assert_eq!(h.sent(), [Command::RetryUpdates]);
 }
 
 #[gpui::test]

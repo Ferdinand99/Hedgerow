@@ -13,6 +13,7 @@ pub mod settings;
 pub mod sheet;
 pub mod sidebar;
 pub mod toast;
+mod update_queue;
 
 /// Demo mode: goes to the page and the view that the environment asks for, and opens the sheet
 /// of the scenario that has one.

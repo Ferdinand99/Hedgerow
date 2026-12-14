@@ -3,6 +3,7 @@
 //!
 //! - `catalog`: a library with an app that has an update, news from the family, other apps
 //! - `overview`: the Updates page with two offers, download sizes, and an externally managed app
+//! - `queue`: two queued updates, with the second app needing a retry the first time
 //! - `installing`: an update downloading at 62 %, with the bar at the bottom
 //! - `carousel`: eight news slides
 //! - `empty`: nothing installed and no news (the welcome banner)
@@ -22,11 +23,12 @@
 //! refuses to be built in release with this feature.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hedgerow_backend::{
-    AppCard, BackendHandle, CatalogInfo, CatalogSource, Command, Event, LauncherState, OpError,
-    OpErrorKind, OpEvent, SelfUpdateState, HEDGEROW_ILLUSTRATION_URL,
+    AppCard, AppUpdate, BackendHandle, CatalogInfo, CatalogSource, Command, Event, LauncherState,
+    OpError, OpErrorKind, OpEvent, QueueItem, QueueItemStatus, SelfUpdateState, UpdateQueue,
+    HEDGEROW_ILLUSTRATION_URL,
 };
 use hedgerow_catalog::{AppEntry, Freshness, NewsItem};
 use hedgerow_core::{app_view, InstallKind, Installation, Managed, Offer, Target};
@@ -62,7 +64,9 @@ pub fn requested() -> Option<DemoRequest> {
     let page = std::env::var("HEDGEROW_DEMO_PAGE")
         .ok()
         .filter(|s| !s.is_empty())
-        .or_else(|| (scenario == "overview").then(|| "updates".to_string()));
+        .or_else(|| {
+            matches!(scenario.as_str(), "overview" | "queue").then(|| "updates".to_string())
+        });
     Some(DemoRequest {
         scenario,
         page,
@@ -373,7 +377,7 @@ fn app_cards(target: Option<Target>, fresh: Freshness, scenario: &str) -> Vec<Ap
                 version: Some(version(v)),
                 location: PathBuf::from("C:/Apps"),
             });
-            if scenario == "overview" {
+            if matches!(scenario, "overview" | "queue") {
                 let sizes = match demo.id {
                     "nimble-newt" => {
                         entry.latest_version = version("0.5.1");
@@ -526,7 +530,7 @@ fn news(scenario: &str) -> Vec<NewsItem> {
             },
         )
         .collect();
-    if scenario == "overview" {
+    if matches!(scenario, "overview" | "queue") {
         published.insert(0, serde_json::from_value(json!({
             "id": "nimble-newt-0-5-1",
             "app_name": "Nimble Newt",
@@ -668,8 +672,28 @@ pub fn start(scenario: &str) -> BackendHandle {
                 }
                 _ => {}
             }
-            // The commands of the window simulate the stages of a check or install.
-            while let Ok(command) = command_rx.recv_blocking() {
+            let mut queue = DemoQueue::default();
+            // Keep accepting commands while a queued app is working, especially Stop.
+            loop {
+                let command = if queue.state.active {
+                    queue.advance(&mut current, &event_tx);
+                    match command_rx.try_recv() {
+                        Ok(command) => command,
+                        Err(async_channel::TryRecvError::Empty) => {
+                            std::thread::sleep(Duration::from_millis(20));
+                            continue;
+                        }
+                        Err(async_channel::TryRecvError::Closed) => break,
+                    }
+                } else {
+                    let Ok(command) = command_rx.recv_blocking() else {
+                        break;
+                    };
+                    command
+                };
+                if queue.command(&command, &event_tx) {
+                    continue;
+                }
                 match &command {
                     Command::Refresh => {
                         let mut checking = current.clone();
@@ -727,7 +751,7 @@ pub fn start(scenario: &str) -> BackendHandle {
                         ev: OpEvent::Installing,
                     });
                     std::thread::sleep(Duration::from_millis(800));
-                    if scenario == "overview" {
+                    if matches!(scenario.as_str(), "overview" | "queue") {
                         complete_overview_update(&mut current, &id);
                         let _ = event_tx.try_send(Event::State(current.clone()));
                     }
@@ -737,6 +761,128 @@ pub fn start(scenario: &str) -> BackendHandle {
         })
         .expect("the thread of the demo");
     BackendHandle { commands, events }
+}
+
+#[derive(Default)]
+struct DemoQueue {
+    state: UpdateQueue,
+    finishes: Option<Instant>,
+    partridge_failed: bool,
+}
+
+impl DemoQueue {
+    fn publish(&self, tx: &async_channel::Sender<Event>) {
+        let _ = tx.try_send(Event::UpdateQueue(self.state.clone()));
+    }
+
+    fn command(&mut self, command: &Command, tx: &async_channel::Sender<Event>) -> bool {
+        use QueueItemStatus as Status;
+        match command {
+            Command::StartUpdates(_) | Command::RetryUpdates if self.state.active => {
+                let _ = tx.try_send(Event::UpdateQueueRejected(OpErrorKind::Busy));
+                return true;
+            }
+            Command::StartUpdates(updates) => {
+                self.state.items = updates
+                    .iter()
+                    .cloned()
+                    .map(|update: AppUpdate| QueueItem {
+                        update,
+                        status: Status::Waiting,
+                    })
+                    .collect();
+            }
+            Command::RetryUpdates => {
+                for row in &mut self.state.items {
+                    if row.status.can_retry() {
+                        row.status = Status::Waiting;
+                    }
+                }
+            }
+            Command::StopUpdates => {
+                if self.state.active {
+                    self.state.stopping = true;
+                    for row in &mut self.state.items {
+                        if row.status == Status::Waiting {
+                            row.status = Status::Stopped;
+                        }
+                    }
+                    self.publish(tx);
+                }
+                return true;
+            }
+            Command::InstallSelfUpdate | Command::Relaunch if self.state.active => {
+                let _ = tx.try_send(Event::SelfUpdate(SelfUpdateState::Failed(
+                    OpErrorKind::Busy,
+                )));
+                return true;
+            }
+            Command::Install(id) | Command::Uninstall(id) | Command::Open(id)
+                if self.state.active =>
+            {
+                let _ = tx.try_send(Event::Failed {
+                    id: Some(id.clone()),
+                    err: OpError::new(OpErrorKind::Busy, "the demo queue is running"),
+                });
+                return true;
+            }
+            _ => return false,
+        }
+        self.state.active = self
+            .state
+            .items
+            .iter()
+            .any(|row| row.status == Status::Waiting);
+        self.state.stopping = false;
+        self.publish(tx);
+        true
+    }
+
+    fn advance(&mut self, state: &mut LauncherState, tx: &async_channel::Sender<Event>) {
+        use QueueItemStatus as Status;
+        let now = Instant::now();
+        if let Some(end) = self.finishes {
+            if now < end {
+                return;
+            }
+            self.finishes = None;
+            if let Some(row) = self
+                .state
+                .items
+                .iter_mut()
+                .find(|row| row.status == Status::Running)
+            {
+                if row.update.id.as_str() == "patient-partridge" && !self.partridge_failed {
+                    self.partridge_failed = true;
+                    row.status = Status::Failed(OpErrorKind::AppRunning);
+                } else {
+                    complete_overview_update(state, &row.update.id);
+                    let _ = tx.try_send(Event::State(state.clone()));
+                    row.status = Status::Updated;
+                }
+            }
+            self.publish(tx);
+        }
+        if let Some(row) = self
+            .state
+            .items
+            .iter_mut()
+            .find(|row| row.status == Status::Waiting)
+        {
+            row.status = Status::Running;
+            let id = row.update.id.clone();
+            self.finishes = Some(now + Duration::from_millis(900));
+            self.publish(tx);
+            let _ = tx.try_send(Event::Progress {
+                id,
+                ev: OpEvent::Installing,
+            });
+        } else {
+            self.state.active = false;
+            self.state.stopping = false;
+            self.publish(tx);
+        }
+    }
 }
 
 fn complete_overview_update(state: &mut LauncherState, id: &hedgerow_catalog::AppId) {
@@ -813,5 +959,42 @@ mod tests {
         let remaining = updates_status(Some(&demo), false, false, clock());
         assert_eq!(remaining.apps.len(), 1);
         assert_ne!(remaining.apps[0].entry.id, updated);
+    }
+
+    #[test]
+    fn queue_demo_retries_only_the_app_that_was_open() {
+        use hedgerow_ui_model::updates_status;
+        let mut current = state("queue", clock());
+        let approved = updates_status(Some(&current), false, false, clock())
+            .approved_updates(&Default::default());
+        assert_eq!(approved.len(), 2);
+        let (events, _receiver) = async_channel::unbounded();
+        let mut demo = DemoQueue::default();
+        assert!(demo.command(&Command::StartUpdates(approved), &events));
+        demo.advance(&mut current, &events);
+        demo.finishes = Some(Instant::now());
+        demo.advance(&mut current, &events);
+        demo.finishes = Some(Instant::now());
+        demo.advance(&mut current, &events);
+        assert!(!demo.state.active);
+        assert_eq!(demo.state.items[0].status, QueueItemStatus::Updated);
+        assert_eq!(
+            demo.state.items[1].status,
+            QueueItemStatus::Failed(OpErrorKind::AppRunning),
+        );
+
+        assert!(demo.command(&Command::RetryUpdates, &events));
+        demo.advance(&mut current, &events);
+        assert_eq!(demo.state.running().unwrap().as_str(), "patient-partridge");
+        demo.finishes = Some(Instant::now());
+        demo.advance(&mut current, &events);
+        assert!(demo
+            .state
+            .items
+            .iter()
+            .all(|row| row.status == QueueItemStatus::Updated));
+        assert!(updates_status(Some(&current), false, false, clock())
+            .apps
+            .is_empty());
     }
 }

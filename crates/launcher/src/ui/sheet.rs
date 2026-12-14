@@ -69,6 +69,7 @@ impl RootView {
             model.progress.get(&open.id).map(Activity::Op)
         };
         let mut card = card_model_for(source, target, self.locale, activity);
+        model.restrict_app_card(&mut card);
         if matches!(&self.page, super::root::Page::App(id) if id == &open.id) {
             card.menu
                 .retain(|item| item.action != hedgerow_ui_model::MenuAction::Details);

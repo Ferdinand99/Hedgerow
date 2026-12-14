@@ -7,7 +7,7 @@
 #[path = "../../../core/tests/support/tls_server.rs"]
 pub mod tls_server;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -257,12 +257,15 @@ pub const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x
 
 type DetectHook =
     dyn Fn(Option<Installation>) -> Result<Option<Installation>, PlatformError> + Send + Sync;
+type InstallHook = dyn Fn(&AppId, &Version) -> Result<(), PlatformError> + Send + Sync;
 
 #[derive(Default)]
 pub struct FakeInner {
     pub installed: Mutex<Vec<Version>>,
     pub installed_names: Mutex<Vec<String>>,
     pub current: Mutex<Option<Installation>>,
+    other_apps: Mutex<HashMap<AppId, Installation>>,
+    running_apps: Mutex<HashSet<PathBuf>>,
     pub running: AtomicBool,
     pub uninstalls: AtomicUsize,
     pub opens: AtomicUsize,
@@ -277,6 +280,7 @@ pub struct FakeInner {
     pub detect_hook: Mutex<Option<Arc<DetectHook>>>,
     pub mutation_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     pub installed_version_override: Mutex<Option<Version>>,
+    pub install_hook: Mutex<Option<Arc<InstallHook>>>,
 }
 
 /// A platform that records what it is asked to do. It only ever installs a `VerifiedArtifact`,
@@ -303,6 +307,25 @@ impl Fake {
 
     pub fn current(&self) -> Option<Installation> {
         self.0.current.lock().unwrap().clone()
+    }
+
+    pub fn set_app_installation(&self, id: &AppId, inst: Option<Installation>) {
+        if id.as_str() == "nimble-newt" {
+            self.set_installation(inst);
+        } else if let Some(inst) = inst {
+            self.0.other_apps.lock().unwrap().insert(id.clone(), inst);
+        } else {
+            self.0.other_apps.lock().unwrap().remove(id);
+        }
+    }
+
+    pub fn set_running_at(&self, location: PathBuf, running: bool) {
+        let mut apps = self.0.running_apps.lock().unwrap();
+        if running {
+            apps.insert(location);
+        } else {
+            apps.remove(&location);
+        }
     }
 
     pub fn uninstalls(&self) -> usize {
@@ -360,9 +383,8 @@ impl Platform for Fake {
         if self.0.fail_detect.load(Ordering::SeqCst) {
             return Err(PlatformError::Io("the registry could not be read".into()));
         }
-        // Only the first app is ever installed in these tests.
         if app.id.as_str() != "nimble-newt" {
-            return Ok(None);
+            return Ok(self.0.other_apps.lock().unwrap().get(&app.id).cloned());
         }
         let found = self.current();
         let hook = self.0.detect_hook.lock().unwrap().clone();
@@ -372,17 +394,18 @@ impl Platform for Fake {
         }
     }
 
-    fn is_running(&self, _inst: &Installation) -> bool {
+    fn is_running(&self, inst: &Installation) -> bool {
         let hook = self.0.running_hook.lock().unwrap().clone();
         if let Some(hook) = hook {
             hook();
         }
         self.0.running.load(Ordering::SeqCst)
+            || self.0.running_apps.lock().unwrap().contains(&inst.location)
     }
 
     fn install(
         &self,
-        _app: &hedgerow_catalog::AppEntry,
+        app: &hedgerow_catalog::AppEntry,
         mut artifact: VerifiedArtifact,
         _existing: Option<&Installation>,
     ) -> Result<Installation, PlatformError> {
@@ -395,6 +418,10 @@ impl Platform for Fake {
             Some(artifact.file_name())
         );
         self.during_mutation();
+        let hook = self.0.install_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(&app.id, artifact.version())?;
+        }
         self.0
             .installed
             .lock()
@@ -418,25 +445,25 @@ impl Platform for Fake {
             kind: InstallKind::NsisUser,
             managed: Managed::ByLauncher,
             version: Some(artifact.version().clone()),
-            location: PathBuf::from("/apps/nimble-newt"),
+            location: PathBuf::from(format!("/apps/{}", app.id)),
         };
         let mut observed = inst.clone();
         if let Some(version) = self.0.installed_version_override.lock().unwrap().clone() {
             observed.version = Some(version);
         }
-        self.set_installation(Some(observed));
+        self.set_app_installation(&app.id, Some(observed));
         Ok(inst)
     }
 
     fn uninstall(
         &self,
-        _app: &hedgerow_catalog::AppEntry,
+        app: &hedgerow_catalog::AppEntry,
         _inst: &Installation,
     ) -> Result<(), PlatformError> {
         self.during_mutation();
         self.0.uninstalls.fetch_add(1, Ordering::SeqCst);
         if !self.0.keep_after_uninstall.load(Ordering::SeqCst) {
-            self.set_installation(None);
+            self.set_app_installation(&app.id, None);
         }
         Ok(())
     }
@@ -469,6 +496,7 @@ pub struct Options {
     /// The version in `latest.json` of the apps.
     pub latest: &'static str,
     pub installed: Option<Installation>,
+    pub partridge: Option<Installation>,
     pub min_launcher: &'static str,
     pub launcher: &'static str,
     /// Put into the data folder before the backend starts.
@@ -480,6 +508,7 @@ pub struct Options {
     /// The clock when the backend starts.
     pub clock: &'static str,
     pub mutation_timeout: Option<Duration>,
+    pub self_update: Option<SelfUpdateDeps>,
 }
 
 impl Default for Options {
@@ -487,6 +516,7 @@ impl Default for Options {
         Options {
             latest: "1.2.3",
             installed: None,
+            partridge: None,
             min_launcher: "0.1.0",
             launcher: "1.0.0",
             before_start: None,
@@ -495,6 +525,7 @@ impl Default for Options {
             fail_detect: false,
             clock: "2026-12-14T00:00:00Z",
             mutation_timeout: None,
+            self_update: None,
         }
     }
 }
@@ -546,6 +577,7 @@ impl World {
         };
         let fake = Fake::default();
         fake.set_installation(options.installed);
+        fake.set_app_installation(&id("patient-partridge"), options.partridge);
         fake.0
             .fail_detect
             .store(options.fail_detect, Ordering::SeqCst);
@@ -563,7 +595,7 @@ impl World {
             launcher_version: ver(options.launcher),
             target: options.target,
             instance_lock,
-            self_update: SelfUpdateDeps::disabled(),
+            self_update: options.self_update.unwrap_or_else(SelfUpdateDeps::disabled),
             url_map: Some(url_map(port)),
             mutation_timeout: options.mutation_timeout,
         };

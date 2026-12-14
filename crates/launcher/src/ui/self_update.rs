@@ -17,12 +17,19 @@ impl RootView {
     /// What the pill says now, or `None` when there is nothing to say (read by the tests).
     pub(crate) fn self_update_view(&self, cx: &gpui::App) -> Option<SelfUpdateModel> {
         let model = self.model.read(cx);
-        self_update_model(
+        let mut view = self_update_model(
             &model.self_update,
             self.locale,
             cfg!(target_os = "macos"),
             model.apps_busy(),
-        )
+        )?;
+        if model.queue_busy() {
+            if let Some(button) = &mut view.button {
+                button.enabled = false;
+                view.hint = Some(t(self.locale, "queue.wait").into());
+            }
+        }
+        Some(view)
     }
 
     // ---- what the buttons do ------------------------------------------------------------

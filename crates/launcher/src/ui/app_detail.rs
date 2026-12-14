@@ -44,7 +44,9 @@ impl RootView {
                     .as_ref()
                     .map(|s| s.news.as_slice())
                     .unwrap_or(&[]);
-                let detail = detail_model_for(card, target, locale, dark, activity, news);
+                let mut detail = detail_model_for(card, target, locale, dark, activity, news);
+                model.restrict_app_card(&mut detail.card);
+                detail.can_uninstall &= !model.app_commands_blocked();
                 let icon_picture = model.picture(&card.entry.icon_url).cloned();
                 let shots: Vec<(Picture, String)> = detail
                     .screenshots

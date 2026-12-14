@@ -1,0 +1,353 @@
+mod support;
+
+use std::path::PathBuf;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
+
+use hedgerow_backend::{
+    AppUpdate, Command, Event, OpErrorKind, QueueItemStatus as Status, SelfUpdateDeps,
+    SelfUpdateState, UpdateCheckStatus, UpdateQueue,
+};
+use hedgerow_core::AppStatus;
+use hedgerow_platform::PlatformError;
+use support::tls_server::Reply;
+use support::*;
+use tokio::sync::Notify;
+
+const NEWT: &str = "nimble-newt";
+const PARTRIDGE: &str = "patient-partridge";
+const NEWT_LATEST: &str =
+    "/github.com/Ferdinand99/Nimble-Newt/releases/latest/download/latest.json";
+const PARTRIDGE_LATEST: &str =
+    "/github.com/Ferdinand99/Patient-Partridge/releases/latest/download/latest.json";
+
+fn options() -> Options {
+    let mut other = nsis_user("1.2.2");
+    other.location = PathBuf::from("/apps/patient-partridge");
+    Options {
+        installed: Some(nsis_user("1.2.2")),
+        partridge: Some(other),
+        ..Options::default()
+    }
+}
+
+fn updates() -> Command {
+    Command::StartUpdates(
+        [NEWT, PARTRIDGE]
+            .into_iter()
+            .map(|app| AppUpdate {
+                id: id(app),
+                version: ver("1.2.3"),
+            })
+            .collect(),
+    )
+}
+
+async fn checked(w: &World) {
+    wait_state(&w.handle, |s| {
+        s.update_check.status == UpdateCheckStatus::Complete && s.update_check.checked.len() == 2
+    })
+    .await;
+}
+
+async fn queue_event(w: &World, accept: impl Fn(&UpdateQueue) -> bool) -> UpdateQueue {
+    loop {
+        if let Event::UpdateQueue(queue) = next_event(&w.handle).await {
+            if accept(&queue) {
+                return queue;
+            }
+        }
+    }
+}
+
+fn statuses(queue: &UpdateQueue) -> Vec<Status> {
+    queue.items.iter().map(|row| row.status).collect()
+}
+
+fn hold_first(w: &World) -> (Arc<Notify>, mpsc::Sender<()>, Arc<Mutex<Vec<String>>>) {
+    let (release, released) = mpsc::channel();
+    let released = Mutex::new(Some(released));
+    let started = Arc::new(Notify::new());
+    let order = Arc::new(Mutex::new(Vec::new()));
+    *w.fake.0.install_hook.lock().unwrap() = Some(Arc::new({
+        let started = Arc::clone(&started);
+        let order = Arc::clone(&order);
+        move |app, _| {
+            order.lock().unwrap().push(app.to_string());
+            if app.as_str() == NEWT {
+                if let Some(released) = released.lock().unwrap().take() {
+                    started.notify_one();
+                    released.recv_timeout(Duration::from_secs(15)).unwrap();
+                }
+            }
+            Ok(())
+        }
+    }));
+    (started, release, order)
+}
+
+async fn wait_started(started: &Notify) {
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn queue_holds_exclusive_admission_through_a_timed_out_worker() {
+    let w = World::start(Options {
+        mutation_timeout: Some(Duration::from_millis(50)),
+        ..options()
+    })
+    .await;
+    checked(&w).await;
+    let (started, release, order) = hold_first(&w);
+    w.send(updates());
+    wait_started(&started).await;
+    let unsettled = wait_state(&w.handle, |s| {
+        s.apps[0].view.status == AppStatus::DetectionFailed
+    })
+    .await;
+    assert!(!unsettled.update_check.checked.contains(&id(NEWT)));
+
+    w.send(updates());
+    loop {
+        if let Event::UpdateQueueRejected(kind) = next_event(&w.handle).await {
+            assert_eq!(kind, OpErrorKind::Busy);
+            break;
+        }
+    }
+    w.send(Command::Install(id(PARTRIDGE)));
+    w.expect_error(PARTRIDGE, OpErrorKind::Busy).await;
+    w.send(Command::Uninstall(id(NEWT)));
+    w.expect_error(NEWT, OpErrorKind::Busy).await;
+    for command in [Command::Relaunch, Command::InstallSelfUpdate] {
+        w.send(command);
+        loop {
+            if let Event::SelfUpdate(state) = next_event(&w.handle).await {
+                assert_eq!(state, SelfUpdateState::Failed(OpErrorKind::Busy));
+                break;
+            }
+        }
+    }
+    assert_eq!(&*order.lock().unwrap(), &[NEWT]);
+    assert_eq!(w.download_hits(), 1);
+
+    release.send(()).unwrap();
+    let done = queue_event(&w, |q| !q.active).await;
+    assert_eq!(statuses(&done), [Status::Updated, Status::Updated]);
+    assert_eq!(&*order.lock().unwrap(), &[NEWT, PARTRIDGE]);
+    assert_eq!(w.fake.installed_versions(), [ver("1.2.3"), ver("1.2.3")]);
+}
+
+#[tokio::test]
+async fn stopping_keeps_the_current_update_and_retry_takes_only_the_waiting_app() {
+    let w = World::start(options()).await;
+    checked(&w).await;
+    let (started, release, order) = hold_first(&w);
+    w.send(updates());
+    wait_started(&started).await;
+    w.send(Command::StopUpdates);
+    let stopping = queue_event(&w, |q| q.stopping).await;
+    assert_eq!(statuses(&stopping), [Status::Running, Status::Stopped]);
+    release.send(()).unwrap();
+    let stopped = queue_event(&w, |q| !q.active).await;
+    assert_eq!(statuses(&stopped), [Status::Updated, Status::Stopped]);
+    assert_eq!(&*order.lock().unwrap(), &[NEWT]);
+
+    w.send(Command::RetryUpdates);
+    let recovered = queue_event(&w, |q| !q.active).await;
+    assert_eq!(statuses(&recovered), [Status::Updated, Status::Updated]);
+    assert_eq!(&*order.lock().unwrap(), &[NEWT, PARTRIDGE]);
+}
+
+#[tokio::test]
+async fn the_second_app_is_rechecked_against_the_frozen_offer() {
+    for already_current in [false, true] {
+        let w = World::start(options()).await;
+        checked(&w).await;
+        let (started, release, order) = hold_first(&w);
+        w.send(updates());
+        wait_started(&started).await;
+        if already_current {
+            w.fake
+                .set_app_installation(&id(PARTRIDGE), Some(nsis_user("1.2.3")));
+        } else {
+            publish_release(&w.routes, w.server.port, PARTRIDGE, "1.2.4", app_key());
+        }
+        release.send(()).unwrap();
+        let done = queue_event(&w, |q| !q.active).await;
+        let expected = if already_current {
+            Status::AlreadyCurrent
+        } else {
+            Status::OfferChanged
+        };
+        assert_eq!(statuses(&done), [Status::Updated, expected]);
+        assert!(!done.items[1].status.can_retry());
+        assert_eq!(&*order.lock().unwrap(), &[NEWT]);
+        assert_eq!(w.download_hits(), 1);
+    }
+}
+
+#[tokio::test]
+async fn an_app_that_updates_itself_during_the_download_is_not_reinstalled() {
+    let downloading = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let w = World::start_with_routes(options(), |routes| {
+        routes.set(
+            "/dl/nimble-newt/setup.exe",
+            Reply::Held {
+                started: downloading.clone(),
+                release: release.clone(),
+                bytes: payload(),
+            },
+        );
+    })
+    .await;
+    checked(&w).await;
+    w.send(updates());
+    wait_started(&downloading).await;
+    w.fake.set_installation(Some(nsis_user("1.2.4")));
+    release.notify_one();
+    let done = queue_event(&w, |q| !q.active).await;
+    assert_eq!(statuses(&done), [Status::AlreadyCurrent, Status::Updated]);
+    assert_eq!(
+        w.fake.current().and_then(|inst| inst.version),
+        Some(ver("1.2.4"))
+    );
+    assert_eq!(w.fake.installed_versions(), [ver("1.2.3")]);
+}
+
+#[tokio::test]
+async fn local_network_and_running_app_errors_leave_only_the_failed_item_to_retry() {
+    for (network, failing) in [
+        (false, NEWT),
+        (false, PARTRIDGE),
+        (true, NEWT),
+        (true, PARTRIDGE),
+    ] {
+        let w = World::start(options()).await;
+        checked(&w).await;
+        let location = PathBuf::from(format!("/apps/{failing}"));
+        if network {
+            let url = if failing == NEWT {
+                NEWT_LATEST
+            } else {
+                PARTRIDGE_LATEST
+            };
+            w.routes.set(url, Reply::Status(503));
+        } else {
+            w.fake.set_running_at(location.clone(), true);
+        }
+        w.send(updates());
+        let done = queue_event(&w, |q| !q.active).await;
+        let reason = if network {
+            OpErrorKind::Other
+        } else {
+            OpErrorKind::AppRunning
+        };
+        for row in done.items {
+            let expected = if row.update.id.as_str() == failing {
+                Status::Failed(reason)
+            } else {
+                Status::Updated
+            };
+            assert_eq!(row.status, expected);
+        }
+        assert_eq!(w.fake.installed_versions(), [ver("1.2.3")]);
+
+        if network {
+            publish_release(&w.routes, w.server.port, failing, "1.2.3", app_key());
+        } else {
+            w.fake.set_running_at(location, false);
+        }
+        w.send(Command::RetryUpdates);
+        let recovered = queue_event(&w, |q| !q.active).await;
+        assert_eq!(statuses(&recovered), [Status::Updated, Status::Updated]);
+        assert_eq!(w.fake.installed_versions(), [ver("1.2.3"), ver("1.2.3")]);
+    }
+}
+
+#[tokio::test]
+async fn expiration_during_an_install_stops_the_next_app() {
+    let w = World::start(options()).await;
+    checked(&w).await;
+    let (started, release, order) = hold_first(&w);
+    w.send(updates());
+    wait_started(&started).await;
+    w.set_clock("2027-02-01T00:00:00Z");
+    release.send(()).unwrap();
+    let done = queue_event(&w, |q| !q.active).await;
+    assert_eq!(
+        statuses(&done),
+        [
+            Status::Updated,
+            Status::Failed(OpErrorKind::CatalogOutdated)
+        ]
+    );
+    assert_eq!(&*order.lock().unwrap(), &[NEWT]);
+    assert_eq!(w.download_hits(), 1);
+}
+
+#[tokio::test]
+async fn signature_catalog_and_space_failures_stop_before_the_next_app() {
+    for kind in [
+        OpErrorKind::SignatureInvalid,
+        OpErrorKind::CatalogOutdated,
+        OpErrorKind::DiskFull,
+    ] {
+        let w = World::start(options()).await;
+        checked(&w).await;
+        match kind {
+            OpErrorKind::SignatureInvalid => {
+                publish_release(&w.routes, w.server.port, NEWT, "1.2.3", stranger());
+            }
+            OpErrorKind::CatalogOutdated => w.set_clock("2027-02-01T00:00:00Z"),
+            OpErrorKind::DiskFull => {
+                *w.fake.0.install_hook.lock().unwrap() = Some(Arc::new(|_, _| {
+                    Err(PlatformError::Io("no space left on device".into()))
+                }));
+            }
+            _ => unreachable!(),
+        }
+        w.send(updates());
+        let stopped = queue_event(&w, |q| !q.active).await;
+        assert_eq!(statuses(&stopped), [Status::Failed(kind), Status::Stopped]);
+        assert!(w.fake.installed_versions().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_pending_relaunch_excludes_a_new_app_queue() {
+    let mut opts = options();
+    opts.self_update = Some(SelfUpdateDeps {
+        key: Some(app_key().public.clone()),
+        exe: None,
+        schedule: None,
+    });
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let w = World::start_with_routes(opts, |routes| {
+        routes.set(
+            "/github.com/Ferdinand99/Hedgerow/releases/latest/download/latest.json",
+            Reply::Held {
+                started: started.clone(),
+                release: release.clone(),
+                bytes: b"{}".to_vec(),
+            },
+        );
+    })
+    .await;
+    checked(&w).await;
+    w.send(Command::CheckSelfUpdate { manual: true });
+    wait_started(&started).await;
+    w.send(Command::Relaunch);
+    w.send(updates());
+    loop {
+        if let Event::UpdateQueueRejected(kind) = next_event(&w.handle).await {
+            assert_eq!(kind, OpErrorKind::Busy);
+            break;
+        }
+    }
+    assert!(w.fake.installed_versions().is_empty());
+    release.notify_one();
+}

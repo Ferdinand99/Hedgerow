@@ -4,10 +4,10 @@ use gpui::{
     div, prelude::*, px, AnyElement, Context, ElementId, FontWeight, IntoElement, Role,
     SharedString, Window,
 };
-use hedgerow_backend::AppCard;
+use hedgerow_backend::{AppCard, Command};
 use hedgerow_catalog::AppId;
 use hedgerow_ui_model::{
-    card_model_for, filter_apps, format, library, t, update_row, CardModel, UpdatesStatus,
+    card_model_for, filter_apps, format, library, t, tf, update_row, CardModel, UpdatesStatus,
 };
 
 use super::app_card::{screenshot_alt, AppCardView};
@@ -37,7 +37,8 @@ impl RootView {
         ids.iter()
             .filter_map(|id| {
                 let source = model.card(id)?;
-                let card = card_model_for(source, target, self.locale, model.activity(id));
+                let mut card = card_model_for(source, target, self.locale, model.activity(id));
+                model.restrict_app_card(&mut card);
                 let wanted = if dark {
                     hedgerow_catalog::Theme::Dark
                 } else {
@@ -500,23 +501,38 @@ impl RootView {
         let locale = self.locale;
         let root = cx.entity().downgrade();
         let width = self.card_width(window, 1);
-        let (offers, managed_elsewhere, summary, status, last_success) = {
+        let (
+            offers,
+            managed_elsewhere,
+            summary,
+            status,
+            last_success,
+            approved,
+            can_start,
+            queue_busy,
+        ) = {
             let model = self.model.read(cx);
             let updates = model.app_updates();
             let state = model.state.as_ref();
             let target = state.and_then(|s| s.target);
             let news = state.map_or(&[][..], |s| s.news.as_slice());
-            let row = |source: &AppCard, update| AppCardView {
-                root: root.clone(),
-                theme: self.theme,
-                locale,
-                card: card_model_for(source, target, locale, model.activity(&source.entry.id)),
-                icon: model.picture(&source.entry.icon_url).cloned(),
-                shot: None,
-                width,
-                list: true,
-                update,
+            let row = |source: &AppCard, update| {
+                let mut card =
+                    card_model_for(source, target, locale, model.activity(&source.entry.id));
+                model.restrict_app_card(&mut card);
+                AppCardView {
+                    root: root.clone(),
+                    theme: self.theme,
+                    locale,
+                    card,
+                    icon: model.picture(&source.entry.icon_url).cloned(),
+                    shot: None,
+                    width,
+                    list: true,
+                    update,
+                }
             };
+            let busy = model.busy_apps();
             (
                 updates
                     .apps
@@ -528,9 +544,12 @@ impl RootView {
                     .iter()
                     .map(|source| row(source, None))
                     .collect::<Vec<_>>(),
-                updates.summary(&model.busy_apps(), target),
+                updates.summary(&busy, target),
                 updates.status,
                 updates.last_success_text(locale),
+                updates.approved_updates(&busy),
+                model.can_start_update_queue(),
+                model.app_commands_blocked(),
             )
         };
         let can_check = status != UpdatesStatus::Checking;
@@ -551,6 +570,7 @@ impl RootView {
             }))
         });
         let has_offers = !offers.is_empty();
+        let queue = self.render_update_queue(cx);
         let body = if !has_offers {
             self.empty_message(status.text(locale)).into_any_element()
         } else {
@@ -576,18 +596,47 @@ impl RootView {
             .when_some(last_success, |page, text| {
                 page.child(div().text_color(self.theme.text_secondary).child(text))
             })
-            .when(has_offers, |page| {
+            .when(has_offers && !queue_busy, |page| {
                 page.child(
                     div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap(px(8.0))
                         .debug_selector(|| "updates-summary".into())
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(summary.text(locale)),
+                        .child(summary.text(locale))
+                        .when(approved.len() > 1, |summary| {
+                            let label = tf(
+                                locale,
+                                "queue.update_all",
+                                &[("count", &approved.len().to_string())],
+                            );
+                            summary.child(
+                                button(
+                                    "queue-start",
+                                    label,
+                                    ButtonKind::Primary,
+                                    can_start,
+                                    36.0,
+                                    &self.theme,
+                                )
+                                .debug_selector(|| "queue-start".into())
+                                .when(can_start, |b| {
+                                    b.on_click(cx.listener(move |view, _, _, cx| {
+                                        view.send(Command::StartUpdates(approved.clone()), cx);
+                                    }))
+                                }),
+                            )
+                        }),
                 )
                 .when(status == UpdatesStatus::Incomplete, |page| {
                     page.child(div().text_color(self.theme.warn).child(status.text(locale)))
                 })
             })
-            .child(body)
+            .children(queue)
+            .when(has_offers || !queue_busy, |page| page.child(body))
             .when(!managed_elsewhere.is_empty(), |page| {
                 page.child(
                     div()

@@ -62,6 +62,8 @@ pub use state::{
 use std::path::PathBuf;
 
 pub use hedgerow_catalog::AppId;
+mod update_queue;
+pub use update_queue::{AppUpdate, QueueItem, QueueItemStatus, UpdateQueue};
 use url::Url;
 
 /// What the window asks for.
@@ -71,6 +73,12 @@ pub enum Command {
     Refresh,
     /// Install the app, or update it to the newest release.
     Install(AppId),
+    /// Process this exact sequence of versions with one app install at a time.
+    StartUpdates(Vec<AppUpdate>),
+    /// Allow the current operation to settle, then leave the remaining items waiting for a retry.
+    StopUpdates,
+    /// Try the remaining eligible items again, keeping their previously approved versions.
+    RetryUpdates,
     Uninstall(AppId),
     Open(AppId),
     /// Open the page of the app on `hedgerow.tools` in the browser.
@@ -131,6 +139,8 @@ pub enum Event {
     /// How the update of the launcher itself stands. Not about an app, so it never comes as
     /// `Failed`.
     SelfUpdate(SelfUpdateState),
+    UpdateQueue(UpdateQueue),
+    UpdateQueueRejected(OpErrorKind),
 }
 
 /// The two ends of the channels to the backend.

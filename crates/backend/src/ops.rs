@@ -24,13 +24,15 @@ use std::time::{Duration, Instant};
 
 use hedgerow_catalog::{AppId, Freshness};
 use hedgerow_core::{
-    app_view, check_offer, parse_latest, select_asset, signed_file_name_hint, verify_artifact,
-    AppStatus, Managed, Offer, UnavailableReason, MAX_ARTIFACT_BYTES, MAX_LATEST_BYTES,
+    app_view, check_artifact_metadata, check_offer, parse_latest, select_asset,
+    signed_file_name_hint, verify_artifact, AppStatus, Installation, Managed, Offer,
+    UnavailableReason, MAX_ARTIFACT_BYTES, MAX_LATEST_BYTES,
 };
+use semver::Version;
 use tokio::sync::watch;
 use url::Url;
 
-use crate::engine::Ctx;
+use crate::engine::{Ctx, OpGuard};
 use crate::errors::{OpError, OpErrorKind};
 use crate::fsutil::ensure_private_dir;
 use crate::state::installer_kind;
@@ -46,6 +48,37 @@ const UNINSTALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often a progress event is sent while a download goes on.
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
+
+pub(crate) enum InstallOutcome {
+    Installed,
+    Current,
+    OfferChanged,
+}
+
+fn queued_position(
+    installed: Option<&Installation>,
+    approved: &Version,
+) -> Result<Option<InstallOutcome>, OpError> {
+    let inst = installed
+        .ok_or_else(|| OpError::new(OpErrorKind::NotAvailable, "the app is no longer installed"))?;
+    if inst.managed != Managed::ByLauncher {
+        return Err(OpError::new(
+            OpErrorKind::ManagedElsewhere,
+            "this installation is now managed elsewhere",
+        ));
+    }
+    let version = inst
+        .version
+        .as_ref()
+        .ok_or_else(|| OpError::other("the installed version could not be read"))?;
+    if version == approved || version.cmp_precedence(approved).is_gt() {
+        return Ok(Some(InstallOutcome::Current));
+    }
+    if version.cmp_precedence(approved).is_eq() {
+        return Ok(Some(InstallOutcome::OfferChanged));
+    }
+    Ok(None)
+}
 
 /// Removes a folder when it is dropped.
 struct CleanupDir(PathBuf);
@@ -138,8 +171,13 @@ fn open_in_browser(url: &Url) -> Result<(), OpError> {
 
 impl Ctx {
     /// Installs the newest release of the app, or updates it to that.
-    pub(crate) async fn install(self: &Arc<Self>, id: &AppId) -> Result<(), OpError> {
-        let (guard, cancel) = self.acquire(id, true)?;
+    pub(crate) async fn install(
+        self: &Arc<Self>,
+        id: &AppId,
+        guard: Arc<OpGuard>,
+        cancel: watch::Receiver<bool>,
+        approved: Option<&Version>,
+    ) -> Result<InstallOutcome, OpError> {
         // The folders were checked at the start; a failed check stays failed, and they are
         // looked at again now, since they are what everything below is written to.
         if !self.lock_shared().storage_ok {
@@ -149,7 +187,7 @@ impl Ctx {
             ));
         }
         ensure_private_dir(&self.data_dir)?;
-        let (app, freshness) = self.app_entry(id)?;
+        let (app, freshness) = self.app_entry_for_install(id, approved.is_some())?;
         if freshness != Freshness::Fresh {
             return Err(outdated(freshness));
         }
@@ -157,6 +195,14 @@ impl Ctx {
             OpError::new(OpErrorKind::NotAvailable, "this system is not supported")
         })?;
         let existing = self.detect_one(&app).await?;
+        if let Some(approved) = approved {
+            if let Some(outcome) = queued_position(existing.as_ref(), approved)? {
+                return Ok(outcome);
+            }
+            if approved.cmp_precedence(&app.latest_version).is_lt() {
+                return Ok(InstallOutcome::OfferChanged);
+            }
+        }
 
         // The rules of the buttons, so that a command that arrives some other way is refused the
         // same way.
@@ -212,13 +258,19 @@ impl Ctx {
             .await
             .map_err(OpError::from_release_net)?;
         let manifest = parse_latest(&bytes)?;
+        if approved.is_some_and(|approved| approved != &manifest.version) {
+            return Ok(InstallOutcome::OfferChanged);
+        }
         let installed_version = existing.as_ref().and_then(|i| i.version.as_ref());
         let version = match check_offer(&manifest, &app.min_version, installed_version)? {
-            Offer::UpToDate => return Ok(()),
+            Offer::UpToDate => return Ok(InstallOutcome::Current),
             Offer::Available(version) => version,
         };
         let asset = select_asset(&manifest, target)?.clone();
         let kind = installer_kind(target);
+        if approved.is_some() {
+            check_artifact_metadata(&asset.signature, &version, kind)?;
+        }
 
         // The folder of this operation. The file in it carries the name the signature gives:
         // the platform code runs an installer only when its name is the signed one.
@@ -262,6 +314,17 @@ impl Ctx {
             ));
         }
 
+        // An app can update itself or be removed during a long download. A queued update is
+        // only approved for an existing, managed installation that still needs this version.
+        let existing = if let Some(approved) = approved {
+            let observed = self.detect_one(&app).await?;
+            if let Some(outcome) = queued_position(observed.as_ref(), approved)? {
+                return Ok(outcome);
+            }
+            observed
+        } else {
+            existing
+        };
         self.send(Event::Progress {
             id: id.clone(),
             ev: OpEvent::Installing,
@@ -278,7 +341,7 @@ impl Ctx {
         }
         // The catalog may have been replaced while the file came down (it takes up to 45 minutes):
         // the app must still be in a fresh catalog, with the key the file was verified with.
-        let (current, now_fresh) = self.app_entry(id)?;
+        let (current, now_fresh) = self.app_entry_for_install(id, approved.is_some())?;
         if now_fresh != Freshness::Fresh {
             return Err(outdated(now_fresh));
         }
@@ -287,6 +350,9 @@ impl Ctx {
                 OpErrorKind::CatalogInvalid,
                 "the catalog changed while the file was downloaded; nothing was installed, try again",
             ));
+        }
+        if approved.is_some() && version.cmp_precedence(&current.latest_version).is_lt() {
+            return Ok(InstallOutcome::OfferChanged);
         }
         let platform = self.platform.clone();
         let entry = app.clone();
@@ -313,7 +379,7 @@ impl Ctx {
                 }
             }));
         }
-        Ok(())
+        Ok(InstallOutcome::Installed)
     }
 
     /// Downloads `url` to `path`, with progress events, a time limit and the possibility to
@@ -373,8 +439,11 @@ impl Ctx {
     }
 
     /// Removes the app with the uninstaller of the system. What the app keeps for the user stays.
-    pub(crate) async fn uninstall(self: &Arc<Self>, id: &AppId) -> Result<(), OpError> {
-        let (guard, _cancel) = self.acquire(id, false)?;
+    pub(crate) async fn uninstall(
+        self: &Arc<Self>,
+        id: &AppId,
+        guard: Arc<OpGuard>,
+    ) -> Result<(), OpError> {
         // An expired catalog is no reason to keep an app: only the entry is needed.
         let (app, _) = self.app_entry(id)?;
         let Some(inst) = self.detect_one(&app).await? else {
@@ -409,8 +478,11 @@ impl Ctx {
     }
 
     /// Starts the app.
-    pub(crate) async fn open(self: &Arc<Self>, id: &AppId) -> Result<(), OpError> {
-        let (guard, _cancel) = self.acquire(id, false)?;
+    pub(crate) async fn open(
+        self: &Arc<Self>,
+        id: &AppId,
+        guard: Arc<OpGuard>,
+    ) -> Result<(), OpError> {
         let (app, _) = self.app_entry(id)?;
         let Some(inst) = self.detect_one(&app).await? else {
             return Err(OpError::new(

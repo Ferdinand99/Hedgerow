@@ -58,7 +58,7 @@ use hedgerow_platform::windows::set_display_version_at;
 use semver::Version;
 use url::Url;
 
-use crate::engine::Ctx;
+use crate::engine::{Ctx, SelfWorkGuard};
 use crate::errors::{OpError, OpErrorKind};
 use crate::fsutil::ensure_private_dir;
 use crate::Event;
@@ -100,7 +100,6 @@ const MAX_SELF_BYTES: u64 = 300 * 1024 * 1024;
 /// The longest the download may take in all.
 const DOWNLOAD_DEADLINE: Duration = Duration::from_secs(45 * 60);
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(10 * 60);
-const RELAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 /// The longest release notes that are passed on. They are plain text from `latest.json`.
 const MAX_NOTES_CHARS: usize = 8000;
@@ -441,11 +440,10 @@ impl SelfUpdate {
 }
 
 /// What the window asked for, in the order it asked.
-#[derive(Debug, Clone, Copy)]
 pub(crate) enum SelfWork {
     Check { manual: bool },
-    Install,
-    Relaunch,
+    Install(SelfWorkGuard),
+    Relaunch(SelfWorkGuard),
 }
 
 /// What a check found.
@@ -493,7 +491,7 @@ impl Ctx {
 
     /// Sets the state and tells the window, also when it is the state that was told last: the
     /// answer to something that was asked for (the window may be showing a guess until it comes).
-    fn announce(&self, new: SelfUpdateState) {
+    pub(crate) fn announce(&self, new: SelfUpdateState) {
         *self
             .self_update
             .state
@@ -529,8 +527,8 @@ impl Ctx {
             let done = tokio::spawn(async move {
                 match work {
                     SelfWork::Check { manual } => ctx.check_self_update(manual).await,
-                    SelfWork::Install => ctx.install_self_update().await,
-                    SelfWork::Relaunch => ctx.relaunch_self().await,
+                    SelfWork::Install(_reservation) => ctx.install_self_update().await,
+                    SelfWork::Relaunch(_reservation) => ctx.relaunch_self().await,
                 }
             })
             .await;
@@ -854,12 +852,14 @@ impl Ctx {
             self.announce(SelfUpdateState::Failed(OpErrorKind::NotAvailable));
             return;
         };
-        match self
-            .blocking(RELAUNCH_TIMEOUT, move || relaunch_process(&place))
+        // Keep the reservation until the platform reports the result of the launch.
+        match tokio::task::spawn_blocking(move || relaunch_process(&place))
             .await
+            .map_err(|e| OpError::other(format!("the restart failed unexpectedly: {e}")))
             .and_then(|r| r)
         {
             Ok(()) => {
+                self.lock_busy().relaunch_started = true;
                 self.self_update.relaunched.store(true, Ordering::SeqCst);
                 self.announce(SelfUpdateState::Relaunching);
             }
