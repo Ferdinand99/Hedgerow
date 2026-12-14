@@ -17,7 +17,7 @@ use hedgerow_backend::{
 use hedgerow_catalog::AppId;
 use hedgerow_ui_model::{
     format, is_picture, message_for, picture_aspect, t, updates_status, Activity, CardModel,
-    Locale, MenuAction, SelfUpdateTracker, UpdatesModel,
+    Locale, MenuAction, PrimaryAction, SelfUpdateTracker, UpdatesModel,
 };
 use jiff::Timestamp;
 use url::Url;
@@ -78,6 +78,7 @@ pub struct LauncherModel {
     pub state: Option<LauncherState>,
     /// What the installs that are running have done so far.
     pub progress: HashMap<AppId, OpEvent>,
+    installing_slot: Option<AppId>,
     /// Apps that are being removed.
     pub uninstalling: HashSet<AppId>,
     pub update_queue: UpdateQueue,
@@ -126,6 +127,7 @@ impl LauncherModel {
             clock: Timestamp::now,
             state: None,
             progress: HashMap::new(),
+            installing_slot: None,
             uninstalling: HashSet::new(),
             update_queue: UpdateQueue::default(),
             queue_requested: false,
@@ -233,6 +235,21 @@ impl LauncherModel {
         self.queue_busy() || self.restart_requested || self.quit_requested
     }
 
+    pub fn install_blocked(&self) -> bool {
+        self.app_commands_blocked() || self.installing_slot.is_some() || !self.progress.is_empty()
+    }
+
+    /// The shared installer rules for buttons, counts, dots and versions offered for approval.
+    pub fn busy_for_updates(&self) -> HashSet<AppId> {
+        let mut busy = self.busy_apps();
+        if self.install_blocked() {
+            if let Some(state) = &self.state {
+                busy.extend(state.apps.iter().map(|app| app.entry.id.clone()));
+            }
+        }
+        busy
+    }
+
     pub fn can_start_update_queue(&self) -> bool {
         !self.apps_busy()
             && !self.app_commands_blocked()
@@ -242,10 +259,17 @@ impl LauncherModel {
     }
 
     pub fn restrict_app_card(&self, card: &mut CardModel) {
+        if let Some(primary) = card.primary.as_mut().filter(|primary| {
+            self.app_commands_blocked()
+                || (self.install_blocked()
+                    && matches!(
+                        primary.action,
+                        PrimaryAction::Install | PrimaryAction::Update
+                    ))
+        }) {
+            primary.enabled = false;
+        }
         if self.app_commands_blocked() {
-            if let Some(primary) = &mut card.primary {
-                primary.enabled = false;
-            }
             card.menu
                 .retain(|item| !matches!(item.action, MenuAction::Open | MenuAction::Uninstall));
         }
@@ -338,6 +362,10 @@ impl LauncherModel {
                 self.refreshing = state.update_check.status == UpdateCheckStatus::Checking;
                 self.state = Some(state);
             }
+            Event::InstallSlot(id) => {
+                self.installing_slot = id;
+                self.restart_if_free();
+            }
             Event::Progress { id, ev } => {
                 self.tracks.entry(id.clone()).or_insert_with(|| Track {
                     started: Instant::now(),
@@ -421,7 +449,10 @@ impl LauncherModel {
 
     /// Whether an app is being installed or removed.
     pub fn apps_busy(&self) -> bool {
-        self.queue_busy() || !self.progress.is_empty() || !self.uninstalling.is_empty()
+        self.queue_busy()
+            || self.installing_slot.is_some()
+            || !self.progress.is_empty()
+            || !self.uninstalling.is_empty()
     }
 
     /// The restart that the user asked for is due when the update is in place and no app is being
@@ -460,6 +491,10 @@ impl LauncherModel {
         eprintln!("hedgerow: {err}");
         self.refreshing = false;
         let name = id.as_ref().map(|id| self.app_name(id));
+        if err.kind == OpErrorKind::Busy && id.is_some() && id == self.installing_slot {
+            self.push_toast(message_for(&err, name.as_deref(), self.locale), cx);
+            return;
+        }
         if let Some(id) = &id {
             self.progress.remove(id);
             self.uninstalling.remove(id);

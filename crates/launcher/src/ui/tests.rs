@@ -279,16 +279,38 @@ fn update_overview_counts_enabled_buttons_and_separates_external_apps(cx: &mut T
     assert!(primary.right() <= gpui::px(crate::WINDOW_MIN_SIZE.0));
     h.cx.simulate_click(primary.center(), gpui::Modifiers::default());
     h.cx.run_until_parked();
-    assert_eq!(h.sent(), [Command::Install(newt)]);
+    assert_eq!(h.sent(), [Command::Install(newt.clone())]);
+    h.push(Event::InstallSlot(Some(newt.clone())));
 
     h.draw();
-    assert!(h.cx.debug_bounds("nav-update-count-1").is_some());
+    assert!(h.cx.debug_bounds("nav-update-count-1").is_none());
     assert!(h.cx.debug_bounds("nav-update-dot-nimble-newt").is_none());
+    assert!(h
+        .cx
+        .debug_bounds("nav-update-dot-patient-partridge")
+        .is_none());
     assert!(h.cx.debug_bounds("card-nimble-newt").is_some());
-    let busy = h.cx.debug_bounds("primary-nimble-newt").unwrap();
+    assert!(h.cx.debug_bounds("card-patient-partridge").is_some());
+    let busy = h.cx.debug_bounds("primary-patient-partridge").unwrap();
     h.cx.simulate_click(busy.center(), gpui::Modifiers::default());
     h.cx.run_until_parked();
     assert!(h.sent().is_empty());
+
+    h.push(Event::InstallSlot(None));
+    h.push(Event::Failed {
+        id: Some(newt),
+        err: OpError::new(OpErrorKind::Offline, "test"),
+    });
+    h.model.update(h.cx, |model, cx| {
+        model.uninstalling.insert(id("wise-wren"));
+        cx.notify();
+    });
+    h.draw();
+    assert!(h.cx.debug_bounds("nav-update-count-2").is_some());
+    let ready = h.cx.debug_bounds("primary-patient-partridge").unwrap();
+    h.cx.simulate_click(ready.center(), gpui::Modifiers::default());
+    h.cx.run_until_parked();
+    assert_eq!(h.sent(), [Command::Install(id("patient-partridge"))]);
 }
 
 #[gpui::test]

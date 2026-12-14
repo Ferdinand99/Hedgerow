@@ -28,10 +28,8 @@ impl RootView {
             let state = model.state.as_ref();
             let updates = model.app_updates();
             let busy = model.busy_apps();
-            let actionable: Vec<_> = updates
-                .actionable_apps(&busy)
-                .filter(|_| !model.app_commands_blocked())
-                .collect();
+            let busy_for_updates = model.busy_for_updates();
+            let actionable: Vec<_> = updates.actionable_apps(&busy_for_updates).collect();
             let update_count = actionable.len();
             let installed: Vec<(AppId, String, bool, Option<crate::model::Picture>)> = state
                 .map(|s| {

@@ -532,7 +532,7 @@ impl RootView {
                     update,
                 }
             };
-            let busy = model.busy_apps();
+            let busy = model.busy_for_updates();
             (
                 updates
                     .apps

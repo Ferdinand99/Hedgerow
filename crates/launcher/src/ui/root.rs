@@ -237,6 +237,7 @@ impl RootView {
             Command::StartUpdates(_) | Command::RetryUpdates if !model.can_start_update_queue() => {
                 return
             }
+            Command::Install(_) if model.install_blocked() => return,
             Command::Install(_) | Command::Uninstall(_) | Command::Open(_)
                 if model.app_commands_blocked() =>
             {
@@ -279,7 +280,7 @@ impl RootView {
             let model = self.model.read(cx);
             model
                 .app_updates()
-                .actionable_apps(&model.busy_apps())
+                .actionable_apps(&model.busy_for_updates())
                 .any(|app| &app.entry.id == id)
         };
         if actionable {

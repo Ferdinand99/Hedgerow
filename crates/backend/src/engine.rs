@@ -195,6 +195,7 @@ impl Drop for OpGuard {
         busy.cancels.remove(&self.id);
         if self.installing && busy.installing.as_ref() == Some(&self.id) {
             busy.installing = None;
+            self.ctx.send(Event::InstallSlot(None));
         }
     }
 }
@@ -413,6 +414,7 @@ impl Ctx {
                 ));
             }
             busy.installing = Some(id.clone());
+            self.send(Event::InstallSlot(Some(id.clone())));
         }
         busy.apps.insert(id.clone());
         let (tx, rx) = watch::channel(false);

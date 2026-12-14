@@ -118,6 +118,8 @@ pub enum OpEvent {
 pub enum Event {
     /// The whole state, whenever something in it changed.
     State(LauncherState),
+    /// The app that holds the shared installation slot, if any.
+    InstallSlot(Option<AppId>),
     Progress {
         id: AppId,
         ev: OpEvent,
