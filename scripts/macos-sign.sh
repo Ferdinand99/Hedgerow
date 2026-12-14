@@ -18,6 +18,9 @@
 # The certificate lives in a keychain made for this run, and the key file in a folder of its own;
 # both are deleted when the script ends, however it ends. Nothing here prints a secret.
 set -euo pipefail
+# Only the tools of the system: a step that ran before (an action that adds a folder to PATH) can not
+# put another program in their place, and the Apple tools below are called by their full path too.
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 
 die() {
   echo "macos-sign.sh: $*" >&2
@@ -39,48 +42,48 @@ done
 work="$(mktemp -d)"
 keychain="$work/signing.keychain-db"
 cleanup() {
-  security delete-keychain "$keychain" >/dev/null 2>&1 || true
+  /usr/bin/security delete-keychain "$keychain" >/dev/null 2>&1 || true
   rm -rf "$work"
 }
 trap cleanup EXIT
 
 # ---- the certificate, in a keychain of its own ---------------------------------------------------
 keychain_password="$(uuidgen)"
-security create-keychain -p "$keychain_password" "$keychain"
-security set-keychain-settings -lut 3600 "$keychain"
-security unlock-keychain -p "$keychain_password" "$keychain"
+/usr/bin/security create-keychain -p "$keychain_password" "$keychain"
+/usr/bin/security set-keychain-settings -lut 3600 "$keychain"
+/usr/bin/security unlock-keychain -p "$keychain_password" "$keychain"
 printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$work/certificate.p12"
-security import "$work/certificate.p12" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" \
+/usr/bin/security import "$work/certificate.p12" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" \
   -T /usr/bin/codesign -T /usr/bin/security >/dev/null
 rm -f "$work/certificate.p12"
 # Lets codesign use the key without asking (there is nobody to ask).
-security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" >/dev/null
+/usr/bin/security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" >/dev/null
 # The keychain is searched first, with the others after it (the chain of the certificate is built
 # from all of them). `cleanup` deletes the keychain when the script ends; the runner is thrown away
 # anyway, so the list is not restored.
 # shellcheck disable=SC2046
-security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+/usr/bin/security list-keychains -d user -s "$keychain" $(/usr/bin/security list-keychains -d user | tr -d '"')
 # Only the count is printed, never the name of the certificate.
-echo "Identities in the keychain: $(security find-identity -p codesigning "$keychain" | tail -1)"
+echo "Identities in the keychain: $(/usr/bin/security find-identity -p codesigning "$keychain" | tail -1)"
 
 sign() {
   # No --keychain: that would also keep codesign from the intermediate certificates of the system.
-  codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$@"
+  /usr/bin/codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$@"
 }
 
 # ---- sign the app, with the hardened runtime ------------------------------------------------------
 mkdir -p "$out"
 app="$out/Hedgerow.app"
 rm -rf "$app"
-ditto "$app_in" "$app"
+/usr/bin/ditto "$app_in" "$app"
 # No extended attributes or resource forks: they would break the seal.
-xattr -cr "$app"
+/usr/bin/xattr -cr "$app"
 # The program first, then the bundle that holds it.
 find "$app/Contents/MacOS" -type f | while read -r program; do
   sign --options runtime "$program"
 done
 sign --options runtime "$app"
-codesign --verify --deep --strict --verbose=2 "$app"
+/usr/bin/codesign --verify --deep --strict --verbose=2 "$app"
 
 # ---- notarize and staple --------------------------------------------------------------------------
 key_file="$work/AuthKey.p8"
@@ -92,16 +95,16 @@ printf '%s' "$APPLE_API_KEY_CONTENT" > "$key_file"
 notarize() {
   local file="$1" status submission notary_code
   set +e
-  xcrun notarytool submit "$file" --key "$key_file" --key-id "$APPLE_API_KEY" \
+  /usr/bin/xcrun notarytool submit "$file" --key "$key_file" --key-id "$APPLE_API_KEY" \
     --issuer "$APPLE_API_ISSUER" --wait --timeout 40m --output-format json > "$work/notary.json"
   notary_code=$?
   set -e
-  status="$(plutil -extract status raw -o - "$work/notary.json" 2>/dev/null || true)"
-  submission="$(plutil -extract id raw -o - "$work/notary.json" 2>/dev/null || true)"
+  status="$(/usr/bin/plutil -extract status raw -o - "$work/notary.json" 2>/dev/null || true)"
+  submission="$(/usr/bin/plutil -extract id raw -o - "$work/notary.json" 2>/dev/null || true)"
   echo "Notarization ${submission:-?}: ${status:-no answer} (exit status $notary_code)"
   if [ "$status" != "Accepted" ] || [ "$notary_code" -ne 0 ]; then
     if [ -n "$submission" ]; then
-      xcrun notarytool log "$submission" --key "$key_file" --key-id "$APPLE_API_KEY" \
+      /usr/bin/xcrun notarytool log "$submission" --key "$key_file" --key-id "$APPLE_API_KEY" \
         --issuer "$APPLE_API_ISSUER" || true
     else
       cat "$work/notary.json" 2>/dev/null || true
@@ -111,21 +114,21 @@ notarize() {
 }
 
 zip="$work/Hedgerow.zip"
-ditto -c -k --sequesterRsrc --keepParent "$app" "$zip"
+/usr/bin/ditto -c -k --sequesterRsrc --keepParent "$app" "$zip"
 notarize "$zip"
-xcrun stapler staple "$app"
-xcrun stapler validate "$app"
+/usr/bin/xcrun stapler staple "$app"
+/usr/bin/xcrun stapler validate "$app"
 
 # ---- the disk image: the notarized app and a way to the Applications folder -----------------------
 stage="$work/dmg"
 mkdir -p "$stage"
-ditto "$app" "$stage/Hedgerow.app"
+/usr/bin/ditto "$app" "$stage/Hedgerow.app"
 ln -s /Applications "$stage/Applications"
 dmg="$out/Hedgerow_${version}_universal.dmg"
 rm -f "$dmg"
 # hdiutil now and then says "Resource busy" on a runner.
 for attempt in 1 2 3; do
-  if hdiutil create -volname Hedgerow -srcfolder "$stage" -fs HFS+ -format UDZO -ov "$dmg" >/dev/null; then
+  if /usr/bin/hdiutil create -volname Hedgerow -srcfolder "$stage" -fs HFS+ -format UDZO -ov "$dmg" >/dev/null; then
     break
   fi
   [ "$attempt" -lt 3 ] || die "the disk image could not be made"
@@ -135,7 +138,7 @@ sign "$dmg"
 # The disk image is notarized and stapled too, so that Gatekeeper accepts it as it is (the app in it
 # is the notarized one).
 notarize "$dmg"
-xcrun stapler staple "$dmg"
-xcrun stapler validate "$dmg"
+/usr/bin/xcrun stapler staple "$dmg"
+/usr/bin/xcrun stapler validate "$dmg"
 rm -f "$key_file"
 echo "Signed and notarized $app and $dmg"

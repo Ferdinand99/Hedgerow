@@ -35,7 +35,8 @@
 # environment, so the dependencies of the tool (which should stay few) can see it.
 #
 # A dry run (Run workflow, on main) does all of this on the code of main, with the version
-# 0.0.0-dryrun, and uploads nothing: no draft, no tag, no release.
+# 0.0.0-dryrun. It creates no tag, no draft and no release, and attaches nothing to any release. It
+# does pass workflow artifacts between its own jobs; they are kept for the retention time of the run.
 name: Release
 
 on:
@@ -229,6 +230,13 @@ jobs:
     permissions:
       contents: read
     steps:
+      # Only the scripts of the repository (the hash check), nothing is compiled.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.release-please.outputs.tag_name || github.sha }}
+          sparse-checkout: scripts
+          persist-credentials: false
+          submodules: false
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: hedgerow-tool
