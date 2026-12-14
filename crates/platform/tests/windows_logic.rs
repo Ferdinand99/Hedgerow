@@ -11,9 +11,10 @@ use hedgerow_catalog::WindowsTarget;
 use hedgerow_core::ArtifactKind;
 use hedgerow_platform::running::windows_path_is_under;
 use hedgerow_platform::windows::{
-    classify, downloads_dir_in, exe_path, nsis_install_args, nsis_uninstall_args,
-    set_display_version, uninstall_tail, uninstaller_path, Hive, MsixSource, OpenTarget,
-    RegistrySource, UninstallEntry, WindowsPlatform,
+    classify, downloads_dir_in, exe_path, install_location_is, nsis_install_args,
+    nsis_uninstall_args, set_display_version, set_display_version_at, uninstall_tail,
+    uninstaller_path, Hive, MsixSource, OpenTarget, RegistrySource, UninstallEntry,
+    WindowsPlatform,
 };
 use hedgerow_platform::{InstallKind, Installation, Managed, PlatformError};
 use support::*;
@@ -1476,4 +1477,30 @@ fn an_entry_without_install_location_is_neither_found_nor_removed() {
         Err(PlatformError::NotManagedByLauncher)
     );
     assert!(calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn the_display_version_is_written_only_for_the_entry_of_the_same_folder() {
+    let dir = Path::new(r"C:\Users\u\AppData\Local\Hedgerow");
+    // The installer writes the folder in quotes; case and a closing separator do not matter.
+    assert!(install_location_is(
+        r#""C:\Users\u\AppData\Local\Hedgerow""#,
+        dir
+    ));
+    assert!(install_location_is(
+        r"c:\users\U\appdata\local\hedgerow\",
+        dir
+    ));
+    assert!(!install_location_is(
+        r#""C:\Users\u\Downloads\Hedgerow""#,
+        dir
+    ));
+    assert!(!install_location_is("", dir));
+    assert!(!install_location_is(r"C:\Users\u\AppData\Local", dir));
+    assert!(set_display_version_at("a\\b", &ver("1.0.0"), dir).is_err());
+    #[cfg(not(windows))]
+    assert_eq!(
+        set_display_version_at("Hedgerow", &ver("1.0.0"), dir),
+        Err(PlatformError::NotSupported)
+    );
 }

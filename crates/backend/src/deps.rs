@@ -14,6 +14,7 @@ use semver::Version;
 
 use crate::errors::OpError;
 use crate::instance::InstanceLock;
+use crate::self_update::SelfUpdateDeps;
 
 /// Changes an address before it is fetched. Only the tests have one: it sends the addresses of
 /// the catalog and of the releases to a local server. What it gives is still checked against the
@@ -42,6 +43,8 @@ pub struct AppDeps {
     /// unfinished installs when it starts, which is only right while no other launcher runs, so it
     /// can not be started without the lock; it keeps it until it stops.
     pub instance_lock: InstanceLock,
+    /// What the launcher needs to update itself: its key, its program file and the schedule.
+    pub self_update: SelfUpdateDeps,
     /// Test hook, see [`UrlMap`].
     #[cfg(feature = "test-support")]
     pub url_map: Option<UrlMap>,
@@ -74,6 +77,7 @@ impl AppDeps {
             launcher_version,
             target: current_target(),
             instance_lock,
+            self_update: SelfUpdateDeps::production(),
             #[cfg(feature = "test-support")]
             url_map: None,
         })
