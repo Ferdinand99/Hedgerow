@@ -9,8 +9,8 @@ use std::path::PathBuf;
 
 use hedgerow_catalog::{freshness, AppEntry, AppId, Freshness, NewsItem, VerifiedCatalog};
 use hedgerow_core::{
-    app_view, check_artifact_metadata, check_offer, select_asset, AppStatus, ArtifactError,
-    ArtifactKind, Installation, LatestManifest, Managed, Offer, Target,
+    app_view, check_artifact_metadata, check_offer, select_asset, select_asset_entry_for_arch,
+    AppStatus, ArtifactError, ArtifactKind, Installation, LatestManifest, Managed, Offer, Target,
 };
 use jiff::Timestamp;
 use semver::Version;
@@ -134,6 +134,41 @@ fn offer_for(
     Some(check_visible_offer(app, target, manifest, installed))
 }
 
+pub(crate) fn measured_asset(target: Target, key: &str) -> bool {
+    match target {
+        Target::WindowsX64 => true,
+        Target::MacUniversal => key == "darwin-universal",
+    }
+}
+
+/// The published macOS byte count describes a universal file. Keep the catalog entry intact
+/// in the backend and remove that size only from a card without a matching installer.
+fn entry_for_display(
+    app: &AppEntry,
+    target: Option<Target>,
+    manifest: Option<&Result<LatestManifest, ArtifactError>>,
+    arch: &str,
+) -> AppEntry {
+    let mut entry = app.clone();
+    if target == Some(Target::MacUniversal) {
+        let universal_selected = manifest
+            .and_then(|result| result.as_ref().ok())
+            .and_then(|manifest| {
+                select_asset_entry_for_arch(manifest, Target::MacUniversal, arch).ok()
+            })
+            .is_some_and(|(key, _)| measured_asset(Target::MacUniversal, key));
+        if let Some(mac) = entry
+            .platforms
+            .darwin_universal
+            .as_mut()
+            .filter(|_| !universal_selected)
+        {
+            mac.download_bytes = None;
+        }
+    }
+    entry
+}
+
 /// Everything [`build_state`] reads.
 pub(crate) struct Inputs<'a> {
     pub catalog: Option<&'a VerifiedCatalog>,
@@ -249,7 +284,7 @@ pub(crate) fn build_state(i: &Inputs<'_>) -> LauncherState {
                 install_location: inst
                     .filter(|_| !i.detect_failed.contains(&app.id))
                     .map(|x| x.location.clone()),
-                entry: app.clone(),
+                entry: entry_for_display(app, i.target, manifest, std::env::consts::ARCH),
                 view,
                 icon: i.icons.get(&app.icon_url).cloned(),
             }
@@ -279,5 +314,65 @@ pub(crate) fn build_state(i: &Inputs<'_>) -> LauncherState {
         target: i.target,
         launcher_version: i.launcher_version.clone(),
         news: catalog.news.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hedgerow_catalog::Catalog;
+    use hedgerow_core::PlatformAsset;
+
+    #[test]
+    fn architecture_fallback_does_not_inherit_the_universal_catalog_size() {
+        let catalog: Catalog = serde_json::from_str(include_str!(
+            "../../catalog/tests/fixtures/catalog-valid.json"
+        ))
+        .unwrap();
+        let mut app = catalog.apps.into_iter().next().unwrap();
+        app.platforms
+            .darwin_universal
+            .as_mut()
+            .unwrap()
+            .download_bytes = Some(42);
+        let asset = PlatformAsset {
+            signature: String::new(),
+            url: "https://example.com/installer".parse().unwrap(),
+        };
+        let size = |entry: AppEntry| entry.platforms.darwin_universal.unwrap().download_bytes;
+        for arch in ["aarch64", "x86_64"] {
+            let mut manifest = LatestManifest {
+                version: app.latest_version.clone(),
+                notes: String::new(),
+                pub_date: None,
+                platforms: [(format!("darwin-{arch}"), asset.clone())].into(),
+            };
+            assert_eq!(
+                size(entry_for_display(
+                    &app,
+                    Some(Target::MacUniversal),
+                    Some(&Ok(manifest.clone())),
+                    arch
+                )),
+                None
+            );
+            manifest
+                .platforms
+                .insert("darwin-universal".into(), asset.clone());
+            assert_eq!(
+                size(entry_for_display(
+                    &app,
+                    Some(Target::MacUniversal),
+                    Some(&Ok(manifest)),
+                    arch
+                )),
+                Some(42)
+            );
+        }
+        assert_eq!(
+            size(app),
+            Some(42),
+            "the signed catalog has not been changed"
+        );
     }
 }

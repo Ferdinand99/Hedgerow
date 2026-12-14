@@ -131,7 +131,16 @@ pub fn select_asset_for_arch<'a>(
     t: Target,
     arch: &str,
 ) -> Result<&'a PlatformAsset, ArtifactError> {
-    let keys: Vec<&str> = match t {
+    select_asset_entry_for_arch(m, t, arch).map(|(_, asset)| asset)
+}
+
+/// Selects the installer and retains the manifest key that identified it.
+pub fn select_asset_entry_for_arch<'a>(
+    m: &'a LatestManifest,
+    t: Target,
+    arch: &str,
+) -> Result<(&'static str, &'a PlatformAsset), ArtifactError> {
+    let keys = match t {
         Target::WindowsX64 => vec!["windows-x86_64-nsis", "windows-x86_64"],
         Target::MacUniversal => {
             let mut keys = vec!["darwin-universal"];
@@ -143,8 +152,8 @@ pub fn select_asset_for_arch<'a>(
             keys
         }
     };
-    keys.iter()
-        .find_map(|key| m.platforms.get(*key))
+    keys.into_iter()
+        .find_map(|key| m.platforms.get(key).map(|asset| (key, asset)))
         .ok_or(ArtifactError::NoAssetForPlatform)
 }
 

@@ -46,8 +46,8 @@ pub use artifact::{
     VerifiedArtifact, MAX_ARTIFACT_BYTES,
 };
 pub use latest::{
-    check_offer, current_target, parse_latest, select_asset, select_asset_for_arch, LatestManifest,
-    Offer, PlatformAsset, Target, MAX_LATEST_BYTES,
+    check_offer, current_target, parse_latest, select_asset, select_asset_entry_for_arch,
+    select_asset_for_arch, LatestManifest, Offer, PlatformAsset, Target, MAX_LATEST_BYTES,
 };
 pub use license::{verify_license, LicenseError, LicenseStore, VerifiedLicense};
 pub use net::{net_error_from_io, Net, NetError, NetPolicy, MAX_SIGNATURE_BYTES};

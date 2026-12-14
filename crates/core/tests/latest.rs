@@ -6,8 +6,8 @@
 mod support;
 
 use hedgerow_core::{
-    check_offer, current_target, parse_latest, select_asset, select_asset_for_arch, ArtifactError,
-    LatestManifest, Offer, Target, MAX_LATEST_BYTES,
+    check_offer, current_target, parse_latest, select_asset, select_asset_entry_for_arch,
+    select_asset_for_arch, ArtifactError, LatestManifest, Offer, Target, MAX_LATEST_BYTES,
 };
 use serde_json::{json, Value};
 use support::ver;
@@ -169,13 +169,23 @@ fn picks_universal_on_mac() {
 #[test]
 fn mac_falls_back_to_the_key_of_this_architecture() {
     let m = manifest_with(&["darwin-aarch64"]);
-    assert!(select_asset_for_arch(&m, Target::MacUniversal, "aarch64").is_ok());
+    assert_eq!(
+        select_asset_entry_for_arch(&m, Target::MacUniversal, "aarch64")
+            .unwrap()
+            .0,
+        "darwin-aarch64",
+    );
     assert!(matches!(
         select_asset_for_arch(&m, Target::MacUniversal, "x86_64"),
         Err(ArtifactError::NoAssetForPlatform)
     ));
     let m = manifest_with(&["darwin-x86_64"]);
-    assert!(select_asset_for_arch(&m, Target::MacUniversal, "x86_64").is_ok());
+    assert_eq!(
+        select_asset_entry_for_arch(&m, Target::MacUniversal, "x86_64")
+            .unwrap()
+            .0,
+        "darwin-x86_64",
+    );
     assert!(matches!(
         select_asset_for_arch(&m, Target::MacUniversal, "riscv64"),
         Err(ArtifactError::NoAssetForPlatform)
@@ -186,7 +196,8 @@ fn mac_falls_back_to_the_key_of_this_architecture() {
 fn universal_wins_over_the_architecture_keys_and_the_app_keys_are_not_used() {
     let m = manifest();
     for arch in ["aarch64", "x86_64"] {
-        let asset = select_asset_for_arch(&m, Target::MacUniversal, arch).unwrap();
+        let (key, asset) = select_asset_entry_for_arch(&m, Target::MacUniversal, arch).unwrap();
+        assert_eq!(key, "darwin-universal");
         assert!(asset.url.as_str().ends_with("/assets/2001"));
     }
     let m = manifest_with(&["darwin-universal-app"]);
