@@ -16,7 +16,8 @@ use hedgerow_catalog::AppId;
 use hedgerow_ui_model::{banner_model, card_model, library, startup_banner, Locale, PrimaryAction};
 
 use crate::actions::{
-    CloseOverlay, FocusNext, FocusPrev, FocusSearch, Quit, RefreshCatalog, ROOT_CONTEXT,
+    CheckForUpdates, CloseOverlay, FocusNext, FocusPrev, FocusSearch, Quit, RefreshCatalog,
+    ROOT_CONTEXT,
 };
 use crate::assets::FONT_FAMILY;
 use crate::model::{LauncherModel, Sheet};
@@ -98,6 +99,8 @@ pub struct RootView {
     pub(crate) search_focus: FocusHandle,
     pub(crate) news_focus: FocusHandle,
     pub(crate) overlay: Option<Overlay>,
+    /// The program has been told to end, because the new version has been started.
+    pub(crate) quit_sent: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -114,7 +117,21 @@ impl RootView {
             this.theme = Theme::resolve(window.appearance());
             cx.notify();
         });
-        let observed = cx.observe(&model, |_, _, cx| cx.notify());
+        let observed = cx.observe(&model, |this, model, cx| {
+            // What the model has found out that only the window can act on: the restart that the
+            // user asked for is due, or the new program is running and this one ends.
+            let (restart, quit) = model.update(cx, |model, _| {
+                (model.take_restart_due(), model.quit_requested)
+            });
+            if restart {
+                this.send(Command::Relaunch, cx);
+            }
+            if quit && !this.quit_sent {
+                this.quit_sent = true;
+                cx.quit();
+            }
+            cx.notify();
+        });
         // The system can change the wish for less movement while the program runs; gpui is told
         // again whenever the window is activated.
         let activation = cx.observe_window_activation(window, |_, _, cx| {
@@ -145,6 +162,7 @@ impl RootView {
             search_focus,
             news_focus,
             overlay: None,
+            quit_sent: false,
             _subscriptions: vec![appearance, observed, activation],
         };
         view.start_carousel(cx);
@@ -449,6 +467,9 @@ impl Render for RootView {
                 cx.listener(|this, _: &FocusSearch, window, cx| this.on_focus_search(window, cx)),
             )
             .on_action(cx.listener(|this, _: &RefreshCatalog, _, cx| this.on_retry(cx)))
+            .on_action(
+                cx.listener(|this, _: &CheckForUpdates, _, cx| this.on_check_for_updates(cx)),
+            )
             .on_action(
                 cx.listener(|this, _: &FocusNext, window, cx| this.cycle_focus(true, window, cx)),
             )

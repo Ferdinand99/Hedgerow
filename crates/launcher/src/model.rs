@@ -11,16 +11,21 @@ use std::time::{Duration, Instant};
 
 use gpui::{App, AppContext as _, Context, Entity, Image, ImageFormat};
 use hedgerow_backend::{
-    AppCard, Command, Event, LauncherState, OpError, OpErrorKind, OpEvent, MAX_IMAGE_BYTES,
+    AppCard, Command, Event, LauncherState, OpError, OpErrorKind, OpEvent, SelfUpdateState,
+    MAX_IMAGE_BYTES,
 };
 use hedgerow_catalog::AppId;
-use hedgerow_ui_model::{format, is_picture, message_for, picture_aspect, Locale};
+use hedgerow_ui_model::{
+    format, is_picture, message_for, picture_aspect, Locale, SelfUpdateTracker,
+};
 use url::Url;
 
 /// How long a message stays before it goes away on its own.
 const TOAST_FOR: Duration = Duration::from_secs(9);
 /// The most messages on screen at once; the oldest goes first.
 const MAX_TOASTS: usize = 3;
+/// How long an answer to "Check for updates" ("up to date") stays before it goes away.
+const SELF_ANSWER_FOR: Duration = Duration::from_secs(8);
 
 /// A message at the bottom of the window.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +45,9 @@ pub enum Sheet {
     },
     /// Asks before an app is removed ("Your data is kept").
     ConfirmUninstall { id: AppId, name: String },
+    /// What is new in the version of Hedgerow that is on offer: the notes of the release, as plain
+    /// text.
+    SelfUpdateNotes { version: String, notes: String },
 }
 
 /// A picture that is ready to be drawn.
@@ -70,6 +78,18 @@ pub struct LauncherModel {
     /// Why the backend could not be started, until it has been started again. The window shows
     /// it as a banner and does not wait for a catalog that can not come.
     pub startup_error: Option<OpError>,
+    /// How the update of Hedgerow itself stands.
+    pub self_update: SelfUpdateTracker,
+    /// The window is to close: the new program has been started.
+    pub quit_requested: bool,
+    /// The user has asked for "Update and restart": the new version is started as soon as it is
+    /// in place, unless an app is being installed then.
+    restart_when_ready: bool,
+    /// The restart is due now (taken by the window, which sends the command).
+    restart_due: bool,
+    /// Counts the states of the update, so that an answer that is only shown for a moment is
+    /// taken away only if it is still the one that is shown.
+    self_generation: u64,
     pictures: HashMap<Url, Picture>,
     tracks: HashMap<AppId, Track>,
     /// The install or uninstall that was asked for last, by app, to be sent again after the user
@@ -89,6 +109,11 @@ impl LauncherModel {
             sheet: None,
             refreshing: false,
             startup_error: None,
+            self_update: SelfUpdateTracker::new(),
+            quit_requested: false,
+            restart_when_ready: false,
+            restart_due: false,
+            self_generation: 0,
             pictures: HashMap::new(),
             tracks: HashMap::new(),
             last_command: HashMap::new(),
@@ -186,6 +211,18 @@ impl LauncherModel {
                 self.uninstalling.insert(id.clone());
             }
             Command::Refresh => self.refreshing = true,
+            Command::InstallSelfUpdate => {
+                self.restart_when_ready = true;
+                // Shown at once, before the first word from the backend (which has to ask for the
+                // release first).
+                self.set_self_update(
+                    SelfUpdateState::Downloading {
+                        received: 0,
+                        total: None,
+                    },
+                    cx,
+                );
+            }
             _ => {}
         }
         cx.notify();
@@ -225,11 +262,62 @@ impl LauncherModel {
                 self.progress.insert(id, ev);
             }
             Event::Done { id } => self.finish(&id),
-            // The window for self-update is Task 10b; until then the news is not used.
-            Event::SelfUpdate(_) => {}
+            Event::SelfUpdate(state) => self.set_self_update(state, cx),
             Event::Failed { id, err } => self.failed(id, err, cx),
             Event::ImageReady { url, path } => self.load_picture(url, path, cx),
         }
+        cx.notify();
+    }
+
+    /// A new state of the update of Hedgerow itself.
+    fn set_self_update(&mut self, state: SelfUpdateState, cx: &mut Context<Self>) {
+        self.self_generation += 1;
+        match &state {
+            SelfUpdateState::Relaunching => self.quit_requested = true,
+            SelfUpdateState::Ready => {
+                // "Update and restart" was what the user asked for: the new version is started
+                // now, unless an app is being installed or removed (that is not cut short).
+                if self.restart_when_ready
+                    && self.progress.is_empty()
+                    && self.uninstalling.is_empty()
+                {
+                    self.restart_due = true;
+                }
+                self.restart_when_ready = false;
+            }
+            SelfUpdateState::Downloading { .. } | SelfUpdateState::Installing => {}
+            _ => self.restart_when_ready = false,
+        }
+        let brief = matches!(
+            state,
+            SelfUpdateState::UpToDate | SelfUpdateState::NotConfigured
+        );
+        self.self_update.apply(state);
+        if brief {
+            let generation = self.self_generation;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(SELF_ANSWER_FOR).await;
+                this.update(cx, |this, cx| {
+                    if this.self_generation == generation {
+                        this.self_update.expire();
+                        cx.notify();
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
+    /// Whether the restart of an update that has been asked for is due now. Taken once.
+    pub fn take_restart_due(&mut self) -> bool {
+        std::mem::take(&mut self.restart_due)
+    }
+
+    /// The user closed the failure of the update.
+    pub fn dismiss_self_update(&mut self, cx: &mut Context<Self>) {
+        self.self_generation += 1;
+        self.self_update.dismiss();
         cx.notify();
     }
 

@@ -55,6 +55,14 @@ shoot banner-offline offline "" grid en
 shoot sheet-close-app running "" grid en
 shoot sheet-uninstall uninstall "" grid nb
 shoot toast-error error "" grid en
+shoot update-available update "" grid en
+shoot update-available-nb update "" grid nb
+shoot update-notes update-notes "" grid en
+shoot update-downloading update-downloading "" grid en
+shoot update-ready update-ready "" grid nb
+shoot update-failed update-failed "" grid en
+shoot update-move update-move "" grid nb
+shoot update-uptodate update-uptodate settings grid en
 shoot start-failed startfail "" grid en
 shoot start-failed-nb startfail "" grid nb
 

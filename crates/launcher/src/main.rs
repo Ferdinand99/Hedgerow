@@ -17,13 +17,16 @@ mod smoke;
 mod theme;
 mod ui;
 
+use std::time::Duration;
+
 use gpui::{
     point, prelude::*, px, size, App, AsyncApp, Bounds, TitlebarOptions, WindowBounds,
     WindowHandle, WindowOptions,
 };
 use hedgerow_backend::{
-    acquire_instance_lock, default_data_dir, spawn_backend, AppDeps, BackendHandle, Command,
-    OpError, OpErrorKind,
+    acquire_instance_lock, acquire_instance_lock_waiting, cleanup_old, default_data_dir,
+    spawn_backend, AppDeps, BackendHandle, Command, InstanceLock, OpError, OpErrorKind,
+    RELAUNCHED_ARG,
 };
 use hedgerow_ui_model::{match_locale, t, Locale};
 
@@ -33,6 +36,9 @@ use crate::ui::root::RootView;
 /// The window's size at the start, and the smallest size the user can make it.
 const WINDOW_SIZE: (f32, f32) = (1180.0, 780.0);
 const WINDOW_MIN_SIZE: (f32, f32) = (760.0, 520.0);
+/// How long a program that an update has started waits for the old one to let go of the lock of the
+/// instance (the old one is still closing its window).
+const RELAUNCH_LOCK_WAIT: Duration = Duration::from_secs(15);
 /// The size that the pictures of the demo are taken in (the size of the design sketches).
 #[cfg(feature = "demo")]
 const DEMO_SIZE: (f32, f32) = (1280.0, 800.0);
@@ -105,16 +111,32 @@ fn start_backend() -> Started {
             "this system has no folder for the files of the launcher",
         ));
     };
-    let lock = match acquire_instance_lock(&data_dir) {
+    let lock = match take_lock(&data_dir) {
         Ok(lock) => lock,
         Err(e) if e.kind == OpErrorKind::Busy => return Started::AlreadyRunning,
         Err(e) => return Started::Failed(e),
     };
+    // The program that an update replaced is deleted now that it has closed (Windows keeps the old
+    // file as `hedgerow.exe.old`; elsewhere this does nothing). Off the thread of the window: it
+    // may have to try more than once while the old program is still going away.
+    if let Ok(exe) = std::env::current_exe() {
+        std::thread::spawn(move || cleanup_old(&exe));
+    }
     // If the dependencies can not be made, the lock they were given is dropped with them and
     // another launcher may start. That is harmless: it would find the same fault.
     match AppDeps::production(data_dir, lock) {
         Ok(deps) => Started::Running(spawn_backend(deps)),
         Err(e) => Started::Failed(e),
+    }
+}
+
+/// Takes the lock of the instance. A program that an update has just started (`--relaunched`)
+/// waits for a while, because the old one is still closing; any other start gives up at once.
+fn take_lock(data_dir: &std::path::Path) -> Result<InstanceLock, OpError> {
+    if std::env::args().any(|arg| arg == RELAUNCHED_ARG) {
+        acquire_instance_lock_waiting(data_dir, RELAUNCH_LOCK_WAIT)
+    } else {
+        acquire_instance_lock(data_dir)
     }
 }
 
@@ -172,6 +194,9 @@ fn start(locale: Locale, backend: BackendHandle, startup_error: Option<OpError>,
     })
     .detach();
     cx.on_action(|_: &actions::Quit, cx| cx.quit());
+    // The menu bar of a Mac has the check for updates; Windows has the settings page only.
+    #[cfg(target_os = "macos")]
+    cx.set_menus(actions::app_menus(locale));
 
     let BackendHandle { commands, events } = backend;
     let options = window_options(locale, cx);

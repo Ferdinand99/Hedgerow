@@ -5,7 +5,7 @@ use gpui::{
     anchored, deferred, div, prelude::*, px, Anchor, AnyElement, Context, Div, FocusHandle,
     FontWeight, IntoElement, Role, Stateful, Window,
 };
-use hedgerow_ui_model::{card_model_for, t, tf, Activity, CardModel};
+use hedgerow_ui_model::{card_model_for, notes_lines, notes_title, t, tf, Activity, CardModel};
 
 use super::app_card::menu_panel;
 use super::components::{button, ButtonKind};
@@ -194,6 +194,8 @@ impl RootView {
             None => button,
         };
 
+        // What a sheet has between its text and its buttons: the release notes, which scroll.
+        let mut body: Option<AnyElement> = None;
         let (title, text, buttons): (String, String, Vec<AnyElement>) = match sheet {
             Sheet::CloseApp { id, name, retry } => {
                 let name = name_of(&id, &name, cx);
@@ -255,6 +257,58 @@ impl RootView {
                     ],
                 )
             }
+            Sheet::SelfUpdateNotes { version, notes } => {
+                let close = button(
+                    "sheet-close",
+                    t(locale, "common.close"),
+                    ButtonKind::Plain,
+                    true,
+                    40.0,
+                    &th,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.close_sheet(cx)));
+                let update = button(
+                    "sheet-self-install",
+                    t(locale, "selfupdate.install"),
+                    ButtonKind::Primary,
+                    true,
+                    40.0,
+                    &th,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.on_self_install(cx)));
+                // Plain text, line by line: nothing in the notes is read as markup.
+                let lines = notes_lines(&notes, locale).into_iter().map(|line| {
+                    if line.is_empty() {
+                        div().h(px(8.0)).into_any_element()
+                    } else {
+                        div().w_full().child(line).into_any_element()
+                    }
+                });
+                body = Some(
+                    div()
+                        .id("sheet-notes")
+                        .role(Role::Document)
+                        .aria_label(t(locale, "selfupdate.notes_link"))
+                        .max_h(px(300.0))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .text_size(px(13.5))
+                        .line_height(px(20.0))
+                        .text_color(th.text_secondary)
+                        .children(lines)
+                        .into_any_element(),
+                );
+                (
+                    notes_title(&version, locale),
+                    String::new(),
+                    vec![
+                        track(close, &safe).into_any_element(),
+                        track(update, &other).into_any_element(),
+                    ],
+                )
+            }
         };
 
         Some(
@@ -296,13 +350,16 @@ impl RootView {
                                     .font_weight(FontWeight::BOLD)
                                     .child(title),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(14.0))
-                                    .line_height(px(21.0))
-                                    .text_color(th.text_secondary)
-                                    .child(text),
-                            )
+                            .when(!text.is_empty(), |sheet| {
+                                sheet.child(
+                                    div()
+                                        .text_size(px(14.0))
+                                        .line_height(px(21.0))
+                                        .text_color(th.text_secondary)
+                                        .child(text.clone()),
+                                )
+                            })
+                            .children(body)
                             .child(
                                 div()
                                     .mt(px(14.0))

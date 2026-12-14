@@ -3,7 +3,7 @@
 
 use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, IntoElement, Role};
 use hedgerow_backend::CatalogSource;
-use hedgerow_ui_model::{format, sidebar_status, t};
+use hedgerow_ui_model::{format, settings_status, sidebar_status, t};
 
 use super::components::{button, ButtonKind};
 use super::root::RootView;
@@ -12,12 +12,14 @@ impl RootView {
     pub(crate) fn render_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let th = self.theme;
         let locale = self.locale;
-        let (version, info, loading) = {
+        let (version, info, loading, update_status, update_busy) = {
             let model = self.model.read(cx);
             (
                 model.state.as_ref().map(|s| s.launcher_version.to_string()),
                 model.state.as_ref().and_then(|s| s.catalog.clone()),
                 (model.state.is_none() || model.refreshing) && model.startup_error.is_none(),
+                settings_status(&model.self_update, locale, cfg!(target_os = "macos")),
+                model.self_update.is_busy(),
             )
         };
         let version = version.unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
@@ -120,19 +122,45 @@ impl RootView {
                     ),
                 ],
             ))
+            .child(section(
+                t(locale, "settings.updates"),
+                vec![row_labelled(
+                    t(locale, "settings.update_status"),
+                    update_status,
+                    true,
+                    &th,
+                )],
+            ))
             .child(section(t(locale, "settings.catalog"), catalog_rows))
             .child(
-                div().child(
-                    button(
-                        "settings-refresh",
-                        t(locale, "settings.refresh"),
-                        ButtonKind::Plain,
-                        true,
-                        40.0,
-                        &th,
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(10.0))
+                    .child(
+                        button(
+                            "settings-check-update",
+                            t(locale, "selfupdate.check"),
+                            ButtonKind::Plain,
+                            !update_busy,
+                            40.0,
+                            &th,
+                        )
+                        .when(!update_busy, |b| {
+                            b.on_click(cx.listener(|this, _, _, cx| this.on_check_for_updates(cx)))
+                        }),
                     )
-                    .on_click(cx.listener(|this, _, _, cx| this.on_retry(cx))),
-                ),
+                    .child(
+                        button(
+                            "settings-refresh",
+                            t(locale, "settings.refresh"),
+                            ButtonKind::Plain,
+                            true,
+                            40.0,
+                            &th,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.on_retry(cx))),
+                    ),
             )
             .into_any_element()
     }

@@ -9,11 +9,11 @@ warnings a user sees. The minisign check of the update files holds whether or no
 - **macOS: signed and notarized from the first release.** The app is signed with a Developer ID
   Application certificate, with the hardened runtime and a secure timestamp, and notarized by Apple; the
   notarization ticket is stapled to the app. It opens without a warning from Gatekeeper, also offline.
-  The release workflow checks this (`codesign`, `spctl`, `stapler validate`) before the app is packed,
-  and again on the copy that is unpacked from the `.app.tar.gz` the launcher updates itself with. The
-  disk image (`Hedgerow_<version>_universal.dmg`) is code-signed by cargo-packager but not notarized; the
-  app inside it is signed, notarized and stapled, and that is what Gatekeeper checks when it is copied out. A release without the Apple secrets is not
-  built unsigned: the `preflight` job stops it.
+  The release workflow checks this (`codesign`, `spctl`, `stapler validate`) on the finished app, and
+  again on the copy that is unpacked from the `.app.tar.gz` the launcher updates itself with. The
+  disk image (`Hedgerow_<version>_universal.dmg`) is code-signed but not notarized; the app inside it is
+  signed, notarized and stapled, and that is what Gatekeeper checks when it is copied out. A release
+  without the Apple secrets is not built unsigned: the `preflight` job stops it.
 - **Windows: not signed (yet).** Code signing for Windows is not set up. On the first start, SmartScreen
   shows "Windows protected your PC": choose **More info**, then **Run anyway**. The installer is per
   user and does not ask for administrator rights. Updates through the launcher itself do not
@@ -32,24 +32,40 @@ All six are repository secrets; the workflows only use their names, never their 
 | `APPLE_API_KEY` | the id of the API key |
 | `APPLE_API_KEY_CONTENT` | the whole text of the downloaded `AuthKey_XXXX.p8` |
 
-How they are used (the same steps as in Nimble Newt, adapted to `cargo-packager`). Compiling (the build of the program, `cargo install cargo-packager`) happens in steps that have none of these secrets; they are in the one step that signs and notarizes, and the key file is deleted when that step ends:
+How they are used. **A secret is never in a job that compiles.** The release is in two parts, in the
+release workflow and in the signing check alike:
 
-- `cargo-packager` reads the certificate and its password from `APPLE_CERTIFICATE` and
-  `APPLE_CERTIFICATE_PASSWORD`, imports it into a keychain of its own for the run and deletes the
-  keychain again. The workflow does not touch the login keychain.
-- The notary service is reached with the API key: the workflow writes `APPLE_API_KEY_CONTENT` to a
-  file in the temporary folder of the job and gives its path in `APPLE_API_KEY_PATH`; `cargo-packager`
-  runs `notarytool submit --wait` and staples the ticket.
-- **The identity is not read from the environment** by `cargo-packager`; only from its configuration,
-  and a configuration given with `--config` replaces the one in `crates/launcher/Cargo.toml`. So
-  `scripts/packager-config.mjs` makes a complete configuration out of the one in `Cargo.toml` with
-  `macos.signingIdentity` added, in the temporary folder of the job, and `cargo packager` is run with
-  it. Without the identity nothing is signed or notarized, which is how CI builds (`ci.yml`) stay
-  unsigned.
+1. `build-macos` (no secret, no token) compiles the universal program and has `cargo-packager` make the
+   app around it, **not signed** (`scripts/macos-build-unsigned.sh`). Without a signing identity
+   `cargo-packager` signs nothing, which is also how CI builds (`ci.yml`) stay unsigned. The app goes on
+   as a tar archive; its hash is an output of the job.
+2. `macos-sign` (the Apple secrets, nothing compiled, no Rust build cache) takes the archive over:
+   it checks the hash against the output of the first job, looks at the archive before it is unpacked
+   (only `Hedgerow.app`, no way out of it, the bundle id of the launcher, one program in it:
+   `scripts/macos-take-over.sh`). The secrets are then given to the one step that runs
+   `scripts/macos-sign.sh`, which uses only Apple's tools:
+   - the certificate (`APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`) is imported into a keychain
+     made for the run, and the keychain is deleted again when the script ends; the login keychain is
+     not touched;
+   - the program and then the app are signed with the identity (`APPLE_SIGNING_IDENTITY`), with the
+     hardened runtime and a secure timestamp;
+   - the app is sent to the notary service with the API key (`APPLE_API_ISSUER`, `APPLE_API_KEY`, the
+     key file written from `APPLE_API_KEY_CONTENT` into a private temporary folder and deleted when
+     the script ends) with `notarytool submit --wait`, and the answer must be `Accepted`; the ticket
+     is stapled;
+   - the disk image is made around the notarized app with `hdiutil` and code-signed.
+   Afterwards, without any secret, `scripts/macos-verify.sh` looks at the result as a Mac would and
+   packs `Hedgerow.app.tar.gz` for the launcher's self-update.
+
+Why two jobs: a step that has a secret is not safe from the steps before it in the same job. A build
+script in one of the dependencies runs when the program is compiled, and could change the tools of the
+next step or the files it reads; a job that compiles nothing and runs only Apple's tools and the scripts
+of this repository has nothing of that kind to fear. What the signing job takes over is data, and it
+is signed for what it is: the program that was built.
 
 The workflow **macOS signing check** (`.github/workflows/macos-signing.yml`, Actions, Run workflow)
-builds, signs and notarizes the app with these secrets and verifies everything, without publishing
-anything. It runs whenever it or the scripts it uses change. Run it after renewing the certificate or
+builds the app in one job and signs, notarizes and verifies it in another, with these secrets, the
+same way as the release does, without publishing anything. It runs whenever it or the scripts it uses change. Run it after renewing the certificate or
 the API key.
 
 Creating the certificate: in Xcode (Settings, Accounts, Manage Certificates) or the Apple developer
