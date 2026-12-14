@@ -372,6 +372,57 @@ pub fn notes_lines(notes: &str, locale: Locale) -> Vec<String> {
     }
 }
 
+/// One line of the release notes, as the sheet draws it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoteLine {
+    /// An empty line: a small gap.
+    Blank,
+    /// A short line of its own that introduces a list ("Bug Fixes"): drawn stronger.
+    Heading(String),
+    /// A list item without its "- ". It is drawn with a bullet, and a long one wraps under its
+    /// own first word, not under the bullet. `depth` is the nesting (0 to 2).
+    Item { text: String, depth: u8 },
+    /// Anything else, as plain text.
+    Text(String),
+}
+
+/// The longest line that is taken for a heading, in characters.
+const HEADING_MAX_CHARS: usize = 60;
+
+/// The release notes as the sheet draws them: the lines of `notes_lines`, told apart as headings,
+/// list items and text. The text of a line is never changed and never read as markup; only the
+/// "- " in front of a list item is left out, because the sheet draws a bullet there.
+pub fn notes_view(notes: &str, locale: Locale) -> Vec<NoteLine> {
+    let lines = notes_lines(notes, locale);
+    let item = |line: &str| -> Option<(u8, String)> {
+        let body = line.trim_start();
+        let rest = body.strip_prefix("- ")?;
+        let indent = line.len() - body.len();
+        Some(((indent / 2).min(2) as u8, rest.trim().to_string()))
+    };
+    let mut out = Vec::with_capacity(lines.len());
+    for (i, line) in lines.iter().enumerate() {
+        if line.is_empty() {
+            out.push(NoteLine::Blank);
+        } else if let Some((depth, text)) = item(line) {
+            out.push(NoteLine::Item { text, depth });
+        } else {
+            let alone = i == 0 || lines[i - 1].is_empty();
+            let short = line.chars().count() <= HEADING_MAX_CHARS;
+            let leads_a_list = lines[i + 1..]
+                .iter()
+                .find(|l| !l.is_empty())
+                .is_some_and(|l| item(l).is_some());
+            if alone && short && leads_a_list {
+                out.push(NoteLine::Heading(line.trim().to_string()));
+            } else {
+                out.push(NoteLine::Text(line.clone()));
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -630,6 +681,76 @@ mod tests {
         assert_eq!(
             notes_lines("<b>x</b> **y**", Locale::En),
             ["<b>x</b> **y**"]
+        );
+    }
+
+    #[test]
+    fn list_items_headings_and_text_are_told_apart() {
+        let notes = "0.1.1 (2026-12-14)\n\nBug Fixes\n\n- launcher: one\n  - nested\n- two\n\nThanks to everyone who tried it.";
+        assert_eq!(
+            notes_view(notes, Locale::En),
+            [
+                // Not followed by a list: plain text, however short.
+                NoteLine::Text("0.1.1 (2026-12-14)".into()),
+                NoteLine::Blank,
+                NoteLine::Heading("Bug Fixes".into()),
+                NoteLine::Blank,
+                NoteLine::Item {
+                    text: "launcher: one".into(),
+                    depth: 0
+                },
+                NoteLine::Item {
+                    text: "nested".into(),
+                    depth: 1
+                },
+                NoteLine::Item {
+                    text: "two".into(),
+                    depth: 0
+                },
+                NoteLine::Blank,
+                NoteLine::Text("Thanks to everyone who tried it.".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_long_line_before_a_list_is_text_and_markup_is_never_read() {
+        let long = "A".repeat(HEADING_MAX_CHARS + 1);
+        let notes = format!("{long}\n\n- <b>x</b> **y**\n-not an item");
+        assert_eq!(
+            notes_view(&notes, Locale::En),
+            [
+                NoteLine::Text(long),
+                NoteLine::Blank,
+                NoteLine::Item {
+                    text: "<b>x</b> **y**".into(),
+                    depth: 0
+                },
+                NoteLine::Text("-not an item".into()),
+            ]
+        );
+        // A heading must stand on its own: a line right after text is text.
+        assert_eq!(
+            notes_view("Some text\nNew\n- a", Locale::En)[1],
+            NoteLine::Text("New".into())
+        );
+        // Deep nesting stops at two.
+        assert_eq!(
+            notes_view("          - deep", Locale::En),
+            [NoteLine::Item {
+                text: "deep".into(),
+                depth: 2
+            }]
+        );
+    }
+
+    #[test]
+    fn no_notes_is_one_line_of_text() {
+        assert_eq!(
+            notes_view("  \n", Locale::Nb),
+            [NoteLine::Text(
+                t(Locale::Nb, "selfupdate.notes_empty").to_string()
+            )]
         );
     }
 }

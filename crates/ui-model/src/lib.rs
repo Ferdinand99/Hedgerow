@@ -29,7 +29,7 @@ pub use library::{filter_apps, library, updates, DownloadBarModel};
 pub use news::{news_slides, welcome_slide, NewsAction, NewsSlide};
 pub use picture::{is_picture, picture_aspect};
 pub use self_update::{
-    notes_lines, notes_title, self_update_model, settings_status, SelfAction, SelfButton,
-    SelfOffer, SelfProgress, SelfTone, SelfUpdateModel, SelfUpdateTracker,
+    notes_lines, notes_title, notes_view, self_update_model, settings_status, NoteLine, SelfAction,
+    SelfButton, SelfOffer, SelfProgress, SelfTone, SelfUpdateModel, SelfUpdateTracker,
 };
 pub use theme::{contrast, focus_ring, Metrics, Palette, Paper, Rgba, DARK, LIGHT, METRICS, PAPER};

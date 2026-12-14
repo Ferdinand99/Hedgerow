@@ -1164,6 +1164,27 @@ fn the_release_notes_open_in_a_sheet_and_the_button_there_updates(cx: &mut TestA
 }
 
 #[gpui::test]
+fn release_notes_with_headings_and_long_items_draw_and_scroll(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    let item = "launcher: a long line that has to wrap more than once in the sheet ".repeat(6);
+    let notes = format!("Bug Fixes\n\n- {item}\n  - nested\n- two\n\nFeatures\n\n- three");
+    h.push(offered("1.2.0", &notes));
+    h.root(|v, cx| v.on_show_self_notes(cx));
+    h.draw();
+    h.cx.run_until_parked();
+    h.draw();
+    // The sheet is up and the keyboard still scrolls what is now drawn as rows.
+    h.model.read_with(h.cx, |m, _| {
+        assert!(matches!(m.sheet, Some(Sheet::SelfUpdateNotes { .. })))
+    });
+    h.cx.simulate_keystrokes("tab tab");
+    h.cx.simulate_keystrokes("down");
+    h.draw();
+    assert!(h.root(|v, _| v.notes_scroll.offset().y) < gpui::px(0.0));
+}
+
+#[gpui::test]
 fn escape_closes_the_release_notes(cx: &mut TestAppContext) {
     let mut h = Harness::new(cx, Locale::Nb);
     h.push(Event::State(state()));
