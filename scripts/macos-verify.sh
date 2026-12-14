@@ -26,12 +26,12 @@ set -x
 # The name of the certificate is not printed (Authority lines): the runner masks it anyway.
 /usr/bin/codesign --display --verbose=4 "$app" 2>&1 | grep -E 'Timestamp|flags'
 /usr/bin/codesign --display --verbose=4 "$app" 2>&1 | grep -q 'flags=.*runtime'
-/usr/bin/spctl --assess --type execute --verbose=4 "$app"
+/usr/sbin/spctl --assess --type execute --verbose=4 "$app"
 /usr/bin/xcrun stapler validate "$app"
 # The disk image is signed, notarized and stapled as well.
 /usr/bin/codesign --verify --verbose=2 "$dmg"
 /usr/bin/xcrun stapler validate "$dmg"
-/usr/bin/spctl --assess --type open --context context:primary-signature --verbose=4 "$dmg"
+/usr/sbin/spctl --assess --type open --context context:primary-signature --verbose=4 "$dmg"
 set +x
 
 # The file the launcher updates itself with: the signature and the ticket must be as good after it
@@ -48,8 +48,8 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     echo "### macOS signing check"
     echo
     echo '```'
-    /usr/bin/spctl --assess --type execute --verbose=4 "$app" 2>&1
-    /usr/bin/spctl --assess --type open --context context:primary-signature --verbose=4 "$dmg" 2>&1
+    /usr/sbin/spctl --assess --type execute --verbose=4 "$app" 2>&1
+    /usr/sbin/spctl --assess --type open --context context:primary-signature --verbose=4 "$dmg" 2>&1
     echo '```'
   } >> "$GITHUB_STEP_SUMMARY"
 fi
