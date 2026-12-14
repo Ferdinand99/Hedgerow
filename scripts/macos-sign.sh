@@ -55,9 +55,16 @@ security import "$work/certificate.p12" -k "$keychain" -P "$APPLE_CERTIFICATE_PA
 rm -f "$work/certificate.p12"
 # Lets codesign use the key without asking (there is nobody to ask).
 security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" >/dev/null
+# The keychain is searched first, with the others after it (the chain of the certificate is built
+# from all of them). It is taken out again when the script ends (the runner is thrown away anyway).
+# shellcheck disable=SC2046
+security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+# Only the counts are printed, never the name of the certificate.
+echo "Identities in the keychain: $(security find-identity -p codesigning "$keychain" | tail -1)"
 
 sign() {
-  codesign --force --timestamp --keychain "$keychain" --sign "$APPLE_SIGNING_IDENTITY" "$@"
+  # No --keychain: that would also keep codesign from the intermediate certificates of the system.
+  codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$@"
 }
 
 # ---- sign the app, with the hardened runtime ------------------------------------------------------
