@@ -82,6 +82,8 @@ struct Installations {
     /// An absent entry has not been looked up yet.
     known: HashMap<AppId, Option<Installation>>,
     failed: HashSet<AppId>,
+    /// The platform is changing these installations or has not yet been checked afterwards.
+    mutating: HashSet<AppId>,
     /// A bulk scan must not overwrite a result published by an app operation after it began.
     revisions: HashMap<AppId, u64>,
 }
@@ -109,7 +111,7 @@ impl Installations {
         for (id, revision) in scanned {
             // A timed-out scan has no answers. Only mark apps that still have the same revision.
             let result = found.next().unwrap_or(Err(()));
-            if self.revision(&id) == revision {
+            if self.revision(&id) == revision && !self.mutating.contains(&id) {
                 self.record(&id, result);
             }
         }
@@ -147,6 +149,8 @@ pub(crate) struct Ctx {
     _instance_lock: InstanceLock,
     #[cfg(feature = "test-support")]
     pub url_map: Option<crate::deps::UrlMap>,
+    #[cfg(feature = "test-support")]
+    mutation_timeout: Option<Duration>,
 }
 
 /// The slot of one operation on one app. Dropping it, however the operation ended, frees the app
@@ -235,6 +239,8 @@ impl Ctx {
             _instance_lock: deps.instance_lock,
             #[cfg(feature = "test-support")]
             url_map: deps.url_map,
+            #[cfg(feature = "test-support")]
+            mutation_timeout: deps.mutation_timeout,
         }
     }
 
@@ -278,6 +284,7 @@ impl Ctx {
             launcher_version: &self.launcher_version,
             installs: &shared.installations.known,
             detect_failed: &shared.installations.failed,
+            mutating: &shared.installations.mutating,
             manifests: &shared.manifests,
             checked_manifests: &shared.checked_manifests,
             last_success: shared.last_success,
@@ -368,27 +375,59 @@ impl Ctx {
         ))
     }
 
-    /// Looks the app up on the system and records even an inconclusive result or timeout.
-    pub(crate) async fn detect_one(
-        self: &Arc<Self>,
-        app: &AppEntry,
-    ) -> Result<Option<Installation>, OpError> {
+    async fn detect(&self, app: &AppEntry) -> Result<Option<Installation>, OpError> {
         let platform = self.platform.clone();
         let entry = app.clone();
-        let found = self
-            .blocking(DETECT_TIMEOUT, move || platform.detect(&entry))
+        self.blocking(DETECT_TIMEOUT, move || platform.detect(&entry))
             .await
-            .and_then(|result| result.map_err(OpError::from));
+            .and_then(|result| result.map_err(OpError::from))
+    }
+
+    /// Looks the app up on the system and records even an inconclusive result or timeout.
+    pub(crate) async fn detect_one(&self, app: &AppEntry) -> Result<Option<Installation>, OpError> {
+        let found = self.detect(app).await;
         self.lock_shared()
             .installations
             .record(&app.id, found.as_ref().cloned().map_err(|_| ()));
         found
     }
 
-    pub(crate) fn record_installation(&self, id: &AppId, installed: Installation) {
+    /// A deadline makes the status uncertain. The operation holding the app slot still waits
+    /// for the platform and publishes a fresh detection before reporting any terminal result.
+    pub(crate) async fn mutate_app(
+        &self,
+        app: &AppEntry,
+        deadline: Duration,
+        change: impl FnOnce() -> Result<(), PlatformError> + Send + 'static,
+    ) -> Result<Option<Installation>, OpError> {
+        #[cfg(feature = "test-support")]
+        let deadline = self.mutation_timeout.unwrap_or(deadline);
         self.lock_shared()
             .installations
-            .record(id, Ok(Some(installed)));
+            .mutating
+            .insert(app.id.clone());
+        let mut worker = tokio::task::spawn_blocking(change);
+        let result = match tokio::time::timeout(deadline, &mut worker).await {
+            Ok(result) => result,
+            Err(_) => {
+                self.lock_shared().installations.record(&app.id, Err(()));
+                self.emit_state();
+                worker.await
+            }
+        };
+
+        let found = self.detect(app).await;
+        {
+            let mut shared = self.lock_shared();
+            shared.installations.mutating.remove(&app.id);
+            shared
+                .installations
+                .record(&app.id, found.as_ref().cloned().map_err(|_| ()));
+        }
+        result
+            .map_err(|e| OpError::other(format!("a task of the program failed: {e}")))?
+            .map_err(OpError::from)?;
+        found
     }
 
     /// Whether the installed app runs now.

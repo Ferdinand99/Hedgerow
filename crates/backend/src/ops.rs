@@ -292,18 +292,27 @@ impl Ctx {
         let entry = app.clone();
         let platform_guard = Arc::clone(&guard);
         let installed = self
-            .blocking(INSTALL_TIMEOUT, move || {
-                // The blocking task keeps the slot and files alive even if the wait times out.
+            .mutate_app(&app, INSTALL_TIMEOUT, move || {
+                // The platform task also retains the slot if its caller is dropped.
                 // The artifact is closed before the folder is removed.
                 let _guard = platform_guard;
                 let _cleanup = cleanup;
-                platform.install(&entry, verified, existing.as_ref())
+                platform
+                    .install(&entry, verified, existing.as_ref())
+                    .map(|_| ())
             })
-            .await?
-            .map_err(OpError::from)?;
-        self.record_installation(&app.id, installed);
-        // What the system says now is what counts.
-        let _ = self.detect_one(&app).await;
+            .await?;
+        let actual = installed.and_then(|inst| inst.version);
+        if actual.as_ref() != Some(&version) {
+            return Err(OpError::other(match actual {
+                Some(actual) => format!(
+                    "the installer finished, but version {actual} was found instead of {version}"
+                ),
+                None => {
+                    format!("the installer finished, but version {version} could not be confirmed")
+                }
+            }));
+        }
         Ok(())
     }
 
@@ -383,14 +392,14 @@ impl Ctx {
         let platform = self.platform.clone();
         let (entry, found) = (app.clone(), inst.clone());
         let platform_guard = Arc::clone(&guard);
-        self.blocking(UNINSTALL_TIMEOUT, move || {
-            let _guard = platform_guard;
-            platform.uninstall(&entry, &found)
-        })
-        .await?
-        .map_err(OpError::from)?;
         // The uninstaller said it worked: look, rather than believe it.
-        if let Some(still) = self.detect_one(&app).await? {
+        let remaining = self
+            .mutate_app(&app, UNINSTALL_TIMEOUT, move || {
+                let _guard = platform_guard;
+                platform.uninstall(&entry, &found)
+            })
+            .await?;
+        if let Some(still) = remaining {
             return Err(OpError::other(format!(
                 "the uninstaller finished, but the app is still on the disk at {}",
                 still.location.display()

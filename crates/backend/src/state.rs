@@ -145,6 +145,8 @@ pub(crate) struct Inputs<'a> {
     pub installs: &'a HashMap<AppId, Option<Installation>>,
     /// Apps that the system could not say anything about.
     pub detect_failed: &'a HashSet<AppId>,
+    /// Installations that the platform is still changing or that await a fresh detection.
+    pub mutating: &'a HashSet<AppId>,
     pub manifests: &'a HashMap<AppId, Result<LatestManifest, ArtifactError>>,
     pub checked_manifests: &'a HashSet<AppId>,
     pub last_success: Option<Timestamp>,
@@ -206,8 +208,9 @@ pub(crate) fn build_state(i: &Inputs<'_>) -> LauncherState {
                 fresh,
                 i.launcher_version,
             );
-            let detection_missing =
-                i.detect_failed.contains(&app.id) || !i.installs.contains_key(&app.id);
+            let detection_missing = i.mutating.contains(&app.id)
+                || i.detect_failed.contains(&app.id)
+                || !i.installs.contains_key(&app.id);
             if has_target(app, i.target) && detection_missing {
                 incomplete = true;
             } else if let Some(inst) = inst.filter(|inst| {

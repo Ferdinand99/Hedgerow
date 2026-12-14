@@ -275,6 +275,8 @@ pub struct FakeInner {
     /// Called every time the platform is asked whether the app runs.
     pub running_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     pub detect_hook: Mutex<Option<Arc<DetectHook>>>,
+    pub mutation_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    pub installed_version_override: Mutex<Option<Version>>,
 }
 
 /// A platform that records what it is asked to do. It only ever installs a `VerifiedArtifact`,
@@ -313,6 +315,13 @@ impl Fake {
 
     pub fn sweeps(&self) -> Vec<Vec<(String, String)>> {
         self.0.sweeps.lock().unwrap().clone()
+    }
+
+    fn during_mutation(&self) {
+        let hook = self.0.mutation_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 }
 
@@ -385,6 +394,7 @@ impl Platform for Fake {
             artifact.path().file_name().and_then(|n| n.to_str()),
             Some(artifact.file_name())
         );
+        self.during_mutation();
         self.0
             .installed
             .lock()
@@ -410,7 +420,11 @@ impl Platform for Fake {
             version: Some(artifact.version().clone()),
             location: PathBuf::from("/apps/nimble-newt"),
         };
-        self.set_installation(Some(inst.clone()));
+        let mut observed = inst.clone();
+        if let Some(version) = self.0.installed_version_override.lock().unwrap().clone() {
+            observed.version = Some(version);
+        }
+        self.set_installation(Some(observed));
         Ok(inst)
     }
 
@@ -419,6 +433,7 @@ impl Platform for Fake {
         _app: &hedgerow_catalog::AppEntry,
         _inst: &Installation,
     ) -> Result<(), PlatformError> {
+        self.during_mutation();
         self.0.uninstalls.fetch_add(1, Ordering::SeqCst);
         if !self.0.keep_after_uninstall.load(Ordering::SeqCst) {
             self.set_installation(None);
@@ -464,6 +479,7 @@ pub struct Options {
     pub fail_detect: bool,
     /// The clock when the backend starts.
     pub clock: &'static str,
+    pub mutation_timeout: Option<Duration>,
 }
 
 impl Default for Options {
@@ -478,6 +494,7 @@ impl Default for Options {
             catalog_seq: 1000,
             fail_detect: false,
             clock: "2026-12-14T00:00:00Z",
+            mutation_timeout: None,
         }
     }
 }
@@ -548,6 +565,7 @@ impl World {
             instance_lock,
             self_update: SelfUpdateDeps::disabled(),
             url_map: Some(url_map(port)),
+            mutation_timeout: options.mutation_timeout,
         };
         let handle = spawn_backend(deps);
         World {

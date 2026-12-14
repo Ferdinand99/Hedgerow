@@ -229,7 +229,11 @@ async fn assert_scan_loses_to_operation(command: Command, late_failure: bool, po
     let installing = matches!(command, Command::Install(_));
     w.send(command);
     let operation = w.until_end(NN).await;
-    assert!(matches!(operation.last(), Some(Event::Done { .. })));
+    if post_failure {
+        assert!(matches!(operation.last(), Some(Event::Failed { .. })));
+    } else {
+        assert!(matches!(operation.last(), Some(Event::Done { .. })));
+    }
     release.send(()).unwrap();
     let settled = wait_state(&w.handle, |s| {
         s.update_check.status != UpdateCheckStatus::Checking
@@ -260,6 +264,159 @@ async fn assert_scan_loses_to_operation(command: Command, late_failure: bool, po
             assert_eq!(app.view.status, AppStatus::NotInstalled);
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum LateMutation {
+    Install,
+    Uninstall,
+    WrongInstalledVersion,
+}
+
+#[tokio::test]
+async fn an_install_publishes_its_result_after_the_deadline() {
+    assert_late_mutation(LateMutation::Install).await;
+}
+
+#[tokio::test]
+async fn an_uninstall_publishes_its_result_after_the_deadline() {
+    assert_late_mutation(LateMutation::Uninstall).await;
+}
+
+#[tokio::test]
+async fn a_late_install_reports_a_version_mismatch_and_keeps_the_actual_version() {
+    assert_late_mutation(LateMutation::WrongInstalledVersion).await;
+}
+
+async fn assert_late_mutation(mutation: LateMutation) {
+    let w = World::start(Options {
+        installed: Some(nsis_user("1.2.2")),
+        mutation_timeout: Some(Duration::from_millis(50)),
+        ..Options::default()
+    })
+    .await;
+    let first = wait_state(&w.handle, |s| {
+        s.update_check.status == UpdateCheckStatus::Complete
+    })
+    .await;
+    assert!(first.apps[0].view.actions.update);
+    if matches!(mutation, LateMutation::WrongInstalledVersion) {
+        *w.fake.0.installed_version_override.lock().unwrap() = Some(ver("1.2.0"));
+    }
+    let started = Arc::new(tokio::sync::Notify::new());
+    let (release, released) = mpsc::channel();
+    let released = Mutex::new(released);
+    *w.fake.0.mutation_hook.lock().unwrap() = Some(Arc::new({
+        let started = Arc::clone(&started);
+        move || {
+            started.notify_one();
+            released
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(15))
+                .unwrap();
+        }
+    }));
+
+    w.set_clock("2026-12-14T01:00:00Z");
+    let installing = !matches!(mutation, LateMutation::Uninstall);
+    w.send(if installing {
+        Command::Install(id(NN))
+    } else {
+        Command::Uninstall(id(NN))
+    });
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    let uncertain = wait_state(&w.handle, |s| {
+        s.apps[0].view.status == AppStatus::DetectionFailed
+    })
+    .await;
+    assert_eq!(uncertain.update_check.status, UpdateCheckStatus::Incomplete);
+    assert_eq!(
+        uncertain.update_check.last_success,
+        first.update_check.last_success
+    );
+    assert_eq!(uncertain.apps[0].view.actions, hedgerow_core::Actions::NONE);
+
+    // The old installation is still visible to the platform. Refresh cannot certify it or
+    // restore the update button while the installer or uninstaller is still running.
+    assert_eq!(
+        w.fake.current().and_then(|inst| inst.version),
+        Some(ver("1.2.2"))
+    );
+    let overlapping = refresh_apps(&w).await;
+    assert_eq!(
+        overlapping.update_check.status,
+        UpdateCheckStatus::Incomplete
+    );
+    assert_eq!(
+        overlapping.update_check.last_success,
+        first.update_check.last_success
+    );
+    assert!(!overlapping.update_check.checked.contains(&id(NN)));
+    assert_eq!(overlapping.apps[0].view.status, AppStatus::DetectionFailed);
+
+    w.send(Command::Uninstall(id(NN)));
+    w.expect_error(NN, OpErrorKind::Busy).await;
+    if installing {
+        w.send(Command::Install(id(PP)));
+        w.expect_error(PP, OpErrorKind::Busy).await;
+    }
+
+    release.send(()).unwrap();
+    let events = w.until_end(NN).await;
+    let actual = events
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            Event::State(state) => Some(state),
+            _ => None,
+        })
+        .expect("the actual state is published before the terminal event");
+    assert_eq!(
+        actual.update_check.last_success,
+        first.update_check.last_success
+    );
+    match mutation {
+        LateMutation::Install => {
+            assert!(matches!(events.last(), Some(Event::Done { .. })));
+            assert_eq!(
+                actual.apps[0].view.status,
+                AppStatus::Installed {
+                    version: Some(ver("1.2.3")),
+                    managed: Managed::ByLauncher
+                },
+            );
+            assert!(!actual.apps[0].view.actions.update);
+        }
+        LateMutation::Uninstall => {
+            assert!(matches!(events.last(), Some(Event::Done { .. })));
+            assert_eq!(actual.apps[0].view.status, AppStatus::NotInstalled);
+            assert!(actual.apps[0].install_location.is_none());
+        }
+        LateMutation::WrongInstalledVersion => {
+            assert!(matches!(events.last(), Some(Event::Failed { err, .. })
+                if err.detail.contains("1.2.0") && err.detail.contains("1.2.3")));
+            assert_eq!(
+                actual.apps[0].view.status,
+                AppStatus::UpdateAvailable {
+                    installed: ver("1.2.0"),
+                    latest: ver("1.2.3")
+                },
+            );
+        }
+    }
+
+    // The next explicit check can succeed again, but was not needed to publish the result above.
+    w.set_clock("2026-12-14T02:00:00Z");
+    let recovered = refresh_apps(&w).await;
+    assert_eq!(recovered.update_check.status, UpdateCheckStatus::Complete);
+    assert_eq!(recovered.apps[0].view.status, actual.apps[0].view.status);
+    assert_eq!(
+        recovered.update_check.last_success,
+        Some("2026-12-14T02:00:00Z".parse().unwrap())
+    );
 }
 
 #[tokio::test]

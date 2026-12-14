@@ -256,6 +256,7 @@ impl SelfWorld {
                 schedule: options.schedule,
             },
             url_map: Some(url_map(port)),
+            mutation_timeout: None,
         };
         let handle = spawn_backend(deps);
         SelfWorld {

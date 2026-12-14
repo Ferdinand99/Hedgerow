@@ -48,6 +48,9 @@ pub struct AppDeps {
     /// Test hook, see [`UrlMap`].
     #[cfg(feature = "test-support")]
     pub url_map: Option<UrlMap>,
+    /// The test deadline for a platform install or uninstall.
+    #[cfg(feature = "test-support")]
+    pub mutation_timeout: Option<std::time::Duration>,
 }
 
 impl AppDeps {
@@ -80,6 +83,8 @@ impl AppDeps {
             self_update: SelfUpdateDeps::production(),
             #[cfg(feature = "test-support")]
             url_map: None,
+            #[cfg(feature = "test-support")]
+            mutation_timeout: None,
         })
     }
 }

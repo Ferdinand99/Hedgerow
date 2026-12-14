@@ -213,6 +213,7 @@ async fn offline_start_uses_cache() {
         self_update: hedgerow_backend::SelfUpdateDeps::disabled(),
         // The addresses lead to a port where nobody listens.
         url_map: Some(url_map(port)),
+        mutation_timeout: None,
     };
     let handle = hedgerow_backend::spawn_backend(deps);
 
