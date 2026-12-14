@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use hedgerow_backend::{
     acquire_instance_lock, spawn_backend, AppDeps, BackendHandle, Command, Event, LauncherState,
-    OpError, OpErrorKind, UrlMap,
+    OpError, OpErrorKind, SelfUpdateDeps, UrlMap,
 };
 use hedgerow_catalog::{generate_keypair, sign, AppId, TrustedKeys};
 use hedgerow_core::{
@@ -248,7 +248,8 @@ pub async fn dead_server() -> (u16, Vec<u8>) {
     (port, root)
 }
 
-pub const PNG: &[u8] = b"\x89PNG\r\n\x1a\n0000000000000000";
+/// The header of a PNG of 1 x 1 pixel (the tests only look at the header).
+pub const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0rest0000";
 
 // ---- the platform ----------------------------------------------------------------------------
 
@@ -526,6 +527,7 @@ impl World {
             launcher_version: ver(options.launcher),
             target: options.target,
             instance_lock,
+            self_update: SelfUpdateDeps::disabled(),
             url_map: Some(url_map(port)),
         };
         let handle = spawn_backend(deps);
@@ -611,7 +613,15 @@ pub fn publish(routes: &Routes, port: u16, options: &Options) {
         app_json("nimble-newt", options.min_launcher),
         app_json("patient-partridge", options.min_launcher),
     ];
-    let value = catalog_value(options.catalog_seq, GENERATED, EXPIRES, apps);
+    let mut value = catalog_value(options.catalog_seq, GENERATED, EXPIRES, apps);
+    value["news"] = json!([{
+        "id": "family-news",
+        "app_name": "Vigilant Vole",
+        "title": { "en": "News", "nb": "Nytt" },
+        "text": { "en": "Something happened.", "nb": "Noe skjedde." },
+        "published_at": "2026-12-12T00:00:00Z",
+        "link": "https://hedgerow.tools/news/family-news/"
+    }]);
     let bytes = bytes_of(&value);
     routes.set(
         "/hedgerow.tools/catalog/v1/catalog.json",

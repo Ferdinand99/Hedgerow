@@ -70,8 +70,9 @@ News slides show line drawings with dark green strokes. These only read on a lig
 banner has a **paper** that is the same in both themes: a light green-grey ground (`#E4EBDE`), with
 its own border, title, accent and body colours (`PAPER` in `theme.rs`). In the dark theme the paper
 is a light card on a dark window, on purpose. Do not tint it with the theme, and do not put a drawing
-on any other ground. A drawing comes in two files (`light` and `dark`, named after the theme), and
-the one with dark strokes is the one that is drawn on the paper.
+on any other ground. A drawing comes in two files (`light` and `dark`, named after the theme). The
+`light` one has dark strokes, and it is the only one that the launcher fetches and draws, on the
+paper, in both themes. A drawing is a PNG (see the rule about pictures below).
 
 ### Spacing, radii and motion
 
@@ -118,6 +119,10 @@ component library). They are in `crates/launcher/src/ui/components.rs` and the f
   runs, confirm an uninstall). It covers the window with a scrim and has one main button.
 - **Toast.** A short message after something failed, at the bottom right, with a close button.
 - **Dot.** A round dot in a status colour next to a label.
+- **News slide.** Eyebrow, title, text and, when there is somewhere to go, a link, on the paper with
+  the drawing. Slides are shown newest first. On the page of an app, "what's new" shows the text of
+  the newest news item of that app with **the date of the item itself**. The item does not say which
+  version it is about, so no version is put next to the date.
 
 ## Rules for using them
 
@@ -142,10 +147,13 @@ component library). They are in `crates/launcher/src/ui/components.rs` and the f
 - **Nothing blocks the window.** The window never waits for the network, the registry or an
   installer. It shows what it knows and a progress line, and the backend sends events when the state
   changes.
-- **Pictures come from the cache.** The window has no network client. An image is drawn from a file
-  that the backend has already checked (see [the security model](security.md#the-network)). A picture
-  that is not there yet is a tile or an empty box of the right size, so the layout does not jump when
-  it arrives.
+- **Pictures come from the cache, and they are PNG.** The window has no network client. An image is
+  drawn from a file that the backend has already checked (see
+  [the security model](security.md#the-network)). Icons, screenshots and drawings that come from the
+  catalog must be PNG files of at most 4096 x 4096 pixels and 5 MiB. An SVG from the network is
+  refused. Only the icons that are built into the program are SVG. A picture that is not there yet,
+  or is refused, is a tile or an empty box of the right size, so the layout does not jump when it
+  arrives.
 - **Say why something is not possible.** An action that is not available is not just missing. A
   card says that the app is updated by the app itself, that the catalog has expired, or that the
   launcher needs to be updated.

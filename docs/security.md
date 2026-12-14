@@ -7,8 +7,9 @@ The short version: the launcher runs or installs nothing that is not verified ag
 is built into the program. The check is made by one function, and the install code accepts only
 what that function returns.
 
-Related pages: [the catalog](catalog.md) (format, tool, keys and recovery). The self-update and the
-release signing are described in `docs/updates.md` and `docs/signing.md`.
+Related pages: [the catalog](catalog.md) (format, tool, keys and recovery), [how the launcher
+updates itself and how a release is made](updates.md), and [code signing and
+notarization](signing.md).
 
 ## What is protected
 
@@ -134,9 +135,11 @@ They are decoration, so a news item that breaks its rules, or can not be read, i
 ids are dropped and the list is cut to 12 items. The rest of the catalog is used as usual. Dropping
 only removes signed content and opens nothing. The illustration of an app is not forgiven: its
 addresses follow the same rule as the other addresses of the app, and a bad one makes the whole
-catalog invalid. The homepage of an app is opened in the browser only when `is_homepage_url`
-accepts it (`https`, `hedgerow.tools`, no port or user name, and only characters that no program
-reads as anything else), and the address is given to the system without a shell.
+catalog invalid. An address is opened in the browser only when the catalog names it (the link of a
+news item or the homepage of an app) and `is_homepage_url` accepts it (`https`, `hedgerow.tools`, no
+port or user name, and only characters that no program reads as anything else). The address is given
+to the system without a shell, and the window can not make the launcher open an address of its own
+choosing.
 
 ### 3. The app: its key and its file
 
@@ -179,19 +182,78 @@ the tool.
 
 The launcher updates itself with a separate key, built into the program as
 `crates/launcher/keys/update.pub`. It is not one of the catalog keys, so the leak of one key does
-not touch the other, and the launcher can still update itself if the catalog keys are replaced.
+not touch the other, and the launcher can still update itself if the catalog keys are replaced. The
+key is never taken from the catalog.
 
-The files of the launcher's own releases are signed with `hedgerow-tool sign-file`. The signed
-comment holds `file:<name>` and `version:<v>`, and only the names that the launcher updates itself
-with are signed: names ending in `_windows_x86_64.zip` or `.app.tar.gz`. The check is the same
-`verify_artifact` (the kinds are `LauncherZip` and `AppTarGz`), so the same rules hold: the signature,
-the name and the version, and a `VerifiedArtifact` that the install code needs. The tool can check a
-file with the same code (`verify-file --launcher-embedded`). The update procedure is in
-`docs/updates.md`, and how the files are signed is in `docs/signing.md`.
+The chain is the same as for an app, with the key of the launcher at the top:
 
-If the update key is lost, launchers can not be updated to a release signed with a new key, and
-people install the new launcher by hand. The [recovery section of the catalog page](catalog.md#recovery)
-says what to do.
+```
+embedded launcher update key
+  -> latest.json of the launcher's own release (plain JSON, not trusted)
+       -> signed update file (Windows zip, macOS app archive)
+            -> VerifiedArtifact -> put in place
+```
+
+- **Where it asks.** `https://github.com/Ferdinand99/Hedgerow/releases/latest/download/latest.json`,
+  through the same network client and host list as the app releases. Only a published release is
+  there, not a draft.
+- **What is signed.** The release workflow signs the two update files with
+  `hedgerow-tool sign-file`. The signed comment holds `file:<name>` and `version:<v>`, and the tool
+  refuses any other name than one ending in `_windows_x86_64.zip` or `.app.tar.gz`. The launcher
+  checks them with `verify_artifact` (the kinds are `LauncherZip` and `AppTarGz`), so the same rules
+  hold as for an app: the signature, the signed name, the signed version, and a `VerifiedArtifact`
+  that the install code needs. The installers (`-setup.exe`, the disk image) are for the first
+  install, are not signed with the update key and are not used by the self-update. At most
+  300 MB is downloaded, in at most 45 minutes, and a download that is cut off leaves no file.
+- **Only newer.** A release is offered only when it is newer than the running program. An older one,
+  which an old cached copy of `latest.json` can be, is never offered, and the same version is not an
+  update either.
+- **Nothing before the check.** Nothing is unpacked, renamed or run before the file is verified.
+  `latest.json` is fetched again when the user chooses to install, so what is installed is what is
+  published now.
+- **Debug builds and version 0.0.0 never update.** A debug build, and a program with the version
+  `0.0.0` (a build from the repository), has no key and makes no checks, and there is no switch to
+  turn it on. A key file that still holds its placeholder text has the same effect. A check that the
+  user asks for answers that updates are not set up in this build.
+- **No install without a command.** The backend checks on a schedule (4 seconds after the start,
+  then every 6 hours) and reports what it finds. It downloads and installs only when it gets the
+  command to install. A check that nobody asked for is quiet when the network fails, but it reports a
+  signature that is not a signature at all.
+- **A place that can not be replaced.** Before anything is downloaded the launcher checks that it can
+  replace itself where it is. A macOS app that runs from App Translocation (started from the
+  Downloads folder or from a disk image) and a folder that the user can not write to are told to
+  move Hedgerow to the Applications folder first. A bundle that was renamed is told that it must be
+  called `Hedgerow.app`.
+- **Windows.** The zip must hold exactly `hedgerow.exe`, `LICENSE` and `THIRD-PARTY-NOTICES`, each
+  once, and nothing else. A folder, a link, `..`, an absolute path, a backslash, an encrypted entry or
+  a fourth file is refused, the names are compared as they are stored and the sizes are checked
+  against the bytes that come out. The files are unpacked into `.hedgerow-update-<random>` next to
+  the program. The running `hedgerow.exe` is then renamed to `hedgerow.exe.old` and the new program to
+  `hedgerow.exe` (Windows lets a running program be renamed but not overwritten). If the second
+  rename fails, the first is undone. A crash exactly between the two renames leaves `hedgerow.exe.old`
+  and no `hedgerow.exe`, and renaming the file back, or installing again, restores the program. The
+  version in the list of installed programs is changed only when that entry is the one of the folder
+  the program runs from.
+- **macOS.** The archive is unpacked and put in place by the code that installs the apps
+  (`install_bundle`): the same path and link rules, a staging folder next to the bundle, the bundle id
+  `net.opland.hedgerow.desktop` and the signed version checked, and two renames with the old bundle
+  coming back if the second fails.
+- **Clean up.** `cleanup_old` removes only what an update leaves next to the program, and only names
+  of exactly the form the update code makes: `<program>.old`, the `.hedgerow-update-<six letters or
+  digits>` folders and the `.hedgerow-text-<six letters or digits>` files. A folder must be a real
+  folder and a file a plain file; links are never followed.
+- **Restart.** The update is in place but the old program keeps running until the new one is started
+  with `--relaunched` (on a Mac with `open -n`). The new program waits a few seconds for the instance
+  lock of the old one.
+
+What this does not do: it does not stop someone who controls the response from withholding updates
+(by serving an old genuine `latest.json` or none), and it does not help if the update key is stolen.
+
+If the update key is lost or replaced, installed launchers can never update themselves again, because
+they trust only the key they were built with. Everybody has to install a new version by hand, and
+that version carries the new public key. There is no second update key to fall back on. See
+[the update page](updates.md#losing-or-replacing-the-key) and the
+[recovery section of the catalog page](catalog.md#recovery).
 
 ## Downgrade protection
 
@@ -239,18 +301,20 @@ Everything the launcher fetches goes through one client type, `Net`, and the rul
   launcher talks to and can block or delay traffic. It can not read or change the content, and it
   can not make the client accept its own certificate. A proxy that inspects TLS makes the
   connection fail, because the roots of the system are not used.
-- **No credentials, cookies or referrer** are sent, and no cookie is kept. The only extra header is
-  a fixed user agent, `Hedgerow/<version>`.
+- **No credentials, cookies or referrer** are sent, and no cookie is kept. The only headers are a
+  fixed user agent, `Hedgerow/<version>`, and an `Accept` header that is a constant of the code.
 - **No telemetry and no account.** The launcher sends nothing about the user or the computer.
   What the hosts can see is what any download shows: the address of the computer and the files it
   asks for.
 - **Pictures** are fetched by the backend from `hedgerow.tools` only, never by the window (the
-  window gets no network client). A file is kept only when it is a PNG or an SVG by its first
-  bytes, whatever the server called it, and at most 5 MiB. An SVG with an internal document type
-  (entities) is not accepted, and the window draws an SVG only when it refers to nothing outside
-  itself: no script, no style import, no `foreignObject`, no entity, and no `href` or `url()` that
-  is not a `#fragment` of the same file or an embedded `data:` picture. A file in the cache is
-  named by the SHA-256 of its address, so a name can not lead out of the folder.
+  window gets no network client). **Only PNG is taken from the network** (no SVG), and a file is
+  kept only when its first bytes are a PNG header whose width and height are each between 1 and
+  4096 pixels. The header is read and checked before anything decodes the file, and the body is at
+  most 5 MiB. A PNG is decoded by a small decoder with limits, where an SVG is a program for a
+  renderer that can be made to read files or to run for ever. The window checks the same rules
+  again before it hands the bytes to the decoder. (The icons that are built into the program are SVG
+  and do not come over the network.) A file in the cache is named by the SHA-256 of its address with
+  the ending `.png`, so a name can not lead out of the folder.
 
 The bearer token of the tool (`GITHUB_TOKEN`, see below) is a method that the launcher never calls.
 
@@ -276,8 +340,8 @@ Extended attributes in the archive are not applied. If anything is wrong, what h
 removed.
 
 **Windows apps** come as the NSIS installer that the app made. The launcher does not unpack it. It
-checks it and runs it (see below). The launcher's own update on Windows is a zip with fixed file
-names, described in `docs/updates.md`.
+checks it and runs it (see below). The launcher's own update on Windows is a zip with exactly three
+files, see [the launcher's own update key](#4-the-launchers-own-update-key).
 
 ## What an install does
 
@@ -382,6 +446,30 @@ keys:
   The reserve key lives offline. The update key is a secret of this repository's release workflow.
   No secret key is kept in a repository, a chat or a file that is synced.
 
+### The release workflow
+
+The files that users download are made by `.github/workflows/release-please.yml`
+([described here](updates.md#releasing)). It is built so that a secret is only where it is used:
+
+- **Compiling has no secret.** Compiling (cargo, the build scripts of the dependencies) happens in
+  steps with no secret and no token. The workflow has no permissions by default, and each job asks
+  for the ones it needs.
+- **The update key is in two places only.** `preflight` uses it to check that it belongs to the public
+  key in the launcher (it signs a file of random bytes as the version `0.0.0-keycheck`, which no
+  launcher would accept, and deletes it), and `sign` uses it to sign the two update files. `sign`
+  compiles nothing and has no build cache. It uses the tool that `preflight` built, and checks the
+  hash of the tool and of the files that were handed over.
+- **The Apple secrets are in one step.** Only the step that signs and notarizes the macOS app has them,
+  and the key file for the notary service is deleted when the step ends. A release without them does
+  not go out unsigned: `preflight` stops it.
+- **The token with write access** is only in the steps that call GitHub.
+- **Nothing is public until it has been checked.** The release is a draft. The last job downloads what
+  is on the draft and checks the hashes, that both installers are there, that `latest.json` names the
+  right files and versions, and every update file with `hedgerow-tool verify-file
+  --launcher-embedded`. Only then does it publish the draft.
+- **A dry run uploads nothing.** It uses the version `0.0.0-dryrun`, creates no tag, draft or release,
+  and runs only on `main`, because it uses the secrets.
+
 ## What Hedgerow does not protect against
 
 A signature proves who made a file. It does not prove that the file is harmless, and some attackers
@@ -428,11 +516,13 @@ are outside the model.
 - **The apps themselves.** The launcher installs the official apps and trusts the people who sign
   them. An installer runs with the rights of the user, and the launcher does not sandbox it. A
   vulnerability in an app is a vulnerability of that app.
-- **Windows builds that are not code-signed.** Windows builds of the launcher are not code-signed in
-  version 0.1.0, so SmartScreen warns on the first install ("More info", then "Run anyway"). The
-  first install is trusted because of the place it was downloaded from, not because of a
-  signature that the system checks. Updates of the launcher are checked with the embedded key.
-  macOS builds are signed and notarized.
+- **A first install that the system does not vouch for on Windows.** The Windows installer and
+  program are not code-signed, so SmartScreen warns on the first install ("More info", then "Run
+  anyway"). The first install is trusted because of the place it was downloaded from, not because of
+  a signature that the system checks. Updates of the launcher are checked with the embedded key. On
+  macOS the app is signed with a Developer ID certificate, notarized and stapled, and Gatekeeper
+  checks it. The disk image is code-signed but not notarized: what Gatekeeper checks is the app inside
+  it. See [code signing](signing.md).
 - **A denial of service.** A hostile network, or a host that does not answer, can stop the launcher
   from getting a catalog or a file. The limits above keep this from using up the disk or the
   memory, and installed apps still open.
@@ -447,5 +537,10 @@ The rules above have tests in the repository. A few that show the main promises:
   the host list, redirects, size limits, partial files and hostile archives.
 - `crates/platform/tests/`: install and removal on both systems, who manages an install, links, and
   a failed replace that restores the old bundle.
-- `crates/backend/tests/`: operations, a running app, the catalog store and the picture cache.
+- `crates/backend/tests/`: operations, a running app, the catalog store and the picture cache, and
+  the self-update (a bad signature, a zip with `../evil.dll`, a cut download, an older release, App
+  Translocation, and a swap that fails and keeps the old program). The `self_update_real` tests
+  replace a running program on Windows and macOS in CI.
+- `scripts/*.test.mjs`: the scripts of the release (`latest.json`, its checks, the packager
+  configuration).
 - `scripts/check-dependencies.sh`: the launcher does not link the signing code.

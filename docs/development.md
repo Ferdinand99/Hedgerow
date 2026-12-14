@@ -109,15 +109,23 @@ How the script works, so that nothing surprises you:
 | Job | What it checks |
 |---|---|
 | `core` | `rustfmt`, `clippy` and the tests of every crate without a window, the Node scripts, and `scripts/check-dependencies.sh`. |
-| `core-platforms` | The network code, the check of files and the backend, on Windows and macOS (file locking, links and junctions, real sockets and certificates). |
+| `core-platforms` | The network code, the check of files and the backend, on Windows and macOS (file locking, links and junctions, real sockets and certificates, the swap of a program for its update). |
+| `self-update-windows`, `self-update-macos` | The self-update against real files: two small programs stand in for two versions of the launcher, the update is packed by the script of the release, signed with a test key, served over local HTTPS and installed over the running program, which is then started again (ignored tests that start programs). |
 | `platform-macos` | The macOS platform code, and a real install of a released app from its GitHub release into a test folder (an ignored test that needs the network). |
 | `platform-windows` | The Windows platform code, and a real install, update and removal of a released app with its own silent installer, in the registry of the runner (an ignored test that refuses to run on a computer that has the app). |
 | `notices` | `THIRD-PARTY-NOTICES` is up to date, and every dependency has a licence on the allowlist in `about.toml`. |
 | `launcher` | `clippy` and the tests of the window crate, the window smoke test in both themes, the release build, packaging without signing, and a look inside the installers for `LICENSE` and `THIRD-PARTY-NOTICES`. |
+| `demo-screenshots` | Builds the window with the `demo` feature and photographs every scenario (see below) in both themes on Windows and macOS. The pictures are uploaded as an artifact. |
 | `docs` | `scripts/check-docs.mjs`: the README warnings and trademark paragraph, the links in `docs/`, and the list of forbidden words (see below). |
 
-A second workflow, `audit.yml`, checks the dependencies against the RustSec advisory database when
-the lock file changes and once a week.
+Three more workflows:
+
+- `audit.yml` checks the dependencies against the RustSec advisory database when the lock file
+  changes and once a week.
+- `release-please.yml` keeps the release pull request open and, when it is merged, builds, signs and
+  checks the release and publishes it. See [how releases are made](updates.md#releasing).
+- `macos-signing.yml` builds, signs and notarizes the macOS app with the Apple secrets and verifies
+  the result without publishing anything. See [code signing](signing.md).
 
 All actions in the workflows are pinned to a commit SHA with the version in a comment. Dependabot
 groups the weekly updates. It ignores `gpui` and `gpui_platform`, which are upgraded by hand.
@@ -179,6 +187,7 @@ apps. `HEDGEROW_DEMO=<scenario>` picks one:
 | `running` | The sheet that asks the user to close an app that runs |
 | `uninstall` | The question before an app is removed |
 | `error` | A message after a failed install |
+| `startfail` | The backend could not be started (the banner with "Try again") |
 
 `HEDGEROW_DEMO_PAGE` (`home`, `apps`, `updates`, `settings`, `app:<id>`), `HEDGEROW_DEMO_VIEW`
 (`grid` or `list`) and `HEDGEROW_DEMO_LANG` (`en` or `nb`) choose what is shown. Combined with smoke
@@ -207,7 +216,8 @@ exist only behind the feature `test-support`. A release build with that feature 
 - **Commits and pull requests.** Conventional Commits (`feat:`, `fix:`, `docs:`, `chore:` and so on),
   one pull request per task against `main`. `release-please` makes the release pull request from the
   commits. A release is made by merging that pull request, and only when the maintainers decide so.
-  The signing and release files are described in `docs/signing.md` and `docs/updates.md`.
+  Signing is described in [code signing](signing.md), and releases and the self-update in
+  [the update page](updates.md).
 - **Merge only green.** Wait until every check has finished and passed.
 - **A new host.** Every host the launcher talks to is in `NetPolicy` in `crates/core/src/net.rs`.
   Adding one is a change to the security model: update [the security model](security.md) and the

@@ -14,16 +14,10 @@ Move Hedgerow to the Applications folder before you start it for the first time,
 
 ### The first start: SmartScreen and Gatekeeper
 
-Your system may warn you once, because the downloaded program is new to it.
+- **macOS:** the app is signed with a Developer ID certificate and notarized by Apple, so Gatekeeper opens it without a warning.
+- **Windows:** the installer is not code-signed yet, so SmartScreen shows "Windows protected your PC" the first time. Choose **More info**, then **Run anyway**.
 
-- **Windows:** The Windows builds are not code-signed, so SmartScreen shows "Windows protected your PC". Choose **More info**, then **Run anyway**.
-- **macOS:** The macOS builds are signed and notarized, so Gatekeeper opens them as usual. If Gatekeeper still blocks Hedgerow (for example for a build that is not notarized), open the disk image, drag Hedgerow to Applications, then right-click Hedgerow and choose **Open**. Or open **System Settings → Privacy & Security** and choose **Open Anyway**. If macOS says the app is "damaged", remove the quarantine flag and try again:
-
-  ```sh
-  xattr -dr com.apple.quarantine "/Applications/Hedgerow.app"
-  ```
-
-After the first start, Hedgerow checks its own updates against a key that is built into the program.
+How the signing works, and what is checked, is in [docs/signing.md](docs/signing.md); how the launcher updates itself is in [docs/updates.md](docs/updates.md).
 
 ## Privacy
 

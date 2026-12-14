@@ -1478,6 +1478,42 @@ async fn build_refuses_a_misspelled_field_in_a_news_source_or_override() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn build_asks_for_the_list_of_releases_as_json_and_for_installers_as_files() {
+    // The API of GitHub answers a list of releases with 415 to the media type that a file is
+    // asked for, so the two requests must differ.
+    let routes = HashMap::from([(releases_path("Vigilant-Vole"), vole_releases())]);
+    let mut all = release("0.3.0");
+    all.extend(routes);
+    let env = Env::start(all).await;
+    let source = env.source(|v| {
+        with_sources(
+            v,
+            vec![source_entry(
+                "vigilant-vole",
+                "Vigilant Vole",
+                "Vigilant-Vole",
+            )],
+        );
+    });
+    run(env.build(&source)).await.assert().success();
+    let accept_of = |path: &str| -> Vec<Option<String>> {
+        env.server
+            .requests()
+            .into_iter()
+            .filter(|r| r.path == path)
+            .map(|r| r.header("accept").map(String::from))
+            .collect()
+    };
+    assert_eq!(
+        accept_of(&releases_path("Vigilant-Vole")),
+        vec![Some("application/vnd.github+json".to_string())]
+    );
+    let file = Some("application/octet-stream".to_string());
+    assert_eq!(accept_of(WIN_PATH), vec![file.clone()]);
+    assert_eq!(accept_of(LATEST_PATH), vec![file]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn build_news_sends_the_token_to_the_api_host_like_the_other_requests() {
     let routes = HashMap::from([(releases_path("Vigilant-Vole"), vole_releases())]);
     let mut all = release("0.3.0");

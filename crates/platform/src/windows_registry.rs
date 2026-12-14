@@ -1,6 +1,6 @@
 //! The list of installed programs, read from the registry of Windows.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use semver::Version;
 use windows_registry::{Key, Type, CURRENT_USER, LOCAL_MACHINE};
@@ -87,4 +87,28 @@ pub fn set_display_version(key_name: &str, version: &Version) -> Result<(), Plat
         .map_err(|e| PlatformError::Io(format!("the entry {key_name} can not be opened: {e}")))?;
     key.set_string("DisplayVersion", version.to_string())
         .map_err(|e| PlatformError::Io(format!("DisplayVersion can not be written: {e}")))
+}
+
+/// Sets `DisplayVersion` in `HKCU\...\Uninstall\<key_name>` when its `InstallLocation` is
+/// `install_dir`; `Ok(false)` when it is another folder. The key has to be there.
+pub fn set_display_version_at(
+    key_name: &str,
+    version: &Version,
+    install_dir: &Path,
+) -> Result<bool, PlatformError> {
+    let path = format!(r"{UNINSTALL}\{key_name}");
+    let key = CURRENT_USER
+        .options()
+        .read()
+        .write()
+        .open(path)
+        .map_err(|e| PlatformError::Io(format!("the entry {key_name} can not be opened: {e}")))?;
+    let here = plain_string(&key, "InstallLocation")
+        .is_some_and(|text| crate::windows::install_location_is(&text, install_dir));
+    if !here {
+        return Ok(false);
+    }
+    key.set_string("DisplayVersion", version.to_string())
+        .map_err(|e| PlatformError::Io(format!("DisplayVersion can not be written: {e}")))?;
+    Ok(true)
 }

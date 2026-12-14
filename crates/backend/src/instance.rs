@@ -7,6 +7,7 @@
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use crate::errors::{OpError, OpErrorKind};
 use crate::fsutil::ensure_private_dir;
@@ -52,5 +53,23 @@ pub fn acquire_instance_lock(data_dir: &Path) -> Result<InstanceLock, OpError> {
             OpErrorKind::NotWritable,
             format!("the lock can not be taken: {e}"),
         )),
+    }
+}
+
+/// [`acquire_instance_lock`], but a lock that is taken is waited for, for at most `wait`: for the
+/// program that the launcher starts after an update (`--relaunched`), which comes up while the old
+/// one is still closing. Any other error is given at once.
+pub fn acquire_instance_lock_waiting(
+    data_dir: &Path,
+    wait: Duration,
+) -> Result<InstanceLock, OpError> {
+    let start = Instant::now();
+    loop {
+        match acquire_instance_lock(data_dir) {
+            Err(e) if e.kind == OpErrorKind::Busy && start.elapsed() < wait => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            other => return other,
+        }
     }
 }

@@ -98,6 +98,16 @@
       ]
     },
     {
+      "name": "minisign-verify",
+      "version": "0.2.5",
+      "license": "MIT",
+      "basis": "authors",
+      "authors": [
+        "Frank Denis <github@pureftpd.org>"
+      ],
+      "holder": "Frank Denis <github@pureftpd.org>"
+    },
+    {
       "name": "objc-sys",
       "version": "0.3.5",
       "license": "MIT",
@@ -175,6 +185,14 @@
     },
     {
       "name": "objc2-foundation",
+      "version": "0.3.2",
+      "license": "MIT",
+      "basis": "repository",
+      "source": "https://github.com/madsmtm/objc2: the crate lists no authors and neither the crate nor the repository at the published commit has a copyright notice (LICENSE.md only names the licences). The other crates of the same repository name Mads Marquart as author.",
+      "holder": "Mads Marquart and the contributors of https://github.com/madsmtm/objc2"
+    },
+    {
+      "name": "objc2-io-kit",
       "version": "0.3.2",
       "license": "MIT",
       "basis": "repository",

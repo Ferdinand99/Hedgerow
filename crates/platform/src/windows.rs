@@ -542,6 +542,43 @@ pub fn set_display_version(key_name: &str, version: &Version) -> Result<(), Plat
     }
 }
 
+/// Whether the text of `InstallLocation` (as the installer writes it, in quotes) is the folder
+/// `dir`: the same folder, compared the way Windows does (case, separators).
+pub fn install_location_is(text: &str, dir: &Path) -> bool {
+    match (clean_dir(text), clean_dir(&dir.to_string_lossy())) {
+        (Some(a), Some(b)) => a.key == b.key,
+        _ => false,
+    }
+}
+
+/// [`set_display_version`], but only when the entry is the one of the install in `install_dir`
+/// (its `InstallLocation` is that folder): a copy of the program that is started from somewhere
+/// else must not change the version that another install shows. Gives `Ok(false)` when the entry
+/// is another install's, and an error when it is not there.
+pub fn set_display_version_at(
+    key_name: &str,
+    version: &Version,
+    install_dir: &Path,
+) -> Result<bool, PlatformError> {
+    if key_name.is_empty()
+        || key_name.contains(['\\', '/'])
+        || key_name.chars().any(char::is_control)
+    {
+        return Err(PlatformError::Io(format!(
+            "{key_name:?} is not the name of a key"
+        )));
+    }
+    #[cfg(windows)]
+    {
+        crate::windows_registry::set_display_version_at(key_name, version, install_dir)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (version, install_dir);
+        Err(PlatformError::NotSupported)
+    }
+}
+
 // ---- the platform ----------------------------------------------------------------------------
 
 /// Starts a program and waits for it to end: the program, its arguments, and a last argument that
