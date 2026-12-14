@@ -126,7 +126,7 @@ jobs:
       - name: The disk image carries the licence texts and the Applications link
         run: |
           node scripts/check-installer-legal.mjs macos "$RUNNER_TEMP/unpacked"
-          [ -L "$RUNNER_TEMP/unpacked/dmg/Applications" ] || { echo "::error::the disk image has no link to Applications"; exit 1; }
+          scripts/check-dmg-layout.sh "$RUNNER_TEMP/unpacked/dmg"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: hedgerow-macos-signed

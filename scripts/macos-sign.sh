@@ -121,7 +121,11 @@ notarize "$zip"
 
 # ---- the disk image: the notarized app and a way to the Applications folder -----------------------
 stage="$work/dmg"
-mkdir -p "$stage"
+# Only static files from the checkout. Never run a renderer or Finder here.
+art="$(dirname "$0")/../assets/dmg"
+mkdir -p "$stage/.background"
+/bin/cp "$art/hedgerow.png" "$stage/.background/hedgerow.png"
+/bin/cp "$art/finder-layout.bin" "$stage/.DS_Store"
 /usr/bin/ditto "$app" "$stage/Hedgerow.app"
 ln -s /Applications "$stage/Applications"
 dmg="$out/Hedgerow_${version}_universal.dmg"

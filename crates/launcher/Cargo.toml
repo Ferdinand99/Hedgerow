@@ -92,3 +92,10 @@ installMode = "currentUser"
 
 [package.metadata.packager.macos]
 minimumSystemVersion = "11.0"
+
+# Also read by scripts/design-dmg.py for the notarized disk image.
+[package.metadata.packager.dmg]
+background = "../../assets/dmg/hedgerow.png"
+windowSize = { width = 640, height = 400 }
+appPosition = { x = 160, y = 224 }
+appFolderPosition = { x = 480, y = 224 }

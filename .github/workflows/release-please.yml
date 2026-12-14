@@ -454,8 +454,10 @@ jobs:
         run: scripts/macos-verify.sh out
       - name: Unpack the disk image
         run: scripts/unpack-installer.sh macos out "$RUNNER_TEMP/unpacked"
-      - name: The disk image carries the licence texts
-        run: node scripts/check-installer-legal.mjs macos "$RUNNER_TEMP/unpacked"
+      - name: Check the licence texts and Finder layout
+        run: |
+          node scripts/check-installer-legal.mjs macos "$RUNNER_TEMP/unpacked"
+          scripts/check-dmg-layout.sh "$RUNNER_TEMP/unpacked/dmg"
       # The disk image and the update file go on to the `sign` job, which attaches them to the draft
       # and signs the update file. Their hashes are outputs of this job.
       - name: Hashes of what is handed over

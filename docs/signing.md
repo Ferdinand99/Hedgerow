@@ -61,8 +61,14 @@ release workflow and in the signing check alike:
 
 The disk image and `Hedgerow.app.tar.gz` leave `macos-sign` as artifacts, with their hashes as outputs
 of the job; the job that attaches them to the draft (`sign`) checks them. The job `macos-sign` has a
-token that can only read. The release opens the disk image and checks the licence texts in it, and
-the signing check workflow also checks the link to Applications in it.
+token that can only read. Both workflows open the disk image, check the licence texts and the link
+to Applications, and compare the Finder layout and background with the static files in `assets/dmg`.
+
+The signing step copies those files from the checkout outside the app bundle. To change them,
+edit the DMG settings in `crates/launcher/Cargo.toml` or the artwork in `scripts/design-dmg.py`,
+then run `python3 scripts/design-dmg.py` with the design dependencies listed in that file. Never
+run the generator in the signing job. Check the result in Finder with the volume mounted as
+`Hedgerow`. The arrow should point from the app to Applications with room for both labels.
 
 Why two jobs: a step that has a secret is not safe from the steps before it in the same job. A build
 script in one of the dependencies runs when the program is compiled, and could change the tools of the
