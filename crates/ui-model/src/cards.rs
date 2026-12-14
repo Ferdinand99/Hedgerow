@@ -312,24 +312,19 @@ pub struct DetailModel {
     /// the text that names them for a screen reader.
     pub screenshots: Vec<(Url, String)>,
     pub can_uninstall: bool,
-    /// "Updated by the app itself" and the like, when something else looks after the app.
-    pub managed_note: Option<String>,
     /// The small labels under the name: status, systems, licence.
     pub badges: Vec<String>,
     /// The rows of the panel about the app (label, value).
     pub info_rows: Vec<(String, String)>,
     /// The newest news item of the catalog that is about this app, for the "What's new" section.
     pub whats_new: Option<WhatsNew>,
-    /// Whether Hedgerow has checked a signature for what is on the disk (an app that the launcher
-    /// installed); an app that is not installed only has a publisher that signs.
-    pub signature_checked: bool,
 }
 
 /// The "What's new" section of the page of an app.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WhatsNew {
-    /// `Version 0.6.0 · 2026-12-12`, or just the date when the version is not known.
-    pub meta: String,
+    /// When the news item was published (`2026-12-12`).
+    pub date: String,
     pub title: String,
     pub text: String,
 }
@@ -382,22 +377,6 @@ pub fn detail_model_for(
         _ => None,
     };
     let mac_store = target == Some(Target::MacUniversal);
-    let managed_note = match managed {
-        Some(Managed::ByApp) => Some(t(locale, "detail.managed_app").to_string()),
-        Some(Managed::ByStore) => Some(
-            t(
-                locale,
-                if mac_store {
-                    "detail.managed_store_mac"
-                } else {
-                    "detail.managed_store"
-                },
-            )
-            .to_string(),
-        ),
-        _ => None,
-    };
-
     let mut badges = Vec::new();
     if model.chip != Chip::NotInstalled {
         badges.push(model.chip_label.clone());
@@ -462,50 +441,26 @@ pub fn detail_model_for(
         t(locale, "detail.publisher_value").to_string(),
     ));
 
+    // The date is the one of the news item itself: the item does not say which version it is
+    // about, so no version is put next to it.
     let whats_new = news
         .iter()
         .filter(|item| item.app_id.as_ref() == Some(&card.entry.id))
         .max_by_key(|item| item.published_at)
-        .map(|item| {
-            let date = crate::format::date_label(item.published_at);
-            let meta = match &latest {
-                Some(version) => tf(
-                    locale,
-                    "detail.whats_new_meta",
-                    &[
-                        (
-                            "version",
-                            &tf(locale, "about.version", &[("version", version)]),
-                        ),
-                        ("date", &date),
-                    ],
-                ),
-                None => date,
-            };
-            WhatsNew {
-                meta,
-                title: pick(&item.title, locale).to_string(),
-                text: pick(&item.text, locale).to_string(),
-            }
+        .map(|item| WhatsNew {
+            date: crate::format::date_label(item.published_at),
+            title: pick(&item.title, locale).to_string(),
+            text: pick(&item.text, locale).to_string(),
         });
-    let signature_checked = matches!(
-        view.status,
-        AppStatus::Installed {
-            managed: Managed::ByLauncher,
-            ..
-        } | AppStatus::UpdateAvailable { .. }
-    );
 
     DetailModel {
         whats_new,
-        signature_checked,
         can_uninstall: view.actions.uninstall && activity.is_none(),
         description: pick(&entry.description, locale).to_string(),
         card: model,
         installed,
         latest,
         screenshots,
-        managed_note,
         badges,
         info_rows,
     }

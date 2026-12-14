@@ -25,21 +25,30 @@ pub const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 /// old one is used if that fails), so a changed icon arrives in the end.
 const FRESH_FOR: SignedDuration = SignedDuration::from_hours(24);
 
+/// The longest side of a picture that is kept, in pixels. A picture of a few thousand pixels is
+/// already far more than a card shows; a header that promises more is refused before anything
+/// decodes it.
+pub const MAX_IMAGE_SIDE: u32 = 4096;
+
 const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Format {
-    Png,
-    Svg,
+/// The width and height of a PNG, read from its header (the first chunk, `IHDR`). `None` when the
+/// bytes are not a PNG or the header is cut off. Nothing is decoded.
+pub fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    if !bytes.starts_with(PNG_MAGIC) || bytes.len() < 24 || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
+    let height = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
+    Some((width, height))
 }
 
-impl Format {
-    fn extension(self) -> &'static str {
-        match self {
-            Format::Png => "png",
-            Format::Svg => "svg",
-        }
-    }
+/// Whether these bytes are a picture that may be kept and drawn: a PNG whose header says at
+/// least 1 and at most [`MAX_IMAGE_SIDE`] pixels each way. Only PNG is taken from the network:
+/// a PNG is decoded by a small decoder with limits, where an SVG is a program for a renderer
+/// that can be made to take for ever.
+pub fn is_acceptable_png(bytes: &[u8]) -> bool {
+    matches!(png_size(bytes), Some((w, h)) if (1..=MAX_IMAGE_SIDE).contains(&w) && (1..=MAX_IMAGE_SIDE).contains(&h))
 }
 
 /// The pictures on the disk.
@@ -55,62 +64,6 @@ impl std::fmt::Debug for ImageCache {
         f.debug_struct("ImageCache")
             .field("dir", &self.dir)
             .finish()
-    }
-}
-
-/// The kind of picture these bytes are, from the bytes themselves and not from what the server
-/// calls them.
-fn sniff(bytes: &[u8]) -> Option<Format> {
-    if bytes.starts_with(PNG_MAGIC) {
-        return Some(Format::Png);
-    }
-    is_svg(bytes).then_some(Format::Svg)
-}
-
-/// Whether the text is an SVG file: after an optional byte order mark, white space, an XML
-/// declaration and comments, the first element is `<svg`. A document type with an internal
-/// subset (`<!DOCTYPE svg [ ... ]>`, where entities are declared) is not accepted.
-fn is_svg(bytes: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return false;
-    };
-    let lower = text.to_ascii_lowercase();
-    if lower.contains("<!attlist") || lower.contains("<!element") || lower.contains("<!entity") {
-        return false;
-    }
-    let mut rest = text.strip_prefix('\u{feff}').unwrap_or(text);
-    loop {
-        rest = rest.trim_start();
-        if let Some(after) = rest.strip_prefix("<?") {
-            let Some(end) = after.find("?>") else {
-                return false;
-            };
-            rest = &after[end + 2..];
-        } else if let Some(after) = rest.strip_prefix("<!--") {
-            let Some(end) = after.find("-->") else {
-                return false;
-            };
-            rest = &after[end + 3..];
-        } else if let Some(after) = rest.strip_prefix("<!DOCTYPE") {
-            // Everything up to the first element is looked at, so a `>` inside a quoted system
-            // id does not end the look early and let an internal subset through.
-            let Some(end) = after.find("<svg") else {
-                return false;
-            };
-            if after[..end].contains(['[', '<']) {
-                return false;
-            }
-            rest = &after[end..];
-        } else {
-            break;
-        }
-    }
-    match rest.strip_prefix("<svg") {
-        Some(after) => after
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_whitespace() || c == '>' || c == '/'),
-        None => false,
     }
 }
 
@@ -139,15 +92,12 @@ impl ImageCache {
     }
 
     fn cached(&self, url: &Url) -> Option<(PathBuf, SystemTime)> {
-        let name = hash_name(url);
-        [Format::Png, Format::Svg].into_iter().find_map(|format| {
-            let path = self.dir.join(format!("{name}.{}", format.extension()));
-            let meta = fs::symlink_metadata(&path).ok()?;
-            if !meta.is_file() {
-                return None;
-            }
-            Some((path, meta.modified().ok()?))
-        })
+        let path = self.dir.join(format!("{}.png", hash_name(url)));
+        let meta = fs::symlink_metadata(&path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        Some((path, meta.modified().ok()?))
     }
 
     /// The picture at `url` as a file on the disk: the copy in the cache if it is recent,
@@ -177,22 +127,14 @@ impl ImageCache {
 
     async fn fetch(&self, net: &Net, url: &Url) -> Result<PathBuf, OpError> {
         let bytes = net.get_small(url, MAX_IMAGE_BYTES).await?;
-        let format = sniff(&bytes)
-            .ok_or_else(|| OpError::other("the file is not a PNG or an SVG picture"))?;
+        if !is_acceptable_png(&bytes) {
+            return Err(OpError::other(format!(
+                "the file is not a PNG picture of at most {MAX_IMAGE_SIDE} x {MAX_IMAGE_SIDE} pixels"
+            )));
+        }
         ensure_private_dir(&self.dir)?;
-        let path = self
-            .dir
-            .join(format!("{}.{}", hash_name(url), format.extension()));
+        let path = self.dir.join(format!("{}.png", hash_name(url)));
         write_atomic(&path, &bytes)?;
-        // An older copy of the other format must not be found first next time.
-        let other = match format {
-            Format::Png => Format::Svg,
-            Format::Svg => Format::Png,
-        };
-        let _ = fs::remove_file(
-            self.dir
-                .join(format!("{}.{}", hash_name(url), other.extension())),
-        );
         Ok(path)
     }
 }
@@ -201,35 +143,51 @@ impl ImageCache {
 mod tests {
     use super::*;
 
+    fn png_header(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        bytes.extend(width.to_be_bytes());
+        bytes.extend(height.to_be_bytes());
+        bytes.extend(b"\x08\x06\0\0\0rest");
+        bytes
+    }
+
     #[test]
-    fn png_and_svg_are_recognised() {
-        assert_eq!(sniff(b"\x89PNG\r\n\x1a\nrest"), Some(Format::Png));
-        assert_eq!(sniff(b"<svg xmlns=\"x\"></svg>"), Some(Format::Svg));
-        assert_eq!(
-            sniff(b"\xef\xbb\xbf <?xml version=\"1.0\"?>\n<!-- c -->\n<svg>"),
-            Some(Format::Svg)
-        );
-        assert_eq!(
-            sniff(b"<!DOCTYPE svg PUBLIC \"a\" \"b\">\n<svg width=\"1\">"),
-            Some(Format::Svg)
-        );
+    fn a_png_within_the_limits_is_acceptable() {
+        assert_eq!(png_size(&png_header(256, 128)), Some((256, 128)));
+        assert!(is_acceptable_png(&png_header(1, 1)));
+        assert!(is_acceptable_png(&png_header(
+            MAX_IMAGE_SIDE,
+            MAX_IMAGE_SIDE
+        )));
+    }
+
+    #[test]
+    fn a_png_that_is_too_big_or_empty_is_refused_by_its_header() {
+        assert!(!is_acceptable_png(&png_header(MAX_IMAGE_SIDE + 1, 10)));
+        assert!(!is_acceptable_png(&png_header(10, MAX_IMAGE_SIDE + 1)));
+        assert!(!is_acceptable_png(&png_header(65535, 65535)));
+        assert!(!is_acceptable_png(&png_header(0, 10)));
+        assert!(!is_acceptable_png(&png_header(10, 0)));
     }
 
     #[test]
     fn other_files_are_not_pictures() {
         for bytes in [
-            &b"<!DOCTYPE html><html><body><svg></svg></body></html>"[..],
-            b"<html><svg></svg></html>",
-            b"<svgx>",
+            &b"<svg xmlns=\"x\"></svg>"[..],
+            b"<?xml version=\"1.0\"?><svg/>",
+            b"<!DOCTYPE html><html><body><svg></svg></body></html>",
             b"GIF89a",
             b"\xff\xd8\xff\xe0",
             b"",
-            b"<?xml version=\"1.0\"?><note/>",
-            b"<!DOCTYPE svg [ <!ENTITY a \"b\"> ]><svg>",
-            b"<!DOCTYPE svg SYSTEM \"a>\" [<!ATTLIST image href CDATA \"C:/x.png\">]><svg><image/></svg>",
-            b"<svg\xff",
+            // The magic number without a header, and with a header that is not the first chunk.
+            b"\x89PNG\r\n\x1a\n",
+            b"\x89PNG\r\n\x1a\n\0\0\0\rtEXt0000000000000",
         ] {
-            assert_eq!(sniff(bytes), None, "{:?}", String::from_utf8_lossy(bytes));
+            assert!(
+                !is_acceptable_png(bytes),
+                "{:?}",
+                String::from_utf8_lossy(bytes)
+            );
         }
     }
 

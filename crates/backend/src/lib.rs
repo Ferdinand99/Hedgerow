@@ -37,7 +37,7 @@ pub use catalog_store::CatalogStore;
 pub use deps::UrlMap;
 pub use deps::{default_data_dir, AppDeps};
 pub use errors::{OpError, OpErrorKind};
-pub use images::{ImageCache, MAX_IMAGE_BYTES};
+pub use images::{is_acceptable_png, png_size, ImageCache, MAX_IMAGE_BYTES, MAX_IMAGE_SIDE};
 pub use instance::{acquire_instance_lock, InstanceLock};
 pub use ops::is_homepage_url;
 

@@ -278,7 +278,7 @@ impl RootView {
                             div()
                                 .text_size(px(13.0))
                                 .text_color(th.text_secondary)
-                                .child(news.meta),
+                                .child(news.date),
                         ),
                 )
                 .child(
@@ -343,15 +343,6 @@ impl RootView {
                 .border_color(th.line)
                 .children(children)
         };
-        // Only an app that Hedgerow installed has had its signature checked.
-        let (signature_title, signature_text) = if detail.signature_checked {
-            ("detail.signature.title", "detail.signature.text")
-        } else {
-            (
-                "detail.signature.title_unsigned",
-                "detail.signature.text_unsigned",
-            )
-        };
         let signature = div()
             .flex()
             .gap(px(12.0))
@@ -378,12 +369,12 @@ impl RootView {
                     .child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(t(locale, signature_title)),
+                            .child(t(locale, "detail.signature.title")),
                     )
                     .child(
                         div()
                             .text_color(th.text_secondary)
-                            .child(t(locale, signature_text)),
+                            .child(t(locale, "detail.signature.text")),
                     ),
             );
 

@@ -55,5 +55,7 @@ shoot banner-offline offline "" grid en
 shoot sheet-close-app running "" grid en
 shoot sheet-uninstall uninstall "" grid nb
 shoot toast-error error "" grid en
+shoot start-failed startfail "" grid en
+shoot start-failed-nb startfail "" grid nb
 
 exit "$failed"

@@ -747,3 +747,53 @@ fn the_page_of_an_app_shows_what_is_new_when_the_catalog_has_news_about_it(
     h.root(|v, cx| v.on_open_detail(&id("nimble-newt"), cx));
     h.draw();
 }
+
+#[gpui::test]
+fn the_hover_of_the_banner_is_forgotten_when_home_is_left(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.root(|v, _| v.carousel.hover = true);
+    h.root(|v, cx| v.on_open_detail(&id("nimble-newt"), cx));
+    assert!(!h.root(|v, _| v.carousel.hover));
+}
+
+#[gpui::test]
+fn escape_closes_a_sheet_before_the_menu_that_is_hidden_under_it(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.root(|v, cx| {
+        v.menu = Some(super::root::OpenMenu {
+            id: id("patient-partridge"),
+            at: gpui::point(gpui::px(500.0), gpui::px(400.0)),
+        });
+        cx.notify();
+    });
+    h.push(Event::Failed {
+        id: Some(id("patient-partridge")),
+        err: OpError::new(OpErrorKind::AppRunning, "running"),
+    });
+    h.draw();
+    h.cx.simulate_keystrokes("escape");
+    h.model.read_with(h.cx, |m, _| assert!(m.sheet.is_none()));
+    // The menu is still there for the next Escape.
+    assert!(h.root(|v, _| v.menu.is_some()));
+}
+
+#[gpui::test]
+fn a_restart_that_finds_another_hedgerow_says_so(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.model.update(h.cx, |m, _| {
+        m.startup_error = Some(OpError::new(OpErrorKind::PermissionDenied, "x"))
+    });
+    h.root(|v, _| {
+        v.set_restart(|| {
+            Err(OpError::new(
+                OpErrorKind::Busy,
+                "another Hedgerow is running",
+            ))
+        })
+    });
+    h.root(|v, cx| v.on_retry(cx));
+    let banner = h.root(|v, cx| v.banner(cx)).unwrap();
+    assert!(banner.text.contains("already open"), "{}", banner.text);
+}

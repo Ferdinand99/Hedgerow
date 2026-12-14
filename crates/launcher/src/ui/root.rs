@@ -223,6 +223,10 @@ impl RootView {
             self.back_to = self.page.clone();
         }
         self.page = page;
+        // The banner is gone from the screen, and with it the hover that it would have ended.
+        if self.page != Page::Home {
+            self.carousel.hover = false;
+        }
         cx.notify();
     }
 
@@ -298,10 +302,11 @@ impl RootView {
     }
 
     fn on_close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.menu.take().is_some() {
-            cx.notify();
-        } else if self.model.read(cx).sheet.is_some() {
+        // A sheet is on top of a menu (which is hidden under it): it goes first.
+        if self.model.read(cx).sheet.is_some() {
             self.close_sheet(cx);
+        } else if self.menu.take().is_some() {
+            cx.notify();
         } else if !self.query.is_empty() {
             self.query.clear();
             cx.notify();

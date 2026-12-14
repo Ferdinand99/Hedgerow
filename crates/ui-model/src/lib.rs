@@ -26,5 +26,5 @@ pub use errors::message_for;
 pub use i18n::{match_locale, t, tf, Locale, EN_JSON, NB_JSON};
 pub use library::{filter_apps, library, updates, DownloadBarModel};
 pub use news::{news_slides, welcome_slide, NewsAction, NewsSlide};
-pub use picture::{picture_aspect, sniff_picture, PictureKind};
+pub use picture::{is_picture, picture_aspect};
 pub use theme::{contrast, focus_ring, Metrics, Palette, Paper, Rgba, DARK, LIGHT, METRICS, PAPER};

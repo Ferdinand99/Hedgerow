@@ -333,7 +333,6 @@ fn detail_says_who_updates_the_app_and_which_version() {
     let own = detail_model(&installed("a", "A", "1.0.0"), WIN, Locale::En, false, None);
     assert_eq!(own.installed.as_deref(), Some("1.0.0"));
     assert!(own.can_uninstall);
-    assert!(own.managed_note.is_none());
     assert!(own
         .info_rows
         .contains(&("Version".to_string(), "1.0.0 (latest)".to_string())));
@@ -350,7 +349,9 @@ fn detail_says_who_updates_the_app_and_which_version() {
         Freshness::Fresh,
     );
     let d = detail_model(&msi, WIN, Locale::Nb, false, None);
-    assert_eq!(d.managed_note.as_deref(), Some("Oppdateres av appen selv"));
+    assert!(d
+        .info_rows
+        .contains(&("Oppdateres".to_string(), "Av appen selv".to_string())));
     assert!(!d.can_uninstall);
 
     let store = card_with(
@@ -361,10 +362,9 @@ fn detail_says_who_updates_the_app_and_which_version() {
         Freshness::Fresh,
     );
     let d = detail_model(&store, WIN, Locale::Nb, false, None);
-    assert_eq!(
-        d.managed_note.as_deref(),
-        Some("Oppdateres av Microsoft Store")
-    );
+    assert!(d
+        .info_rows
+        .contains(&("Oppdateres".to_string(), "Av Microsoft Store".to_string())));
 }
 
 #[test]
@@ -430,9 +430,10 @@ fn whats_new_is_the_newest_news_item_of_this_app() {
     let w = d.whats_new.unwrap();
     assert_eq!(w.title, "Patient Partridge nytt");
     assert_eq!(w.text, "Norsk tekst");
-    assert_eq!(w.meta, "Versjon 0.6.0 · 2026-12-12");
+    assert_eq!(w.date, "2026-12-12");
     let d = detail_model_for(&app, WIN, Locale::En, false, None, &news);
-    assert_eq!(d.whats_new.unwrap().meta, "Version 0.6.0 · 2026-12-12");
+    // The date is the news item's own; no version is put next to it.
+    assert_eq!(d.whats_new.unwrap().date, "2026-12-12");
 }
 
 #[test]
@@ -489,7 +490,6 @@ fn a_store_is_the_app_store_on_a_mac_and_the_microsoft_store_on_windows() {
     let m = card_model(&mac, Some(Target::MacUniversal), Locale::En, None);
     assert_eq!(m.chip_label, "Installed 0.5.0 · App Store");
     let d = detail_model(&mac, Some(Target::MacUniversal), Locale::En, false, None);
-    assert_eq!(d.managed_note.as_deref(), Some("Updated by the App Store"));
     assert!(d
         .info_rows
         .contains(&("Updated by".to_string(), "App Store".to_string())));
@@ -497,27 +497,7 @@ fn a_store_is_the_app_store_on_a_mac_and_the_microsoft_store_on_windows() {
     let m = card_model(&win, WIN, Locale::En, None);
     assert_eq!(m.chip_label, "Installed 0.5.0 · Microsoft Store");
     let d = detail_model(&win, WIN, Locale::En, false, None);
-    assert_eq!(
-        d.managed_note.as_deref(),
-        Some("Updated by the Microsoft Store")
-    );
-}
-
-#[test]
-fn a_signature_is_only_said_to_be_checked_for_what_the_launcher_installed() {
-    assert!(
-        detail_model(&installed("a", "A", "1.0.0"), WIN, Locale::En, false, None).signature_checked
-    );
-    assert!(detail_model(&updatable("a", "A"), WIN, Locale::En, false, None).signature_checked);
-    assert!(
-        !detail_model(&not_installed("a", "A"), WIN, Locale::En, false, None).signature_checked
-    );
-    let msi = card_with(
-        entry("b", "B", true, true),
-        WIN,
-        Some(installation(Some("0.5.0"), Managed::ByApp)),
-        None,
-        Freshness::Fresh,
-    );
-    assert!(!detail_model(&msi, WIN, Locale::En, false, None).signature_checked);
+    assert!(d
+        .info_rows
+        .contains(&("Updated by".to_string(), "Microsoft Store".to_string())));
 }

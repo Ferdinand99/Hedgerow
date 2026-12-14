@@ -248,7 +248,8 @@ pub async fn dead_server() -> (u16, Vec<u8>) {
     (port, root)
 }
 
-pub const PNG: &[u8] = b"\x89PNG\r\n\x1a\n0000000000000000";
+/// The header of a PNG of 1 x 1 pixel (the tests only look at the header).
+pub const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0rest0000";
 
 // ---- the platform ----------------------------------------------------------------------------
 

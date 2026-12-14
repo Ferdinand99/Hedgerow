@@ -86,6 +86,9 @@ enum Started {
 fn start_backend() -> Started {
     #[cfg(feature = "demo")]
     if let Some(request) = demo::requested() {
+        if request.scenario == "startfail" {
+            return Started::Failed(demo::start_failure());
+        }
         return Started::Running(demo::start(&request.scenario));
     }
     // The smoke test photographs the window as it is at the start, with no network and no files

@@ -14,7 +14,7 @@ use hedgerow_backend::{
     AppCard, Command, Event, LauncherState, OpError, OpErrorKind, OpEvent, MAX_IMAGE_BYTES,
 };
 use hedgerow_catalog::AppId;
-use hedgerow_ui_model::{format, message_for, picture_aspect, sniff_picture, Locale, PictureKind};
+use hedgerow_ui_model::{format, is_picture, message_for, picture_aspect, Locale};
 use url::Url;
 
 /// How long a message stays before it goes away on its own.
@@ -285,10 +285,14 @@ impl LauncherModel {
     }
 }
 
-/// Reads a picture of the cache. Only a PNG or an SVG that refers to nothing outside itself is
-/// kept; the file may not be larger than what the cache keeps.
+/// Reads a picture of the cache. Only a PNG of the allowed size is kept; the file may not be
+/// larger than what the cache keeps.
 pub fn read_picture(path: &Path) -> Option<Picture> {
     use std::io::Read;
+    #[cfg(feature = "demo")]
+    if path.extension().is_some_and(|e| e == "svg") {
+        return demo_svg_picture(path);
+    }
     let file = std::fs::File::open(path).ok()?;
     let mut bytes = Vec::new();
     file.take(MAX_IMAGE_BYTES as u64 + 1)
@@ -300,14 +304,40 @@ pub fn read_picture(path: &Path) -> Option<Picture> {
     picture_from_bytes(bytes)
 }
 
+/// A picture from the bytes of a file: only a PNG of the allowed size, never anything else.
 pub fn picture_from_bytes(bytes: Vec<u8>) -> Option<Picture> {
-    let format = match sniff_picture(&bytes)? {
-        PictureKind::Png => ImageFormat::Png,
-        PictureKind::Svg => ImageFormat::Svg,
-    };
+    if !is_picture(&bytes) {
+        return None;
+    }
     let aspect = picture_aspect(&bytes);
     Some(Picture {
-        image: Arc::new(Image::from_bytes(format, bytes)),
+        image: Arc::new(Image::from_bytes(ImageFormat::Png, bytes)),
+        aspect,
+    })
+}
+
+/// The demo draws its pictures as SVG written by the demo itself into its own folder, so they
+/// are the one place where an SVG is taken from a file. (Debug builds with the `demo` feature
+/// only; a shipped program has no such path.)
+#[cfg(feature = "demo")]
+pub fn demo_svg_picture(path: &Path) -> Option<Picture> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let aspect = text
+        .split("viewBox=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .and_then(|numbers| {
+            let numbers: Vec<f32> = numbers
+                .split_whitespace()
+                .filter_map(|n| n.parse().ok())
+                .collect();
+            match numbers[..] {
+                [_, _, width, height] if height > 0.0 => Some(width / height),
+                _ => None,
+            }
+        });
+    Some(Picture {
+        image: Arc::new(Image::from_bytes(ImageFormat::Svg, text.into_bytes())),
         aspect,
     })
 }

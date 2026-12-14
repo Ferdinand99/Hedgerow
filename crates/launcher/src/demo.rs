@@ -9,6 +9,7 @@
 //! - `running`: the sheet that asks the user to close an app that runs
 //! - `uninstall`: the question before an app is removed
 //! - `error`: a message after a failed install
+//! - `startfail`: the backend could not be started (the banner with Try again)
 //!
 //! `HEDGEROW_DEMO_PAGE` (`home`, `apps`, `updates`, `settings`, `app:<id>`) and
 //! `HEDGEROW_DEMO_VIEW` (`grid`, `list`) choose what is shown. Debug builds only; the program
@@ -528,6 +529,11 @@ fn state(scenario: &str) -> LauncherState {
         launcher_version: version("1.0.0"),
         news: news(scenario),
     }
+}
+
+/// What the scenario `startfail` says went wrong.
+pub fn start_failure() -> OpError {
+    OpError::new(OpErrorKind::PermissionDenied, "demo")
 }
 
 /// Starts the fake backend of a scenario. It answers a few commands the way the real one does
