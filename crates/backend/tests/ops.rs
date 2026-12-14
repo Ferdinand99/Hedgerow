@@ -772,3 +772,28 @@ async fn an_app_the_system_can_not_look_up_is_not_shown_as_not_installed() {
     w.error_of(NN).await;
     assert!(w.fake.installed_versions().is_empty());
 }
+
+#[tokio::test]
+async fn the_news_of_the_catalog_is_in_the_state() {
+    let w = World::start(Options::default()).await;
+    let state = w.ready().await;
+    assert_eq!(state.news.len(), 1);
+    assert_eq!(state.news[0].id, "family-news");
+}
+
+#[tokio::test]
+async fn only_links_that_the_catalog_names_are_opened() {
+    let w = World::start(Options::default()).await;
+    w.ready().await;
+    // An address on hedgerow.tools that the catalog does not name is refused as well.
+    w.send(Command::OpenLink(
+        Url::parse("https://hedgerow.tools/somewhere-else/").unwrap(),
+    ));
+    let events = collect_until(&w.handle, |e| matches!(e, Event::Failed { .. })).await;
+    match events.last() {
+        Some(Event::Failed { id: None, err }) => {
+            assert_eq!(err.kind, OpErrorKind::HostNotAllowed, "{err}")
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}

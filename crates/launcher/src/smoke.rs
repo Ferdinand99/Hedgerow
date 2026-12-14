@@ -82,9 +82,11 @@ fn capture(
         return Err(format!("the picture is only {width}x{height}"));
     }
 
-    // Bottom right corner: nothing is drawn there, so it shows the background.
+    // Bottom right corner: nothing is drawn there, so it shows the background. (Not in the demo,
+    // where a sheet may dim the whole window.)
     let corner = image.get_pixel(width - 4, height - 4);
-    if !close_to(corner, palette.bg, TOLERANCE) {
+    let demo = std::env::var_os("HEDGEROW_DEMO").is_some();
+    if !demo && !close_to(corner, palette.bg, TOLERANCE) {
         return Err(format!(
             "the background is {:?}, the {mode:?} theme wants {:06x}",
             &corner.0[..3],

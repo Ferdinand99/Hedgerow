@@ -62,6 +62,32 @@ pub struct OpError {
     pub detail: String,
 }
 
+impl OpErrorKind {
+    /// Every kind, so that the window can prove that it has a message for each. The test
+    /// `all_lists_every_kind` fails when a kind is added and not listed.
+    pub const ALL: [OpErrorKind; 19] = [
+        OpErrorKind::Offline,
+        OpErrorKind::CatalogInvalid,
+        OpErrorKind::CatalogOutdated,
+        OpErrorKind::SignatureInvalid,
+        OpErrorKind::VersionRejected,
+        OpErrorKind::HostNotAllowed,
+        OpErrorKind::AppRunning,
+        OpErrorKind::PermissionDenied,
+        OpErrorKind::ManagedElsewhere,
+        OpErrorKind::NotAvailable,
+        OpErrorKind::LauncherTooOld,
+        OpErrorKind::LicenseRequired,
+        OpErrorKind::DiskFull,
+        OpErrorKind::RateLimited,
+        OpErrorKind::Cancelled,
+        OpErrorKind::NameTaken,
+        OpErrorKind::Busy,
+        OpErrorKind::NotWritable,
+        OpErrorKind::Other,
+    ];
+}
+
 impl OpError {
     pub fn new(kind: OpErrorKind, detail: impl Into<String>) -> OpError {
         OpError {
@@ -176,8 +202,8 @@ impl From<PlatformError> for OpError {
     fn from(e: PlatformError) -> OpError {
         let mut detail = e.to_string();
         if let PlatformError::IdentityMismatch { .. } = &e {
-            // Another program of the same name is in the way, or the file is not the app it
-            // should be: either way the app on the disk (or in the file) is not the one asked for.
+            // The file (or the app on the disk) is not the app that was asked for. Another
+            // program of the same name in the way is `NameTaken`, not this.
             detail = format!("what was found is not the app that was asked for: {detail}");
         }
         let kind = match &e {
@@ -208,5 +234,44 @@ impl From<io::Error> for OpError {
             _ => OpErrorKind::Other,
         };
         OpError::new(kind, e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Adding a kind makes this `match` fail to compile until the kind is handled here, and the
+    /// test below then fails until it is in [`OpErrorKind::ALL`].
+    fn index_of(kind: OpErrorKind) -> usize {
+        match kind {
+            OpErrorKind::Offline => 0,
+            OpErrorKind::CatalogInvalid => 1,
+            OpErrorKind::CatalogOutdated => 2,
+            OpErrorKind::SignatureInvalid => 3,
+            OpErrorKind::VersionRejected => 4,
+            OpErrorKind::HostNotAllowed => 5,
+            OpErrorKind::AppRunning => 6,
+            OpErrorKind::PermissionDenied => 7,
+            OpErrorKind::ManagedElsewhere => 8,
+            OpErrorKind::NotAvailable => 9,
+            OpErrorKind::LauncherTooOld => 10,
+            OpErrorKind::LicenseRequired => 11,
+            OpErrorKind::DiskFull => 12,
+            OpErrorKind::RateLimited => 13,
+            OpErrorKind::Cancelled => 14,
+            OpErrorKind::NameTaken => 15,
+            OpErrorKind::Busy => 16,
+            OpErrorKind::NotWritable => 17,
+            OpErrorKind::Other => 18,
+        }
+    }
+
+    #[test]
+    fn all_lists_every_kind() {
+        for (position, kind) in OpErrorKind::ALL.iter().enumerate() {
+            assert_eq!(index_of(*kind), position, "{kind:?} is in the wrong place");
+        }
+        assert_eq!(OpErrorKind::ALL.len(), 19);
     }
 }

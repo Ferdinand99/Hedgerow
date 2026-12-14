@@ -1,0 +1,522 @@
+//! The pages with lists of apps: Home (the library and the news), All apps and Updates.
+
+use gpui::{
+    div, prelude::*, px, AnyElement, Context, ElementId, FontWeight, IntoElement, Role,
+    SharedString, Window,
+};
+use hedgerow_backend::AppCard;
+use hedgerow_catalog::AppId;
+use hedgerow_ui_model::{
+    card_model_for, filter_apps, format, library, t, updates, Activity, CardModel,
+};
+
+use super::app_card::{screenshot_alt, AppCardView};
+use super::components::{button, icon, ButtonKind};
+use super::root::{Page, RootView, ViewMode};
+use super::sidebar::SIDEBAR_WIDTH;
+use crate::actions::search_shortcut;
+use crate::model::Picture;
+
+/// The space around the page.
+const PAGE_PAD_X: f32 = 32.0;
+const GRID_GAP: f32 = 18.0;
+
+/// What one card needs, read from the model so that the model can be let go of.
+struct CardData {
+    model: CardModel,
+    source: AppCard,
+    icon: Option<Picture>,
+    shot: Option<Picture>,
+}
+
+impl RootView {
+    /// The cards for `ids` (in that order), with their pictures.
+    fn card_data(&self, ids: &[AppId], dark: bool, cx: &gpui::App) -> Vec<CardData> {
+        let model = self.model.read(cx);
+        let target = model.state.as_ref().and_then(|s| s.target);
+        ids.iter()
+            .filter_map(|id| {
+                let source = model.card(id)?;
+                let activity = if model.uninstalling.contains(id) {
+                    Some(Activity::Uninstalling)
+                } else {
+                    model.progress.get(id).map(Activity::Op)
+                };
+                let card = card_model_for(source, target, self.locale, activity);
+                let wanted = if dark {
+                    hedgerow_catalog::Theme::Dark
+                } else {
+                    hedgerow_catalog::Theme::Light
+                };
+                let shot = source
+                    .entry
+                    .screenshots
+                    .iter()
+                    .find(|s| s.theme == wanted)
+                    .or_else(|| source.entry.screenshots.first())
+                    .and_then(|s| model.picture(&s.url).cloned());
+                Some(CardData {
+                    icon: model.picture(&source.entry.icon_url).cloned(),
+                    model: card,
+                    source: source.clone(),
+                    shot,
+                })
+            })
+            .collect()
+    }
+
+    /// The apps of the library that the search lets through.
+    fn visible_library(&self, cx: &gpui::App) -> Vec<AppId> {
+        let model = self.model.read(cx);
+        let Some(state) = model.state.as_ref() else {
+            return Vec::new();
+        };
+        let cards = library(state, &model.busy_apps());
+        filter_apps(cards, &self.query, self.locale)
+            .into_iter()
+            .map(|c| c.entry.id.clone())
+            .collect()
+    }
+
+    fn visible_apps(&self, cx: &gpui::App) -> Vec<AppId> {
+        let model = self.model.read(cx);
+        let Some(state) = model.state.as_ref() else {
+            return Vec::new();
+        };
+        filter_apps(state.apps.iter().collect(), &self.query, self.locale)
+            .into_iter()
+            .map(|c| c.entry.id.clone())
+            .collect()
+    }
+
+    /// The width of one card in the grid, for cutting the screenshot to the box.
+    fn card_width(&self, window: &Window, columns: usize) -> f32 {
+        let viewport: f32 = window.viewport_size().width.into();
+        let main = viewport - SIDEBAR_WIDTH - 2.0 * PAGE_PAD_X;
+        ((main - GRID_GAP * (columns as f32 - 1.0)) / columns as f32).max(200.0)
+    }
+
+    /// The cards of `ids` as a grid of two columns (one in a narrow window) or as a list.
+    fn card_collection(
+        &self,
+        ids: &[AppId],
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let dark = self.theme.mode == crate::theme::Mode::Dark;
+        let data = self.card_data(ids, dark, cx);
+        let list = self.view_mode == ViewMode::List;
+        let columns = if list || !super::components::two_columns(window) {
+            1
+        } else {
+            2
+        };
+        let width = self.card_width(window, columns);
+        let root = cx.entity().downgrade();
+        let views = data.into_iter().map(|d| AppCardView {
+            root: root.clone(),
+            theme: self.theme,
+            locale: self.locale,
+            shot: d
+                .shot
+                .map(|p| (p, screenshot_alt(&d.source, dark, self.locale))),
+            card: d.model,
+            icon: d.icon,
+            width,
+            list,
+        });
+        if list || columns == 1 {
+            div()
+                .flex()
+                .flex_none()
+                .flex_col()
+                .gap(px(if list { 10.0 } else { GRID_GAP }))
+                .children(views)
+                .into_any_element()
+        } else {
+            div()
+                .grid()
+                .flex_none()
+                .grid_cols(2)
+                .gap(px(GRID_GAP))
+                .children(views)
+                .into_any_element()
+        }
+    }
+
+    /// The title of a page with the search field to its right.
+    fn page_header(
+        &self,
+        title: &'static str,
+        greeting: Option<&'static str>,
+        with_search: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let th = self.theme;
+        div()
+            .flex()
+            .flex_none()
+            .items_start()
+            .justify_between()
+            .gap(px(16.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .when_some(greeting, |d, text| {
+                        d.child(
+                            div()
+                                .text_size(px(13.0))
+                                .text_color(th.text_secondary)
+                                .child(text),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id(ElementId::Name(SharedString::from(format!(
+                                "title-{title}"
+                            ))))
+                            .role(Role::Heading)
+                            .aria_level(1)
+                            .aria_label(title)
+                            .mt(px(2.0))
+                            .text_size(px(28.0))
+                            .font_weight(FontWeight::BOLD)
+                            .child(title),
+                    ),
+            )
+            .when(with_search, |d| d.child(self.search_field(cx)))
+    }
+
+    fn search_field(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let th = self.theme;
+        let empty = self.query.is_empty();
+        let ring = th.brand;
+        div()
+            .id("search")
+            .role(Role::SearchInput)
+            .aria_label(t(self.locale, "search.label"))
+            .track_focus(&self.search_focus)
+            .on_key_down(cx.listener(|this, event, _, cx| this.on_search_key(event, cx)))
+            .on_click(cx.listener(|this, _, window, cx| {
+                window.focus(&this.search_focus, cx);
+            }))
+            .w(px(260.0))
+            .h(px(40.0))
+            .px(px(12.0))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(8.0))
+            .rounded(px(11.0))
+            .bg(th.card)
+            .border_1()
+            .border_color(th.line_strong())
+            .text_size(px(13.0))
+            .cursor_text()
+            .focus(move |s| s.border_color(ring))
+            .child(icon("icons/search.svg", 15.0, th.text_muted))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .when(empty, |d| {
+                        d.text_color(th.text_muted)
+                            .child(t(self.locale, "search.placeholder"))
+                    })
+                    .when(!empty, |d| d.text_color(th.text).child(self.query.clone())),
+            )
+            .child(
+                div()
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(th.line_strong())
+                    .text_size(px(11.0))
+                    .text_color(th.text_muted)
+                    .child(search_shortcut()),
+            )
+    }
+
+    fn view_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let th = self.theme;
+        let locale = self.locale;
+        let segment = |id: &'static str, label: &'static str, path: &'static str, on: bool| {
+            // On the brand fill of the selected segment the ring is the colour of its icon.
+            let ring = th.focus_ring(on);
+            div()
+                .id(id)
+                .role(Role::Button)
+                .aria_label(label)
+                .aria_toggled(if on {
+                    gpui::Toggled::True
+                } else {
+                    gpui::Toggled::False
+                })
+                .focusable()
+                .tab_stop(true)
+                .w(px(34.0))
+                .h(px(28.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(7.0))
+                .border_1()
+                .border_color(gpui::rgba(0x00000000))
+                .cursor_pointer()
+                .focus_visible(move |s| s.border_2().border_color(ring))
+                .when(on, |d| d.bg(th.brand))
+                .when(!on, |d| d.hover(|s| s.bg(th.line)))
+                .child(icon(
+                    path,
+                    15.0,
+                    if on { th.on_brand } else { th.text_secondary },
+                ))
+        };
+        div()
+            .id("view-toggle")
+            .role(Role::Group)
+            .aria_label(t(locale, "view.label"))
+            .flex()
+            .p(px(3.0))
+            .rounded(px(10.0))
+            .bg(th.card)
+            .border_1()
+            .border_color(th.line_strong())
+            .child(
+                segment(
+                    "view-grid",
+                    t(locale, "view.grid"),
+                    "icons/apps.svg",
+                    self.view_mode == ViewMode::Grid,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.view_mode = ViewMode::Grid;
+                    cx.notify();
+                })),
+            )
+            .child(
+                segment(
+                    "view-list",
+                    t(locale, "view.list"),
+                    "icons/list.svg",
+                    self.view_mode == ViewMode::List,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.view_mode = ViewMode::List;
+                    cx.notify();
+                })),
+            )
+    }
+
+    /// What a page says while the backend has not said anything, or before the catalog is in.
+    fn loading_state(&self, failed: bool) -> impl IntoElement {
+        let th = self.theme;
+        div()
+            .flex()
+            .flex_1()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(12.0))
+            .text_color(th.text_secondary)
+            .child(if failed {
+                icon("icons/alert.svg", 24.0, th.warn)
+            } else {
+                icon("icons/refresh.svg", 24.0, th.text_secondary)
+            })
+            .child(if failed {
+                t(self.locale, "sidebar.missing")
+            } else {
+                t(self.locale, "loading.title")
+            })
+    }
+
+    fn empty_message(&self, text: &'static str) -> impl IntoElement {
+        let th = self.theme;
+        div()
+            .py(px(36.0))
+            .flex()
+            .flex_none()
+            .justify_center()
+            .text_color(th.text_secondary)
+            .child(text)
+    }
+
+    /// The frame of a page that scrolls.
+    fn page_frame(&self, id: &'static str) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id(id)
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(18.0))
+            .px(px(PAGE_PAD_X))
+            .pt(px(24.0))
+            .pb(px(18.0))
+            .overflow_y_scroll()
+    }
+
+    pub(crate) fn render_home(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.model.read(cx).state.is_none() {
+            return self
+                .loading_state(self.model.read(cx).startup_error.is_some())
+                .into_any_element();
+        }
+        let locale = self.locale;
+        let hour = jiff::Timestamp::now()
+            .to_zoned_datetime(jiff::tz::TimeZone::system())
+            .hour() as u8;
+        let ids = self.visible_library(cx);
+        let any_library = !self.library_ids(cx).is_empty();
+        let th = self.theme;
+
+        let body = if ids.is_empty() && !any_library {
+            self.library_empty(cx).into_any_element()
+        } else if ids.is_empty() {
+            self.empty_message(t(locale, "library.no_match"))
+                .into_any_element()
+        } else {
+            self.card_collection(&ids, window, cx)
+        };
+
+        self.page_frame("home")
+            .child(self.page_header(
+                t(locale, "home.title"),
+                Some(format::greeting(hour, locale)),
+                true,
+                cx,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .id("library-title")
+                            .role(Role::Heading)
+                            .aria_level(2)
+                            .aria_label(t(locale, "home.library"))
+                            .text_size(px(20.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(th.text)
+                            .child(t(locale, "home.library")),
+                    )
+                    .child(self.view_toggle(cx)),
+            )
+            .child(body)
+            .child(self.render_news(cx))
+            .into_any_element()
+    }
+
+    /// The first start: nothing is installed yet.
+    fn library_empty(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let th = self.theme;
+        let locale = self.locale;
+        div()
+            .py(px(28.0))
+            .px(px(24.0))
+            .flex()
+            .flex_none()
+            .flex_col()
+            .items_center()
+            .gap(px(8.0))
+            .rounded(px(18.0))
+            .border_1()
+            .border_color(th.line_strong())
+            .bg(th.card)
+            .child(
+                div()
+                    .text_size(px(17.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(t(locale, "library.empty.title")),
+            )
+            .child(
+                div()
+                    .text_color(th.text_secondary)
+                    .child(t(locale, "library.empty.text")),
+            )
+            .child(
+                div().mt(px(8.0)).child(
+                    button(
+                        "library-empty-button",
+                        t(locale, "library.empty.button"),
+                        ButtonKind::Primary,
+                        true,
+                        40.0,
+                        &th,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.go(Page::AllApps, cx))),
+                ),
+            )
+    }
+
+    pub(crate) fn render_all_apps(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.model.read(cx).state.is_none() {
+            return self
+                .loading_state(self.model.read(cx).startup_error.is_some())
+                .into_any_element();
+        }
+        let locale = self.locale;
+        let ids = self.visible_apps(cx);
+        let th = self.theme;
+        let body = if ids.is_empty() {
+            self.empty_message(t(locale, "library.no_match"))
+                .into_any_element()
+        } else {
+            self.card_collection(&ids, window, cx)
+        };
+        self.page_frame("all-apps")
+            .child(self.page_header(t(locale, "apps.title"), None, true, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .justify_end()
+                    .text_color(th.text)
+                    .child(self.view_toggle(cx)),
+            )
+            .child(body)
+            .into_any_element()
+    }
+
+    pub(crate) fn render_updates(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let locale = self.locale;
+        let ids: Vec<AppId> = {
+            let model = self.model.read(cx);
+            model
+                .state
+                .as_ref()
+                .map(|s| updates(s).into_iter().map(|c| c.entry.id.clone()).collect())
+                .unwrap_or_default()
+        };
+        let body = if ids.is_empty() {
+            self.empty_message(t(locale, "updates.none"))
+                .into_any_element()
+        } else {
+            self.card_collection(&ids, window, cx)
+        };
+        self.page_frame("updates")
+            .child(self.page_header(t(locale, "updates.title"), None, false, cx))
+            .child(body)
+            .into_any_element()
+    }
+}

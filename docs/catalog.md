@@ -48,6 +48,7 @@ Per app:
 | `name` | Display name; not empty. |
 | `summary`, `description` | `{ "en": ..., "nb": ... }`; both languages must be filled in. |
 | `icon_url`, `homepage`, `screenshots[].url` | `https` on `hedgerow.tools`, no port, no escapes. |
+| pictures (`icon_url`, `screenshots[].url`, `illustration`, the pictures of news items) | The launcher draws only **PNG** pictures from the network, at most 4096 x 4096 pixels and 5 MiB. It refuses anything else (an SVG included) and shows a letter on a tile instead. |
 | `screenshots[]` | `{ url, alt: {en, nb}, theme: "light" or "dark" }` |
 | `latest_json_url` | The `latest.json` of the app's releases: `https` on `github.com`, path `/Ferdinand99/<repository>/releases/...` where `<repository>` is on the list `APP_RELEASE_REPOS` in `crates/catalog/src/validate.rs` (one entry per app; add the repository when an app is added). The hub repository is never on it. |
 | `update_pubkey` | The key that the app's release files are signed with, as in the app's `tauri.conf.json` (base64 of the minisign `.pub` file). |
@@ -242,7 +243,7 @@ because the version comes from the release and from nowhere else.
       "name": "Nimble Newt",
       "summary": { "en": "...", "nb": "..." },
       "description": { "en": "...", "nb": "..." },
-      "icon_url": "https://hedgerow.tools/assets/apps/nimble-newt.svg",
+      "icon_url": "https://hedgerow.tools/assets/apps/nimble-newt.png",
       "homepage": "https://hedgerow.tools/Nimble-Newt/",
       "latest_json_url": "https://github.com/Ferdinand99/Nimble-Newt/releases/latest/download/latest.json",
       "update_pubkey": "<from tauri.conf.json>",

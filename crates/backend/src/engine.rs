@@ -31,7 +31,7 @@ use crate::images::ImageCache;
 use crate::instance::InstanceLock;
 use crate::self_update::SelfUpdate;
 use crate::state::{build_state, CatalogSource, Inputs, LauncherState};
-use crate::{Command, Event};
+use crate::{Command, Event, HEDGEROW_ILLUSTRATION_URL};
 
 /// How often the catalog is fetched again while the program runs.
 const REFRESH_EVERY: Duration = Duration::from_secs(6 * 3600);
@@ -41,6 +41,14 @@ const PARALLEL_FETCHES: usize = 4;
 const DETECT_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long the check of the process list may take.
 const RUNNING_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Removes the addresses that are there twice, keeping the order.
+fn dedup(urls: Vec<Url>) -> Vec<Url> {
+    let mut seen = HashSet::new();
+    urls.into_iter()
+        .filter(|u| seen.insert(u.clone()))
+        .collect()
+}
 
 /// What is known, behind one lock that is never held across an `await`.
 pub(crate) struct Shared {
@@ -530,23 +538,42 @@ impl Ctx {
         }
     }
 
-    /// The icons first, then the screenshots, from the cache or the network.
+    /// The icons first, then the drawings of the news, then the screenshots and the drawings of
+    /// the apps, from the cache or the network. Drawings are fetched in their light variant only
+    /// (the launcher draws them on paper in both themes).
     async fn load_images(self: &Arc<Self>) {
-        let (icons, shots): (Vec<Url>, Vec<Url>) = {
+        let (icons, news, shots): (Vec<Url>, Vec<Url>, Vec<Url>) = {
             let shared = self.lock_shared();
             let Some(verified) = shared.catalog.as_ref() else {
                 return;
             };
-            let apps = &verified.catalog().apps;
+            let catalog = verified.catalog();
+            let apps = &catalog.apps;
+            let mut news: Vec<Url> = vec![Url::parse(HEDGEROW_ILLUSTRATION_URL)
+                .expect("the address of the Hedgerow drawing is valid")];
+            news.extend(
+                catalog
+                    .news
+                    .iter()
+                    .filter_map(|n| n.illustration.as_ref().map(|i| i.light.clone())),
+            );
+            let mut shots: Vec<Url> = apps
+                .iter()
+                .flat_map(|a| a.screenshots.iter().map(|s| s.url.clone()))
+                .collect();
+            shots.extend(
+                apps.iter()
+                    .filter_map(|a| a.illustration.as_ref().map(|i| i.light.clone())),
+            );
             (
                 apps.iter().map(|a| a.icon_url.clone()).collect(),
-                apps.iter()
-                    .flat_map(|a| a.screenshots.iter().map(|s| s.url.clone()))
-                    .collect(),
+                dedup(news),
+                dedup(shots),
             )
         };
         self.fetch_images(icons).await;
         self.emit_state();
+        self.fetch_images(news).await;
         self.fetch_images(shots).await;
     }
 
@@ -585,6 +612,13 @@ impl Ctx {
             Command::Uninstall(id) => Self::run_op(ctx, id, Op::Uninstall),
             Command::Open(id) => Self::run_op(ctx, id, Op::Open),
             Command::OpenHomepage(id) => Self::run_op(ctx, id, Op::OpenHomepage),
+            Command::OpenLink(url) => {
+                tokio::spawn(async move {
+                    if let Err(err) = ctx.open_link(&url).await {
+                        ctx.send(Event::Failed { id: None, err });
+                    }
+                });
+            }
             Command::CheckSelfUpdate { manual } => {
                 tokio::spawn(async move { ctx.check_self_update(manual).await });
             }

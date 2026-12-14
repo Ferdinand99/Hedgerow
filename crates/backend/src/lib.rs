@@ -39,7 +39,7 @@ pub use catalog_store::CatalogStore;
 pub use deps::UrlMap;
 pub use deps::{default_data_dir, AppDeps};
 pub use errors::{OpError, OpErrorKind};
-pub use images::{ImageCache, MAX_IMAGE_BYTES};
+pub use images::{is_acceptable_png, png_size, ImageCache, MAX_IMAGE_BYTES, MAX_IMAGE_SIDE};
 pub use instance::{acquire_instance_lock, acquire_instance_lock_waiting, InstanceLock};
 pub use ops::is_homepage_url;
 #[doc(hidden)]
@@ -50,6 +50,11 @@ pub use self_update::{
     LAUNCHER_APP_NAME, LAUNCHER_BUNDLE_ID, LAUNCHER_DISPLAY_KEY, LAUNCHER_LATEST_URL,
     LAUNCHER_ZIP_FILES, RELAUNCHED_ARG,
 };
+
+/// The drawing of the hedge that the launcher shows in the news banner when the catalog has no
+/// news. It is on the catalog host, so the image cache fetches it like any other picture.
+pub const HEDGEROW_ILLUSTRATION_URL: &str =
+    "https://hedgerow.tools/assets/apps/hedgerow-illustration-light.png";
 pub use state::{AppCard, CatalogInfo, CatalogSource, LauncherState};
 
 use std::path::PathBuf;
@@ -68,6 +73,10 @@ pub enum Command {
     Open(AppId),
     /// Open the page of the app on `hedgerow.tools` in the browser.
     OpenHomepage(AppId),
+    /// Open an address from the news of the catalog in the browser. Only a link that the current
+    /// catalog names (the `link` of a news item, the `homepage` of an app) on `hedgerow.tools` is
+    /// opened; anything else is refused with `HostNotAllowed`.
+    OpenLink(Url),
     /// Stop the download of the app that is running. Once the file is downloaded and being
     /// checked or installed, it can no longer be stopped.
     Cancel(AppId),
