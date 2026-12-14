@@ -16,7 +16,7 @@ test-support = []
 base64 = "0.23"
 hedgerow-catalog = { path = "../catalog" }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-minisign-verify = "0.2.5"
+minisign-verify = "0.3.2"
 # TLS is rustls only (no native-tls, no OpenSSL). The roots are the Mozilla list built into the
 # program (webpki-roots), not the roots of the operating system, and the crypto provider is ring.
 # Both are chosen in net.rs: reqwest only gets the finished `ClientConfig` (the feature below

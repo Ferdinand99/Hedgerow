@@ -4515,11 +4515,11 @@ DEALINGS IN THE SOFTWARE.
 --- MIT ---
 
 Used by:
-  minisign-verify 0.2.5 (https://github.com/jedisct1/rust-minisign-verify)
+  minisign-verify 0.3.2 (https://github.com/jedisct1/rust-minisign-verify)
 
 MIT License
 
-Copyright (c) Frank Denis <github@pureftpd.org>
+Copyright (c) 2019-2026 Frank Denis
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
 associated documentation files (the "Software"), to deal in the Software without restriction, including
