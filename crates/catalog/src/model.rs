@@ -52,6 +52,9 @@ pub struct AppEntry {
     pub min_launcher_version: Version,
     pub platforms: Platforms,
     pub license: License,
+    /// Optional software licence identifier for display only, independent of access policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license_id: Option<String>,
     #[serde(default)]
     pub features: Vec<Feature>,
     /// A drawing of the app for the launcher, one per theme. Optional.
@@ -183,6 +186,9 @@ pub struct Platforms {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowsTarget {
+    /// Verified installer size for the catalog's latest version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_bytes: Option<u64>,
     pub display_name: String,
     /// The file name of the program inside its install folder.
     pub exe_name: String,
@@ -193,6 +199,9 @@ pub struct WindowsTarget {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MacTarget {
+    /// Verified installer size for the catalog's latest version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_bytes: Option<u64>,
     pub bundle_id: String,
     /// The name of the app bundle, such as `Nimble Newt.app`.
     pub app_name: String,

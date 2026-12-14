@@ -154,7 +154,7 @@ async fn read_previous(fetcher: &Fetcher, location: &str) -> Result<Option<Previ
 
 async fn build_app(
     fetcher: &Fetcher,
-    app: SourceApp,
+    mut app: SourceApp,
     with_artifacts: bool,
 ) -> Result<AppEntry, String> {
     let bytes = fetcher
@@ -190,8 +190,27 @@ async fn build_app(
         // not depend on the machine the catalog is built on.
         let asset = select_asset_for_arch(&manifest, target, "")
             .map_err(|e| format!("the release {version} has no file for {label}: {e}"))?;
-        if with_artifacts {
-            check_artifact(fetcher, &app, asset, &version, kind, label).await?;
+        // Only report a size measured on the verified release, never a source hint.
+        let bytes = if with_artifacts {
+            Some(check_artifact(fetcher, &app, asset, &version, kind, label).await?)
+        } else {
+            None
+        };
+        match target {
+            Target::WindowsX64 => {
+                app.platforms
+                    .windows_x86_64
+                    .as_mut()
+                    .unwrap()
+                    .download_bytes = bytes
+            }
+            Target::MacUniversal => {
+                app.platforms
+                    .darwin_universal
+                    .as_mut()
+                    .unwrap()
+                    .download_bytes = bytes
+            }
         }
     }
     Ok(app.into_entry(version))
@@ -206,7 +225,7 @@ async fn check_artifact(
     version: &Version,
     kind: ArtifactKind,
     label: &str,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     let dir = tempfile::tempdir().map_err(|e| format!("a temporary folder: {e}"))?;
     let file = dir.path().join("download");
     fetcher.download(&asset.url, &file).await.map_err(|e| {
@@ -216,7 +235,7 @@ async fn check_artifact(
             fetcher.explain(&asset.url, &e)
         )
     })?;
-    let verified =
+    let mut verified =
         hedgerow_core::verify_artifact(&file, &asset.signature, &app.update_pubkey, version, kind)
             .map_err(|e| format!("the {label} file {} is not accepted: {e}", asset.url))?;
     eprintln!(
@@ -225,8 +244,11 @@ async fn check_artifact(
         verified.file_name()
     );
     // The file is closed before the folder is removed (Windows will not remove an open file).
-    drop(verified);
-    Ok(())
+    verified
+        .reader()
+        .and_then(|file| file.metadata())
+        .map(|m| m.len())
+        .map_err(|e| format!("the size of the {label} file: {e}"))
 }
 
 /// Writes through a temporary file in the same folder, so a failure leaves the old file as it was.

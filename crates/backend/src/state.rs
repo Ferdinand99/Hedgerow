@@ -44,6 +44,7 @@ pub struct CatalogInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppCard {
     pub entry: AppEntry,
+    pub install_location: Option<PathBuf>,
     pub view: hedgerow_core::AppView,
     /// The icon, once it is in the cache.
     pub icon: Option<PathBuf>,
@@ -155,6 +156,9 @@ pub(crate) fn build_state(i: &Inputs<'_>) -> LauncherState {
                 }
             }
             AppCard {
+                install_location: inst
+                    .filter(|_| !i.detect_failed.contains(&app.id))
+                    .map(|x| x.location.clone()),
                 entry: app.clone(),
                 view,
                 icon: i.icons.get(&app.icon_url).cloned(),

@@ -382,6 +382,7 @@ fn app_cards(target: Option<Target>, fresh: Freshness, scenario: &str) -> Vec<Ap
                 entry,
                 view,
                 icon: None,
+                install_location: inst.map(|x| x.location),
             }
         })
         .collect()

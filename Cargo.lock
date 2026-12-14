@@ -2538,6 +2538,7 @@ dependencies = [
  "jiff 1.1.1",
  "semver",
  "serde_json",
+ "unicode-segmentation",
  "url",
 ]
 

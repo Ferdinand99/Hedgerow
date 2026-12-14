@@ -1,8 +1,8 @@
 //! The check of a downloaded file.
 //!
-//! [`verify_artifact`] is the only way to make a [`VerifiedArtifact`], and the installation and
-//! the self-update take nothing else, so a file that was not checked can not be installed: the
-//! compiler refuses it.
+//! App installation and launcher self-update both require a [`VerifiedArtifact`]. The shared
+//! verifier [`verify_artifact_with_reserve`] creates it only after all checks pass. Apps use
+//! [`verify_artifact`], the single-key wrapper.
 //!
 //! A file is accepted when all of this holds:
 //!
@@ -330,8 +330,26 @@ pub fn verify_artifact(
     expect: &Version,
     kind: ArtifactKind,
 ) -> Result<VerifiedArtifact, ArtifactError> {
-    let key_text = decode_text(pubkey_b64, MAX_KEY_B64).ok_or(ArtifactError::BadPublicKey)?;
-    let key = PublicKey::decode(&key_text).map_err(|_| ArtifactError::BadPublicKey)?;
+    verify_artifact_with_reserve(path, sig_b64, pubkey_b64, None, expect, kind)
+}
+
+fn artifact_key(encoded: &str) -> Result<PublicKey, ArtifactError> {
+    let text = decode_text(encoded, MAX_KEY_B64).ok_or(ArtifactError::BadPublicKey)?;
+    PublicKey::decode(&text).map_err(|_| ArtifactError::BadPublicKey)
+}
+
+/// Like [`verify_artifact`], with an optional second pinned key for launcher releases.
+/// The primary must decode. Only an unexpected key id selects the reserve, before
+/// reading any bytes. Both paths share the same locked file and all subsequent checks.
+pub fn verify_artifact_with_reserve(
+    path: &Path,
+    sig_b64: &str,
+    primary: &str,
+    reserve: Option<&str>,
+    expect: &Version,
+    kind: ArtifactKind,
+) -> Result<VerifiedArtifact, ArtifactError> {
+    let key = artifact_key(primary)?;
     let sig_text =
         decode_text(sig_b64, MAX_SIGNATURE_B64).ok_or(ArtifactError::BadSignatureEncoding)?;
     let signature =
@@ -347,7 +365,15 @@ pub fn verify_artifact(
     }
 
     // The key id is compared first, and only signatures of the pre-hashed kind can be streamed.
-    let mut verifier = key.verify_stream(&signature).map_err(signature_error)?;
+    let reserve_key;
+    let mut verifier = match (key.verify_stream(&signature), reserve) {
+        (Err(minisign_verify::Error::UnexpectedKeyId), Some(encoded)) => {
+            reserve_key = artifact_key(encoded)?;
+            reserve_key.verify_stream(&signature)
+        }
+        (result, _) => result,
+    }
+    .map_err(signature_error)?;
     let mut buffer = vec![0u8; READ_CHUNK];
     let mut read_total: u64 = 0;
     loop {

@@ -72,18 +72,18 @@ impl RootView {
             return Vec::new();
         };
         let cards = library(state, &model.busy_apps());
-        filter_apps(cards, &self.query, self.locale)
+        filter_apps(cards, self.query.text(), self.locale)
             .into_iter()
             .map(|c| c.entry.id.clone())
             .collect()
     }
 
-    fn visible_apps(&self, cx: &gpui::App) -> Vec<AppId> {
+    pub(super) fn visible_apps(&self, cx: &gpui::App) -> Vec<AppId> {
         let model = self.model.read(cx);
         let Some(state) = model.state.as_ref() else {
             return Vec::new();
         };
-        filter_apps(state.apps.iter().collect(), &self.query, self.locale)
+        filter_apps(state.apps.iter().collect(), self.query.text(), self.locale)
             .into_iter()
             .map(|c| c.entry.id.clone())
             .collect()
@@ -190,17 +190,24 @@ impl RootView {
 
     fn search_field(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let th = self.theme;
-        let empty = self.query.is_empty();
         let ring = th.brand;
         div()
             .id("search")
             .role(Role::SearchInput)
             .aria_label(t(self.locale, "search.label"))
             .track_focus(&self.search_focus)
-            .on_key_down(cx.listener(|this, event, _, cx| this.on_search_key(event, cx)))
-            .on_click(cx.listener(|this, _, window, cx| {
-                window.focus(&this.search_focus, cx);
-            }))
+            .aria_value(self.query.text().to_owned())
+            .on_key_down(cx.listener(Self::on_search_key))
+            .on_mouse_down(gpui::MouseButton::Left, cx.listener(Self::search_down))
+            .on_mouse_move(cx.listener(Self::search_drag))
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, _| this.search_drag_origin = None),
+            )
+            .on_mouse_up_out(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, _| this.search_drag_origin = None),
+            )
             .w(px(260.0))
             .h(px(40.0))
             .px(px(12.0))
@@ -221,12 +228,7 @@ impl RootView {
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
-                    .whitespace_nowrap()
-                    .when(empty, |d| {
-                        d.text_color(th.text_muted)
-                            .child(t(self.locale, "search.placeholder"))
-                    })
-                    .when(!empty, |d| d.text_color(th.text).child(self.query.clone())),
+                    .child(self.search_line(cx)),
             )
             .child(
                 div()

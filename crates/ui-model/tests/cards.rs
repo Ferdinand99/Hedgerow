@@ -501,3 +501,98 @@ fn a_store_is_the_app_store_on_a_mac_and_the_microsoft_store_on_windows() {
         .info_rows
         .contains(&("Updated by".to_string(), "Microsoft Store".to_string())));
 }
+
+#[test]
+fn details_distinguish_download_bytes_from_the_install_location() {
+    let mut card = not_installed("a", "A");
+    let d = detail_model(&card, WIN, Locale::En, false, None);
+    assert!(!d.info_rows.iter().any(|(key, _)| key == "Installed in"));
+    assert!(d
+        .info_rows
+        .contains(&("Download size".into(), "Unknown".into())));
+    card.entry
+        .platforms
+        .windows_x86_64
+        .as_mut()
+        .unwrap()
+        .download_bytes = Some(0);
+    card.entry.license_id = Some("  ".into());
+    let d = detail_model(&card, WIN, Locale::En, false, None);
+    assert!(d
+        .info_rows
+        .contains(&("Download size".into(), "0 B".into())));
+    assert_eq!(d.badges.last().unwrap(), "Free");
+
+    let mut card = updatable("a", "A");
+    card.entry.license_id = Some("GPL-3.0-only".into());
+    card.install_location = Some("C:/Apps/Blå".into());
+    card.entry
+        .platforms
+        .windows_x86_64
+        .as_mut()
+        .unwrap()
+        .download_bytes = Some(1572864);
+    let old = detail_model(&card, WIN, Locale::En, false, None);
+    assert!(old
+        .info_rows
+        .contains(&("Download size".into(), "Unknown".into())));
+    card.entry.latest_version = ver("0.6.0");
+    let d = detail_model(&card, WIN, Locale::Nb, false, None);
+    assert!(d.badges.contains(&"Gratis · GPL-3.0-only".into()));
+    assert!(d
+        .info_rows
+        .contains(&("Installert i".into(), "C:/Apps/Blå".into())));
+    assert!(d
+        .info_rows
+        .contains(&("Nedlastingsstørrelse".into(), "1,5 MB".into())));
+    let progress = OpEvent::Downloading {
+        received: 10,
+        total: Some(4096),
+    };
+    let d = detail_model(&card, WIN, Locale::En, false, Some(&progress));
+    assert!(d
+        .info_rows
+        .contains(&("Download size".into(), "4 KB".into())));
+}
+
+#[test]
+fn details_use_only_the_target_size_and_hide_empty_paths_and_invalid_ids() {
+    let mut msix = installation(Some("1.0.0"), Managed::ByStore);
+    msix.kind = hedgerow_core::InstallKind::Msix;
+    msix.location.clear();
+    let mut card = card_with(
+        entry("a", "A", true, true),
+        WIN,
+        Some(msix),
+        Some(Ok(Offer::UpToDate)),
+        Freshness::Fresh,
+    );
+    card.entry.license_id = Some("bad\nid".into());
+    card.entry
+        .platforms
+        .windows_x86_64
+        .as_mut()
+        .unwrap()
+        .download_bytes = Some(2048);
+    card.entry
+        .platforms
+        .darwin_universal
+        .as_mut()
+        .unwrap()
+        .download_bytes = Some(8192);
+    for (target, size) in [
+        (WIN, "2 KB"),
+        (Some(Target::MacUniversal), "8 KB"),
+        (None, "Unknown"),
+    ] {
+        let detail = detail_model(&card, target, Locale::En, false, None);
+        assert!(detail
+            .info_rows
+            .contains(&("Download size".into(), size.into())));
+        assert!(!detail
+            .info_rows
+            .iter()
+            .any(|(label, _)| label == "Installed in"));
+        assert_eq!(detail.badges.last().unwrap(), "Free");
+    }
+}

@@ -31,6 +31,7 @@ async fn install_runs_platform_only_with_verified_artifact() {
     let state = w.ready().await;
     assert_eq!(state.apps[0].view.status, AppStatus::NotInstalled);
     assert!(state.apps[0].view.actions.install);
+    assert!(state.apps[0].install_location.is_none());
 
     w.send(Command::Install(id(NN)));
     let events = w.until_end(NN).await;
@@ -50,6 +51,10 @@ async fn install_runs_platform_only_with_verified_artifact() {
             _ => None,
         })
         .expect("a state before Done");
+    assert_eq!(
+        state.apps[0].install_location.as_deref(),
+        Some(std::path::Path::new("/apps/nimble-newt"))
+    );
     assert!(matches!(
         state.apps[0].view.status,
         AppStatus::Installed { .. }
@@ -370,6 +375,7 @@ async fn uninstall_removes_the_app_and_reports_it() {
             _ => None,
         })
         .expect("a state before Done");
+    assert!(state.apps[0].install_location.is_none());
     assert_eq!(state.apps[0].view.status, AppStatus::NotInstalled);
     assert!(state.apps[0].view.actions.install);
 }
@@ -681,16 +687,59 @@ async fn the_catalog_expiring_during_the_install_stops_it() {
 
 #[tokio::test]
 async fn a_catalog_that_changed_the_key_during_the_install_stops_it() {
+    install_with_refresh(
+        |app| app["update_pubkey"] = stranger().public.clone().into(),
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn install_refresh_ignores_windows_download_size() {
+    install_with_refresh(
+        |app| app["platforms"]["windows_x86_64"]["download_bytes"] = 12345.into(),
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn install_refresh_ignores_other_platform_download_size() {
+    install_with_refresh(
+        |app| app["platforms"]["darwin_universal"]["download_bytes"] = 67890.into(),
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn install_refresh_rejects_changed_executable() {
+    install_with_refresh(
+        |app| app["platforms"]["windows_x86_64"]["exe_name"] = "other.exe".into(),
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn install_refresh_rejects_changed_bundle_id() {
+    install_with_refresh(
+        |app| app["platforms"]["darwin_universal"]["bundle_id"] = "net.example.other".into(),
+        false,
+    )
+    .await;
+}
+
+// Replace the signed catalog between download and installation.
+async fn install_with_refresh(change: impl FnOnce(&mut serde_json::Value), allowed: bool) {
     let w = World::start(Options {
         installed: Some(nsis_user("1.0.0")),
         ..Options::default()
     })
     .await;
     w.ready().await;
-    // Between the download and the installer a new catalog arrives, in which the app has
-    // another key: the file was checked against a key that is no longer the one of the app.
     let mut rotated = catalog(1001);
-    rotated["apps"][0]["update_pubkey"] = stranger().public.clone().into();
+    change(&mut rotated["apps"][0]);
     let bytes = bytes_of(&rotated);
     let signature = sign_catalog(&bytes, primary()).into_bytes();
     let (routes, commands, data) = (w.routes.clone(), w.handle.commands.clone(), w.data());
@@ -719,8 +768,25 @@ async fn a_catalog_that_changed_the_key_during_the_install_stops_it() {
         }
     }));
     w.send(Command::Install(id(NN)));
-    w.expect_error(NN, OpErrorKind::CatalogInvalid).await;
-    assert!(w.fake.installed_versions().is_empty());
+    let events = w.until_end(NN).await;
+    assert!(
+        events.iter().any(|event| matches!(event, Event::State(s)
+        if s.catalog.as_ref().is_some_and(|c| c.seq == 1001))),
+        "the new catalog must be active before the operation ends"
+    );
+    if allowed {
+        assert!(
+            matches!(events.last(), Some(Event::Done { .. })),
+            "{events:?}"
+        );
+        assert_eq!(w.fake.installed_versions(), [ver("1.2.3")]);
+    } else {
+        assert!(
+            matches!(events.last(), Some(Event::Failed {err, ..}) if err.kind == OpErrorKind::CatalogInvalid),
+            "{events:?}"
+        );
+        assert!(w.fake.installed_versions().is_empty());
+    }
     assert_eq!(names(&w.downloads()), Vec::<String>::new());
 }
 
@@ -767,6 +833,7 @@ async fn an_app_the_system_can_not_look_up_is_not_shown_as_not_installed() {
     .await;
     let state = w.ready().await;
     assert_eq!(state.apps[0].view.status, AppStatus::DetectionFailed);
+    assert!(state.apps[0].install_location.is_none());
     assert_eq!(state.apps[0].view.actions, hedgerow_core::Actions::NONE);
     w.send(Command::Install(id(NN)));
     w.error_of(NN).await;

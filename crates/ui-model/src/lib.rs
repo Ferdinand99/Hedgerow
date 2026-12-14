@@ -13,6 +13,7 @@ pub mod i18n;
 pub mod library;
 pub mod news;
 pub mod picture;
+pub mod search;
 pub mod self_update;
 pub mod theme;
 

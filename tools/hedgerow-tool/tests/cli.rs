@@ -217,7 +217,7 @@ fn minimal_catalog() -> Vec<u8> {
 #[tokio::test(flavor = "multi_thread")]
 async fn build_fills_versions_and_expiry() {
     let env = Env::start(release("0.3.0")).await;
-    let source = env.source(|_| {});
+    let source = env.source(|v| v["apps"][0]["license_id"] = serde_json::json!("MIT"));
     let out = run(env.build(&source)).await;
     out.assert().success();
     let c = env.built();
@@ -225,6 +225,16 @@ async fn build_fills_versions_and_expiry() {
     assert_eq!(c.expires_at.to_string(), "2027-01-12T00:00:00Z");
     assert_eq!(c.apps[0].latest_version, "0.3.0".parse().unwrap());
     assert_eq!(c.apps[0].id.as_str(), "nimble-newt");
+    assert_eq!(c.apps[0].license_id.as_deref(), Some("MIT"));
+    let platforms = &c.apps[0].platforms;
+    assert_eq!(
+        platforms.windows_x86_64.as_ref().unwrap().download_bytes,
+        Some(WIN_BYTES.len() as u64)
+    );
+    assert_eq!(
+        platforms.darwin_universal.as_ref().unwrap().download_bytes,
+        Some(MAC_BYTES.len() as u64)
+    );
     assert_eq!(
         c.seq, NOW_UNIX,
         "without a previous catalog the clock is the sequence number"
@@ -403,11 +413,29 @@ async fn build_without_artifacts_fetches_only_latest_json() {
     // The pull-request check of the hub repository: no installer is downloaded, and even a
     // wrong signature does not matter.
     let env = Env::start(release_signed_by("0.3.0", other_key())).await;
-    let source = env.source(|_| {});
+    let source = env.source(|v| {
+        let platforms = &mut v["apps"][0]["platforms"];
+        platforms["windows_x86_64"]["download_bytes"] = 123.into();
+        platforms["darwin_universal"]["download_bytes"] = 456.into();
+    });
     let mut cmd = env.build(&source);
     cmd.arg("--no-artifacts");
     run(cmd).await.assert().success();
-    assert_eq!(env.built().apps[0].latest_version, "0.3.0".parse().unwrap());
+    let catalog = env.built();
+    assert_eq!(catalog.apps[0].latest_version, "0.3.0".parse().unwrap());
+    let platforms = &catalog.apps[0].platforms;
+    assert!(platforms
+        .windows_x86_64
+        .as_ref()
+        .unwrap()
+        .download_bytes
+        .is_none());
+    assert!(platforms
+        .darwin_universal
+        .as_ref()
+        .unwrap()
+        .download_bytes
+        .is_none());
     let paths: Vec<String> = env.server.requests().into_iter().map(|r| r.path).collect();
     assert_eq!(paths, vec![LATEST_PATH.to_string()]);
 }

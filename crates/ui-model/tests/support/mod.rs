@@ -81,6 +81,7 @@ pub fn card_with(
         entry,
         view,
         icon: None,
+        install_location: inst.map(|x| x.location),
     }
 }
 

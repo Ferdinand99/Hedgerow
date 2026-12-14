@@ -113,6 +113,36 @@ fn with_root(
     }
 }
 
+pub(super) fn more_button(
+    root: &WeakEntity<RootView>,
+    card: &CardModel,
+    locale: Locale,
+    th: &Theme,
+) -> gpui::Stateful<gpui::Div> {
+    let id = &card.id;
+    icon_button(
+        ElementId::Name(SharedString::from(format!("more-{id}"))),
+        tf(locale, "menu.more", &[("app", &card.title)]),
+        "icons/more.svg",
+        16.0,
+        40.0,
+        11.0,
+        th,
+    )
+    .on_click(with_root(root, id, |root, id, event, cx| {
+        let same = root.menu.as_ref().is_some_and(|m| &m.id == id);
+        root.menu = if same {
+            None
+        } else {
+            Some(OpenMenu {
+                id: id.clone(),
+                at: event.position(),
+            })
+        };
+        cx.notify();
+    }))
+}
+
 impl RenderOnce for AppCardView {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let th = self.theme;
@@ -130,27 +160,7 @@ impl RenderOnce for AppCardView {
             }
             b
         });
-        let more = icon_button(
-            ElementId::Name(SharedString::from(format!("more-{id}"))),
-            tf(locale, "menu.more", &[("app", &card.title)]),
-            "icons/more.svg",
-            16.0,
-            40.0,
-            11.0,
-            &th,
-        )
-        .on_click(with_root(&self.root, &id, |root, id, event, cx| {
-            let same = root.menu.as_ref().is_some_and(|m| &m.id == id);
-            root.menu = if same {
-                None
-            } else {
-                Some(OpenMenu {
-                    id: id.clone(),
-                    at: event.position(),
-                })
-            };
-            cx.notify();
-        }));
+        let more = more_button(&self.root, card, locale, &th);
 
         let icon_tile = |size: f32, inner: f32, radius: f32| {
             div()

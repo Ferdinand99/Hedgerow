@@ -74,6 +74,7 @@ fn card(id: &str, name: &str, installed: Option<&str>, latest: &str) -> AppCard 
         entry,
         view,
         icon: None,
+        install_location: inst.map(|x| x.location),
     }
 }
 
@@ -521,24 +522,262 @@ fn typing_filters_the_apps(cx: &mut TestAppContext) {
     h.push(Event::State(state()));
     h.root(|v, cx| v.go(Page::AllApps, cx));
     h.draw();
-    h.root(|v, _| v.query.clear());
-    let key = |text: &'static str| gpui::KeyDownEvent {
-        keystroke: gpui::Keystroke::parse(text).unwrap(),
-        is_held: false,
-        prefer_character_input: false,
-    };
-    h.root(|v, cx| {
-        let mut ev = key("n");
-        ev.keystroke.key_char = Some("n".into());
-        v.on_search_key(&ev, cx);
-        let mut ev = key("o");
-        ev.keystroke.key_char = Some("o".into());
-        v.on_search_key(&ev, cx);
-    });
-    assert_eq!(h.root(|v, _| v.query.clone()), "no");
+    h.cx.dispatch_action(actions::FocusSearch);
     h.draw();
-    h.root(|v, cx| v.on_search_key(&key("backspace"), cx));
-    assert_eq!(h.root(|v, _| v.query.clone()), "n");
+    h.cx.simulate_keystrokes("n e w t");
+    assert_eq!(h.root(|v, cx| v.visible_apps(cx)), [id("nimble-newt")]);
+    h.cx.simulate_keystrokes("left shift-left backspace");
+    assert_eq!(h.root(|v, _| v.query.text().to_owned()), "net");
+    let (cut, paste) = if cfg!(target_os = "macos") {
+        ("cmd-a cmd-x", "cmd-v")
+    } else {
+        ("ctrl-a ctrl-x", "ctrl-v")
+    };
+    h.cx.simulate_keystrokes(cut);
+    assert!(h.root(|v, _| v.query.text().is_empty()));
+    h.cx.simulate_keystrokes(paste);
+    assert_eq!(h.root(|v, _| v.query.text().to_owned()), "net");
+    h.cx.simulate_keystrokes("escape");
+    assert_eq!(h.root(|v, cx| v.visible_apps(cx).len()), 2);
+}
+
+#[gpui::test]
+fn search_composition_uses_platform_offsets(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler;
+    let mut h = Harness::new(cx, Locale::Nb);
+    h.push(Event::State(state()));
+    h.cx.dispatch_action(actions::FocusSearch);
+    h.draw();
+    let root = h.root.clone();
+    h.cx.update(|window, cx| {
+        root.update(cx, |v, cx| {
+            v.replace_text_in_range(None, "🦔", window, cx);
+            v.replace_and_mark_text_in_range(None, "に", Some(0..1), window, cx);
+            assert_eq!(v.marked_text_range(window, cx), Some(2..3));
+            assert_eq!(
+                v.selected_text_range(false, window, cx).unwrap().range,
+                2..3
+            );
+            v.replace_text_in_range(None, "日本", window, cx);
+            assert_eq!(v.query.text(), "🦔日本");
+            assert_eq!(v.marked_text_range(window, cx), None);
+        })
+    });
+    h.draw();
+    h.cx.simulate_keystrokes("home delete");
+    assert_eq!(h.root(|v, _| v.query.text().to_owned()), "日本");
+}
+
+#[gpui::test]
+fn cancelling_preedit_restores_filtered_apps_and_reversed_selection(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler;
+    let mut h = Harness::new(cx, Locale::En);
+    let mut apps = state();
+    apps.apps[0].entry.name = "🦔newt".into();
+    h.cx.update(|window, _| window.activate_window());
+    h.cx.run_until_parked();
+    h.push(Event::State(apps));
+    h.root(|v, cx| v.go(Page::AllApps, cx));
+    h.draw();
+    h.cx.dispatch_action(actions::FocusSearch);
+    h.draw();
+    let root = h.root.clone();
+    h.cx.update(|window, cx| {
+        root.update(cx, |v, cx| {
+            v.replace_text_in_range(None, "🦔newt", window, cx);
+        })
+    });
+    h.cx.simulate_keystrokes("left shift-left");
+    for escape in [true, false] {
+        h.cx.update(|window, cx| {
+            root.update(cx, |v, cx| {
+                v.replace_and_mark_text_in_range(None, "に", None, window, cx);
+                v.replace_and_mark_text_in_range(None, "日本", None, window, cx);
+                assert!(v.visible_apps(cx).is_empty());
+                if !escape {
+                    v.replace_and_mark_text_in_range(None, "", None, window, cx);
+                }
+            })
+        });
+        if escape {
+            h.cx.simulate_keystrokes("escape");
+        }
+        h.cx.update(|window, cx| {
+            root.update(cx, |v, cx| {
+                assert_eq!(v.query.text(), "🦔newt");
+                let selection = v.selected_text_range(false, window, cx).unwrap();
+                assert_eq!(selection.range, 4..5);
+                assert!(selection.reversed);
+                assert_eq!(v.visible_apps(cx), [id("nimble-newt")]);
+            })
+        });
+    }
+    h.cx.update(|window, cx| {
+        root.update(cx, |v, cx| {
+            v.replace_and_mark_text_in_range(None, "日", None, window, cx);
+            window.focus(&v.focus, cx);
+        })
+    });
+    // GPUI compares the old and new focus paths when drawing the next frame.
+    h.draw();
+    h.cx.run_until_parked();
+    h.root(|v, _| {
+        assert_eq!(v.query.text(), "🦔ne日t");
+        assert!(v.query.marked().is_none());
+    });
+}
+
+#[gpui::test]
+fn platform_selection_inside_a_grapheme_does_not_split_it(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler;
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.cx.dispatch_action(actions::FocusSearch);
+    h.draw();
+    let root = h.root.clone();
+    h.cx.update(|window, cx| {
+        root.update(cx, |v, cx| {
+            v.replace_text_in_range(None, "e\u{301}x", window, cx);
+            v.set_selected_text_range(1..1, window, cx);
+            assert_eq!(
+                v.selected_text_range(false, window, cx).unwrap().range,
+                2..2
+            );
+            assert_eq!(
+                v.text_for_range(1..2, &mut None, window, cx).as_deref(),
+                Some("\u{301}")
+            );
+        })
+    });
+    h.cx.simulate_keystrokes("backspace");
+    assert_eq!(h.root(|v, _| v.query.text().to_owned()), "x");
+}
+
+#[gpui::test]
+fn multi_click_keeps_its_unit_until_dragged_past_it(cx: &mut TestAppContext) {
+    use gpui::{point, px, Bounds, EntityInputHandler, MouseButton, MouseDownEvent};
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.cx.dispatch_action(actions::FocusSearch);
+    h.draw();
+    h.cx.simulate_keystrokes("a space n e w t space b");
+    h.draw();
+    let root = h.root.clone();
+    let [start, middle, end] = h.cx.update(|window, cx| {
+        root.update(cx, |v, cx| {
+            [0, 4, 8].map(|i| {
+                v.bounds_for_range(i..i, Bounds::default(), window, cx)
+                    .unwrap()
+                    .center()
+            })
+        })
+    });
+    for (click_count, target, expected) in [
+        (2, middle, "newt"),
+        (3, middle, "a newt b"),
+        (2, start, "a newt"),
+        (2, end, "newt b"),
+        (1, end, "wt b"),
+    ] {
+        h.cx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: middle,
+            click_count,
+            ..Default::default()
+        });
+        let target = target + point(px(0.), px(1.));
+        h.cx.simulate_mouse_move(target, MouseButton::Left, Default::default());
+        h.cx.simulate_mouse_up(target, MouseButton::Left, Default::default());
+        h.root(|v, _| {
+            assert_eq!(&v.query.text()[v.query.selection()], expected);
+            assert!(v.search_drag_origin.is_none());
+        });
+    }
+}
+
+#[gpui::test]
+fn removing_the_app_closes_its_detail_menu_and_frees_search(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    let app = id("patient-partridge");
+    h.root(|v, cx| v.on_open_detail(&app, cx));
+    h.draw();
+    let trigger = h.root(|v, _| v.detail_menu_focus.clone());
+    h.cx.update(|window, cx| window.focus(&trigger, cx));
+    h.root(|v, cx| {
+        v.menu = Some(super::root::OpenMenu {
+            id: app.clone(),
+            at: gpui::point(gpui::px(500.), gpui::px(400.)),
+        });
+        cx.notify();
+    });
+    h.draw();
+    h.cx.run_until_parked();
+    h.push(Event::State(state()));
+    h.draw();
+    assert_eq!(focused_overlay_button(&mut h), Some(0));
+
+    let mut changed = state();
+    changed.apps.retain(|card| card.entry.id != app);
+    h.push(Event::State(changed));
+    h.draw();
+    h.cx.run_until_parked();
+    h.cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-k"
+    } else {
+        "ctrl-k"
+    });
+    h.draw();
+    let search = h.root(|v, _| v.search_focus.clone());
+    assert!(h.cx.update(|window, _| search.is_focused(window)));
+
+    h.push(Event::State(state()));
+    h.draw();
+    h.cx.run_until_parked();
+    h.root(|v, _| assert!(v.menu.is_none() && v.overlay.is_none()));
+    assert!(h.cx.update(|window, _| search.is_focused(window)));
+}
+
+#[gpui::test]
+fn search_shortcut_respects_menus_and_sheets(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    for sheet in [false, true] {
+        let page = Page::App(id("patient-partridge"));
+        h.root(|v, cx| {
+            v.go(page.clone(), cx);
+            if sheet {
+                v.on_uninstall_requested(&id("patient-partridge"), cx);
+            } else {
+                v.menu = Some(super::root::OpenMenu {
+                    id: id("patient-partridge"),
+                    at: gpui::point(gpui::px(500.), gpui::px(400.)),
+                });
+            }
+        });
+        h.draw();
+        h.cx.run_until_parked();
+        assert_eq!(focused_overlay_button(&mut h), Some(0));
+        h.cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-k"
+        } else {
+            "ctrl-k"
+        });
+        h.cx.simulate_keystrokes("n tab shift-tab");
+        assert_eq!(focused_overlay_button(&mut h), Some(0));
+        h.cx.simulate_keystrokes("escape");
+        h.draw();
+        h.cx.run_until_parked();
+        h.root(|v, _| {
+            assert!(v.overlay.is_none());
+            assert!(v.query.text().is_empty());
+            assert_eq!(v.page, page);
+        });
+        let root = h.root.clone();
+        assert!(h
+            .cx
+            .update(|window, cx| root.read(cx).focus.contains_focused(window, cx)));
+    }
 }
 
 #[gpui::test]
@@ -1252,4 +1491,80 @@ fn long_release_notes_scroll_with_the_keyboard(cx: &mut TestAppContext) {
     assert!(at_end < after_down, "{at_end:?}");
     h.cx.simulate_keystrokes("home");
     assert_eq!(h.root(|v, _| v.notes_scroll.offset().y), gpui::px(0.0));
+}
+
+#[gpui::test]
+fn detail_menu_skips_the_current_page_and_traps_focus(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::Nb);
+    h.push(Event::State(state()));
+    for (app, count, key) in [
+        ("nimble-newt", 1, "enter"),
+        ("patient-partridge", 3, "space"),
+    ] {
+        h.root(|v, cx| v.on_open_detail(&id(app), cx));
+        h.draw();
+        let trigger = h.root(|v, _| v.detail_menu_focus.clone());
+        for _ in 0..20 {
+            h.cx.simulate_keystrokes("tab");
+            h.draw();
+            if h.cx.update(|window, _| trigger.is_focused(window)) {
+                break;
+            }
+        }
+        assert!(h.cx.update(|window, _| trigger.is_focused(window)));
+        // GPUI activates a focused button on key release. simulate_keystrokes sends only key down.
+        h.cx.simulate_keystrokes(key);
+        h.cx.update(|window, cx| {
+            let keystroke = gpui::Keystroke::parse(key).unwrap();
+            window.dispatch_event(
+                gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
+                cx,
+            );
+        });
+        h.cx.run_until_parked();
+        h.draw();
+        h.cx.run_until_parked();
+        assert_eq!(focused_overlay_button(&mut h), Some(0));
+        assert_eq!(
+            h.root(|v, _| v.overlay.as_ref().unwrap().handles.len()),
+            count
+        );
+        h.cx.simulate_keystrokes("shift-tab");
+        assert_eq!(focused_overlay_button(&mut h), Some(count - 1));
+        h.cx.simulate_keystrokes("escape");
+        h.root(|v, _| assert!(v.menu.is_none()));
+        h.draw();
+        h.cx.run_until_parked();
+        assert!(h.cx.update(|window, _| trigger.is_focused(window)));
+    }
+}
+
+#[gpui::test]
+fn detail_actions_fit_during_download_at_minimum_width(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::Nb);
+    h.cx.simulate_resize(gpui::size(
+        gpui::px(crate::WINDOW_MIN_SIZE.0),
+        gpui::px(crate::WINDOW_MIN_SIZE.1),
+    ));
+    h.push(Event::State(state()));
+    let app = id("nimble-newt");
+    h.root(|v, cx| v.on_open_detail(&app, cx));
+    h.push(Event::Progress {
+        id: app,
+        ev: OpEvent::Downloading {
+            received: 50,
+            total: Some(100),
+        },
+    });
+    h.draw();
+    let progress = h.cx.debug_bounds("detail-progress").unwrap();
+    let actions = h.cx.debug_bounds("detail-actions").unwrap();
+    let button = h.cx.debug_bounds("detail-more").unwrap();
+    assert!(progress.size.width > gpui::px(0.0));
+    assert!(progress.right() <= gpui::px(crate::WINDOW_MIN_SIZE.0));
+    assert!(actions.right() <= gpui::px(crate::WINDOW_MIN_SIZE.0));
+    assert!(!progress.intersects(&actions));
+    h.cx.simulate_click(button.center(), gpui::Modifiers::default());
+    h.cx.run_until_parked();
+    h.root(|v, _| assert_eq!(v.menu.as_ref().unwrap().id, id("nimble-newt")));
 }

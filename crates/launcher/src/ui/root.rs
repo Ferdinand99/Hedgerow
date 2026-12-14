@@ -8,8 +8,8 @@
 use std::time::Duration;
 
 use gpui::{
-    div, point, prelude::*, px, Context, Entity, FocusHandle, FontWeight, KeyDownEvent, Pixels,
-    Point, ScrollHandle, Subscription, Window,
+    div, point, prelude::*, px, Context, Entity, FocusHandle, FontWeight, Pixels, Point,
+    ScrollHandle, Subscription, Window,
 };
 use hedgerow_backend::{BackendHandle, Command, OpError};
 use hedgerow_catalog::AppId;
@@ -92,11 +92,14 @@ pub struct RootView {
     /// Where the page of an app goes back to.
     pub(crate) back_to: Page,
     pub(crate) view_mode: ViewMode,
-    pub(crate) query: String,
+    pub(crate) query: hedgerow_ui_model::search::Search,
+    pub(crate) search_layout: Option<super::search::Layout>,
+    pub(crate) search_drag_origin: Option<std::ops::Range<usize>>,
     pub(crate) menu: Option<OpenMenu>,
     pub(crate) carousel: Carousel,
     pub(crate) focus: FocusHandle,
     pub(crate) search_focus: FocusHandle,
+    pub(crate) detail_menu_focus: FocusHandle,
     pub(crate) news_focus: FocusHandle,
     pub(crate) overlay: Option<Overlay>,
     /// The program has been told to end, because the new version has been started.
@@ -134,6 +137,17 @@ impl RootView {
                 this.quit_sent = true;
                 cx.quit();
             }
+            if let Some(menu) = &this.menu {
+                if model.read(cx).card(&menu.id).is_none() {
+                    this.menu = None;
+                    // The detail button is gone. Let overlay closing focus the window instead.
+                    if let Some(overlay) = &mut this.overlay {
+                        if matches!(overlay.kind, OverlayKind::Menu(_)) {
+                            overlay.restore = None;
+                        }
+                    }
+                }
+            }
             let busy = model.read(cx).self_update.is_busy();
             if busy != this.menu_busy {
                 this.menu_busy = busy;
@@ -150,6 +164,11 @@ impl RootView {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let search_focus = cx.focus_handle().tab_stop(true);
+        let blur = cx.on_blur(&search_focus, window, |this, _, cx| {
+            this.query.unmark();
+            this.search_drag_origin = None;
+            cx.notify();
+        });
         let news_focus = cx.focus_handle();
         let view = RootView {
             locale,
@@ -160,7 +179,9 @@ impl RootView {
             page: Page::Home,
             back_to: Page::AllApps,
             view_mode: ViewMode::Grid,
-            query: String::new(),
+            query: Default::default(),
+            search_layout: None,
+            search_drag_origin: None,
             menu: None,
             carousel: Carousel {
                 index: 0,
@@ -170,12 +191,13 @@ impl RootView {
             },
             focus,
             search_focus,
+            detail_menu_focus: cx.focus_handle().tab_stop(true),
             news_focus,
             overlay: None,
             quit_sent: false,
             notes_scroll: ScrollHandle::new(),
             menu_busy: false,
-            _subscriptions: vec![appearance, observed, activation],
+            _subscriptions: vec![appearance, observed, activation, blur],
         };
         view.start_carousel(cx);
         view
@@ -337,9 +359,13 @@ impl RootView {
             self.close_sheet(cx);
         } else if self.menu.take().is_some() {
             cx.notify();
-        } else if !self.query.is_empty() {
-            self.query.clear();
-            cx.notify();
+        } else if self.query.marked().is_some() {
+            // Escape during composition cancels the preedit, preserving the rest of the query.
+            self.query.cancel_composition();
+            self.search_changed(window, cx);
+        } else if !self.query.text().is_empty() {
+            self.query = Default::default();
+            self.search_changed(window, cx);
         } else {
             window.focus(&self.focus, cx);
         }
@@ -368,31 +394,13 @@ impl RootView {
     }
 
     fn on_focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu.is_some() || self.model.read(cx).sheet.is_some() {
+            return;
+        }
         if !matches!(self.page, Page::Home | Page::AllApps) {
             self.page = Page::Home;
         }
         window.focus(&self.search_focus, cx);
-        cx.notify();
-    }
-
-    // ---- the search field ---------------------------------------------------------------
-
-    /// Typing into the search field. gpui has no text field, so this takes the keys itself:
-    /// letters are added, Backspace takes one away. (No input method; version 1.)
-    pub(crate) fn on_search_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        let key = &event.keystroke;
-        if key.modifiers.control || key.modifiers.platform || key.modifiers.alt {
-            return;
-        }
-        match key.key.as_str() {
-            "backspace" => {
-                self.query.pop();
-            }
-            _ => match &key.key_char {
-                Some(text) if !text.chars().any(char::is_control) => self.query.push_str(text),
-                _ => return,
-            },
-        }
         cx.notify();
     }
 

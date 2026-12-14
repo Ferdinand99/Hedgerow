@@ -119,6 +119,7 @@ pub struct SourceApp {
     pub min_launcher_version: Version,
     pub platforms: Platforms,
     pub license: License,
+    pub license_id: Option<String>,
     #[serde(default)]
     pub features: Vec<Feature>,
     #[serde(default)]
@@ -143,6 +144,7 @@ impl SourceApp {
             min_launcher_version: self.min_launcher_version,
             platforms: self.platforms,
             license: self.license,
+            license_id: self.license_id,
             features: self.features,
             illustration: self.illustration.map(Into::into),
         }

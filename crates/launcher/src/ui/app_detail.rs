@@ -8,7 +8,7 @@ use gpui::{
 use hedgerow_catalog::AppId;
 use hedgerow_ui_model::{detail_model_for, t, tf, Activity, PrimaryAction};
 
-use super::app_card::status_line;
+use super::app_card::{more_button, status_line};
 use super::components::{app_icon, button, icon, picture_top_left, progress_bar, ButtonKind};
 use super::root::{Page, RootView};
 use super::sidebar::SIDEBAR_WIDTH;
@@ -152,6 +152,7 @@ impl RootView {
                 div()
                     .flex()
                     .items_center()
+                    .flex_wrap()
                     .gap(px(22.0))
                     .child(app_icon(
                         icon_picture.as_ref(),
@@ -163,7 +164,8 @@ impl RootView {
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
+                            // Wrap the actions onto their own row before the text gets squeezed.
+                            .min_w(px(280.0))
                             .flex()
                             .flex_col()
                             .gap(px(6.0))
@@ -186,7 +188,9 @@ impl RootView {
                             .child(if let Some(progress) = &card.progress {
                                 div()
                                     .mt(px(6.0))
-                                    .w(px(360.0))
+                                    .debug_selector(|| "detail-progress".into())
+                                    .w_full()
+                                    .max_w(px(360.0))
                                     .flex()
                                     .flex_col()
                                     .gap(px(8.0))
@@ -220,7 +224,20 @@ impl RootView {
                                 },
                             ),
                     )
-                    .children(primary),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .flex_none()
+                            .debug_selector(|| "detail-actions".into())
+                            .children(primary)
+                            .child(
+                                more_button(&cx.entity().downgrade(), &card, locale, &th)
+                                    .track_focus(&self.detail_menu_focus)
+                                    .debug_selector(|| "detail-more".into()),
+                            ),
+                    ),
             );
 
         // The left column: screenshots and the text about the app.
@@ -327,11 +344,19 @@ impl RootView {
                     .flex()
                     .justify_between()
                     .gap(px(12.0))
+                    .when(label == t(locale, "detail.location"), |d| {
+                        d.flex_col().gap(px(4.0))
+                    })
                     .py(px(11.0))
                     .text_size(px(13.0))
                     .when(!last, |d| d.border_b_1().border_color(th.line))
                     .child(div().text_color(th.text_secondary).child(label.clone()))
-                    .child(div().text_right().child(value.clone()))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .when(label != t(locale, "detail.location"), |d| d.text_right())
+                            .child(value.clone()),
+                    )
             });
         let panel = |children: Vec<AnyElement>| {
             div()

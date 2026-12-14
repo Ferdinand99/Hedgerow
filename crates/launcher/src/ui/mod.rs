@@ -7,6 +7,7 @@ pub mod catalog_list;
 pub mod components;
 pub mod news;
 pub mod root;
+mod search;
 pub mod self_update;
 pub mod settings;
 pub mod sheet;
