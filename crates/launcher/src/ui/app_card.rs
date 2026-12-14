@@ -199,6 +199,7 @@ impl RenderOnce for AppCardView {
 
         let frame = div()
             .id(ElementId::Name(SharedString::from(format!("card-{id}"))))
+            .debug_selector(move || format!("card-{id}"))
             .role(Role::Group)
             .aria_label(card.title.clone())
             .min_w_0()

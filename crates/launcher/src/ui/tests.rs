@@ -103,6 +103,10 @@ fn catalog_info(freshness: Freshness, source: CatalogSource) -> CatalogInfo {
     }
 }
 
+fn fixture_now() -> jiff::Timestamp {
+    "2026-12-14T12:00:00Z".parse().unwrap()
+}
+
 /// A state with Nimble Newt not installed, Patient Partridge installed with an update, and a
 /// few news items.
 fn state() -> LauncherState {
@@ -145,7 +149,7 @@ impl Harness {
         cx.update(actions::bind_keys);
         let (command_tx, commands) = async_channel::unbounded();
         let (events, event_rx) = async_channel::unbounded();
-        let model = cx.new(|_| LauncherModel::new(locale));
+        let model = cx.new(|_| LauncherModel::new(locale).with_clock(fixture_now));
         cx.update(|cx| LauncherModel::pump(&model, event_rx, cx));
         let (root, vcx) = {
             let model = model.clone();
@@ -197,6 +201,12 @@ fn check_now_refreshes_the_apps_and_waits_for_the_running_check(cx: &mut TestApp
     h.push(Event::State(state()));
     h.root(|v, cx| v.go(Page::Updates, cx));
     h.draw();
+    assert!(h.cx.debug_bounds("card-patient-partridge").is_some());
+    assert!(h
+        .cx
+        .debug_bounds("nav-update-dot-patient-partridge")
+        .is_some());
+    assert!(h.cx.debug_bounds("nav-update-count-1").is_some());
     let button = h.cx.debug_bounds("updates-check").unwrap();
     h.cx.simulate_click(button.center(), gpui::Modifiers::default());
     h.cx.run_until_parked();
@@ -206,10 +216,29 @@ fn check_now_refreshes_the_apps_and_waits_for_the_running_check(cx: &mut TestApp
     checking.update_check.status = hedgerow_backend::UpdateCheckStatus::Checking;
     h.push(Event::State(checking));
     h.draw();
+    assert!(h.cx.debug_bounds("card-patient-partridge").is_none());
+    assert!(h
+        .cx
+        .debug_bounds("nav-update-dot-patient-partridge")
+        .is_none());
+    assert!(h.cx.debug_bounds("nav-update-count-1").is_none());
     let button = h.cx.debug_bounds("updates-check").unwrap();
     h.cx.simulate_click(button.center(), gpui::Modifiers::default());
     h.cx.run_until_parked();
     assert!(h.sent().is_empty());
+
+    h.push(Event::State(state()));
+    h.draw();
+    assert!(h.cx.debug_bounds("card-patient-partridge").is_some());
+    assert!(h
+        .cx
+        .debug_bounds("nav-update-dot-patient-partridge")
+        .is_some());
+    assert!(h.cx.debug_bounds("nav-update-count-1").is_some());
+    let button = h.cx.debug_bounds("updates-check").unwrap();
+    h.cx.simulate_click(button.center(), gpui::Modifiers::default());
+    h.cx.run_until_parked();
+    assert_eq!(h.sent(), [Command::Refresh]);
 }
 
 #[gpui::test]

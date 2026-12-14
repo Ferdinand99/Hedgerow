@@ -73,6 +73,7 @@ struct Track {
 
 pub struct LauncherModel {
     pub locale: Locale,
+    clock: fn() -> Timestamp,
     /// `None` until the backend has said anything.
     pub state: Option<LauncherState>,
     /// What the installs that are running have done so far.
@@ -112,13 +113,14 @@ impl LauncherModel {
             self.state.as_ref(),
             self.refreshing,
             self.startup_error.is_some(),
-            Timestamp::now(),
+            (self.clock)(),
         )
     }
 
     pub fn new(locale: Locale) -> LauncherModel {
         LauncherModel {
             locale,
+            clock: Timestamp::now,
             state: None,
             progress: HashMap::new(),
             uninstalling: HashSet::new(),
@@ -136,6 +138,12 @@ impl LauncherModel {
             last_command: HashMap::new(),
             next_toast: 0,
         }
+    }
+
+    #[cfg(any(test, feature = "demo"))]
+    pub(crate) fn with_clock(mut self, clock: fn() -> Timestamp) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Takes the events of the backend as they come, for as long as the backend lives.

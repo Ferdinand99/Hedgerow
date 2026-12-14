@@ -29,6 +29,7 @@ use hedgerow_backend::{
 };
 use hedgerow_catalog::{AppEntry, Freshness, NewsItem};
 use hedgerow_core::{app_view, InstallKind, Installation, Managed, Offer, Target};
+use jiff::Timestamp;
 use semver::Version;
 use serde_json::json;
 use url::Url;
@@ -506,7 +507,11 @@ fn news(scenario: &str) -> Vec<NewsItem> {
         .collect()
 }
 
-fn state(scenario: &str) -> LauncherState {
+pub(crate) fn clock() -> Timestamp {
+    "2026-12-14T14:05:00Z".parse().expect("a demo time")
+}
+
+fn state(scenario: &str, checked_at: Timestamp) -> LauncherState {
     let target = target();
     let (freshness, source, last_error) = match scenario {
         "expired" => (
@@ -539,7 +544,8 @@ fn state(scenario: &str) -> LauncherState {
                 .filter(|app| app.view.actions.update || app.view.actions.uninstall)
                 .map(|app| app.entry.id.clone())
                 .collect(),
-            last_success: last_error.is_none().then(jiff::Timestamp::now),
+            last_success: (freshness == Freshness::Fresh && last_error.is_none())
+                .then_some(checked_at),
         },
         catalog: Some(CatalogInfo {
             seq: 42,
@@ -595,7 +601,9 @@ pub fn start(scenario: &str) -> BackendHandle {
         .name("hedgerow-demo".into())
         .spawn(move || {
             let dir = std::env::temp_dir().join(format!("hedgerow-demo-{}", std::process::id()));
-            let _ = event_tx.try_send(Event::State(state(&scenario)));
+            let initial_check = "2026-12-14T13:55:00Z".parse().expect("a demo time");
+            let mut current = state(&scenario, initial_check);
+            let _ = event_tx.try_send(Event::State(current.clone()));
             send_pictures(&dir, &event_tx, APPS);
             let pp = hedgerow_catalog::AppId::new("patient-partridge").expect("an id");
             let nn = hedgerow_catalog::AppId::new("nimble-newt").expect("an id");
@@ -628,10 +636,18 @@ pub fn start(scenario: &str) -> BackendHandle {
                 }
                 _ => {}
             }
-            // The commands of the window: an install walks through its steps, nothing else
-            // changes the demo.
+            // The commands of the window simulate the stages of a check or install.
             while let Ok(command) = command_rx.recv_blocking() {
                 match &command {
+                    Command::Refresh => {
+                        let mut checking = current.clone();
+                        checking.update_check.status =
+                            hedgerow_backend::UpdateCheckStatus::Checking;
+                        let _ = event_tx.try_send(Event::State(checking));
+                        std::thread::sleep(Duration::from_millis(350));
+                        current = state(&scenario, clock());
+                        let _ = event_tx.try_send(Event::State(current.clone()));
+                    }
                     Command::CheckSelfUpdate { .. } => {
                         let _ = event_tx.try_send(Event::SelfUpdate(SelfUpdateState::Checking));
                         std::thread::sleep(Duration::from_millis(1200));
@@ -683,4 +699,46 @@ pub fn start(scenario: &str) -> BackendHandle {
         })
         .expect("the thread of the demo");
     BackendHandle { commands, events }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hedgerow_backend::UpdateCheckStatus;
+    use std::time::Instant;
+
+    fn next_state(events: &async_channel::Receiver<Event>) -> LauncherState {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(Instant::now() < deadline, "the demo did not send state");
+            match events.try_recv() {
+                Ok(Event::State(state)) => return state,
+                Ok(_) => {}
+                Err(async_channel::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => panic!("the demo stopped: {err}"),
+            }
+        }
+    }
+
+    #[test]
+    fn checking_demo_apps_replies_with_a_completed_check_at_the_demo_time() {
+        let handle = start("catalog");
+        let initial = next_state(&handle.events);
+        assert_eq!(initial.update_check.status, UpdateCheckStatus::Complete);
+        assert!(initial.update_check.last_success.unwrap() < clock());
+        handle.commands.try_send(Command::Refresh).unwrap();
+
+        let checking = next_state(&handle.events);
+        assert_eq!(checking.update_check.status, UpdateCheckStatus::Checking);
+        assert_eq!(
+            checking.update_check.last_success,
+            initial.update_check.last_success
+        );
+        let complete = next_state(&handle.events);
+        assert_eq!(complete.update_check.status, UpdateCheckStatus::Complete);
+        assert_eq!(complete.update_check.last_success, Some(clock()));
+        assert!(complete.catalog.unwrap().expires_at > clock());
+    }
 }

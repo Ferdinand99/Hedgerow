@@ -174,6 +174,7 @@ impl RootView {
                     row.child(
                         div()
                             .id("nav-update-dot")
+                            .debug_selector(move || format!("nav-update-dot-{id}"))
                             .role(Role::Image)
                             .aria_label(t(locale, "nav.update_ready"))
                             .child(dot(th.brand, 7.0)),
@@ -278,6 +279,7 @@ impl RootView {
             .when_some(badge, |row, count| {
                 row.child(
                     div()
+                        .debug_selector(move || format!("nav-update-count-{count}"))
                         .min_w(px(20.0))
                         .h(px(20.0))
                         .px(px(6.0))
