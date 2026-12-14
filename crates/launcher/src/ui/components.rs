@@ -106,6 +106,7 @@ pub fn compact_button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     kind: ButtonKind,
+    enabled: bool,
     th: &Theme,
 ) -> Stateful<Div> {
     let label: SharedString = label.into();
@@ -133,18 +134,24 @@ pub fn compact_button(
             .bg(th.brand)
             .border_color(th.brand)
             .text_color(th.on_brand)
-            .hover(|s| s.bg(th.link_hover).border_color(th.link_hover)),
+            .when(enabled, |b| {
+                b.hover(|s| s.bg(th.link_hover).border_color(th.link_hover))
+            }),
         ButtonKind::Plain | ButtonKind::Danger => base
             .border_color(th.line_strong())
             .text_color(th.text)
-            .hover(|s| s.bg(th.line)),
+            .when(enabled, |b| b.hover(|s| s.bg(th.line))),
     };
-    styled
-        .focusable()
-        .tab_stop(true)
-        .cursor_pointer()
-        .focus_visible(move |s| s.border_2().border_color(ring))
-        .child(label)
+    if enabled {
+        styled
+            .focusable()
+            .tab_stop(true)
+            .cursor_pointer()
+            .focus_visible(move |s| s.border_2().border_color(ring))
+            .child(label)
+    } else {
+        styled.opacity(0.45).child(label)
+    }
 }
 
 /// A square button with an icon (the "..." of a card, the cross of the download bar).

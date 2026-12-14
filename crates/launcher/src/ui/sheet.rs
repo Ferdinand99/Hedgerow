@@ -21,9 +21,14 @@ impl RootView {
     ) -> Vec<AnyElement> {
         let menu_card = self.menu_card(cx);
         let sheet_open = self.model.read(cx).sheet.is_some();
+        // The release notes are a third stop of the keyboard (they scroll).
+        let sheet_stops = match self.model.read(cx).sheet {
+            Some(Sheet::SelfUpdateNotes { .. }) => 3,
+            _ => 2,
+        };
         // Whatever is on top has the keyboard: a sheet before a menu.
         let want = if sheet_open {
-            Some((OverlayKind::Sheet, 2))
+            Some((OverlayKind::Sheet, sheet_stops))
         } else {
             menu_card
                 .as_ref()
@@ -284,12 +289,22 @@ impl RootView {
                         div().w_full().child(line).into_any_element()
                     }
                 });
+                let ring = th.brand;
+                let notes_stop = handles.get(2).cloned();
                 body = Some(
                     div()
                         .id("sheet-notes")
                         .role(Role::Document)
                         .aria_label(t(locale, "selfupdate.notes_link"))
+                        .when_some(notes_stop, |d, handle| d.track_focus(&handle))
+                        .on_key_down(cx.listener(|this, event, _, cx| this.on_notes_key(event, cx)))
+                        .track_scroll(&self.notes_scroll)
                         .max_h(px(300.0))
+                        .p(px(4.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(gpui::rgba(0x00000000))
+                        .focus_visible(move |s| s.border_color(ring))
                         .overflow_y_scroll()
                         .flex()
                         .flex_col()

@@ -11,9 +11,9 @@ warnings a user sees. The minisign check of the update files holds whether or no
   notarization ticket is stapled to the app. It opens without a warning from Gatekeeper, also offline.
   The release workflow checks this (`codesign`, `spctl`, `stapler validate`) on the finished app, and
   again on the copy that is unpacked from the `.app.tar.gz` the launcher updates itself with. The
-  disk image (`Hedgerow_<version>_universal.dmg`) is code-signed but not notarized; the app inside it is
-  signed, notarized and stapled, and that is what Gatekeeper checks when it is copied out. A release
-  without the Apple secrets is not built unsigned: the `preflight` job stops it.
+  disk image (`Hedgerow_<version>_universal.dmg`) is code-signed, notarized and stapled too, and the app
+  inside it is signed, notarized and stapled. A release without the Apple secrets is not built unsigned:
+  the `preflight` job stops it.
 - **Windows: not signed (yet).** Code signing for Windows is not set up. On the first start, SmartScreen
   shows "Windows protected your PC": choose **More info**, then **Run anyway**. The installer is per
   user and does not ask for administrator rights. Updates through the launcher itself do not
@@ -35,7 +35,7 @@ All six are repository secrets; the workflows only use their names, never their 
 How they are used. **A secret is never in a job that compiles.** The release is in two parts, in the
 release workflow and in the signing check alike:
 
-1. `build-macos` (no secret, no token) compiles the universal program and has `cargo-packager` make the
+1. `build-macos` (no secret, a token that can only read) compiles the universal program and has `cargo-packager` make the
    app around it, **not signed** (`scripts/macos-build-unsigned.sh`). Without a signing identity
    `cargo-packager` signs nothing, which is also how CI builds (`ci.yml`) stay unsigned. The app goes on
    as a tar archive; its hash is an output of the job.
@@ -53,9 +53,15 @@ release workflow and in the signing check alike:
      key file written from `APPLE_API_KEY_CONTENT` into a private temporary folder and deleted when
      the script ends) with `notarytool submit --wait`, and the answer must be `Accepted`; the ticket
      is stapled;
-   - the disk image is made around the notarized app with `hdiutil` and code-signed.
+   - the disk image is made around the notarized app with `hdiutil`, code-signed, notarized and
+     stapled.
    Afterwards, without any secret, `scripts/macos-verify.sh` looks at the result as a Mac would and
    packs `Hedgerow.app.tar.gz` for the launcher's self-update.
+
+The disk image and `Hedgerow.app.tar.gz` leave `macos-sign` as artifacts, with their hashes as outputs
+of the job; the job that attaches them to the draft (`sign`) checks them. The job `macos-sign` has a
+token that can only read. Before the release can be trusted the signing check workflow opens the disk
+image as well (licence texts, link to Applications, `spctl`).
 
 Why two jobs: a step that has a secret is not safe from the steps before it in the same job. A build
 script in one of the dependencies runs when the program is compiled, and could change the tools of the

@@ -26,6 +26,9 @@ const TOAST_FOR: Duration = Duration::from_secs(9);
 const MAX_TOASTS: usize = 3;
 /// How long an answer to "Check for updates" ("up to date") stays before it goes away.
 const SELF_ANSWER_FOR: Duration = Duration::from_secs(8);
+/// How long the window believes in a download that it has shown as begun without hearing the
+/// backend. The backend answers every command, so this only covers a backend that is gone.
+const SELF_GUESS_FOR: Duration = Duration::from_secs(90);
 
 /// A message at the bottom of the window.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,8 +85,8 @@ pub struct LauncherModel {
     pub self_update: SelfUpdateTracker,
     /// The window is to close: the new program has been started.
     pub quit_requested: bool,
-    /// The user has asked for "Update and restart": the new version is started as soon as it is
-    /// in place, unless an app is being installed then.
+    /// The user has asked for "Update and restart": the new version is started when it is in place
+    /// and no app is being installed or removed (it waits for the last one to end).
     restart_when_ready: bool,
     /// The restart is due now (taken by the window, which sends the command).
     restart_due: bool,
@@ -215,13 +218,29 @@ impl LauncherModel {
                 self.restart_when_ready = true;
                 // Shown at once, before the first word from the backend (which has to ask for the
                 // release first).
-                self.set_self_update(
-                    SelfUpdateState::Downloading {
-                        received: 0,
-                        total: None,
-                    },
-                    cx,
-                );
+                let before = self.self_update.clone();
+                let guess = SelfUpdateState::Downloading {
+                    received: 0,
+                    total: None,
+                };
+                self.set_self_update(guess.clone(), cx);
+                // The backend answers every command. If it does not (it is gone), the guess is
+                // taken back after a while and the button is there again.
+                let generation = self.self_generation;
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(SELF_GUESS_FOR).await;
+                    this.update(cx, |this, cx| {
+                        if this.self_generation == generation && *this.self_update.state() == guess
+                        {
+                            this.self_generation += 1;
+                            this.restart_when_ready = false;
+                            this.self_update = before;
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+                })
+                .detach();
             }
             _ => {}
         }
@@ -261,9 +280,15 @@ impl LauncherModel {
                 });
                 self.progress.insert(id, ev);
             }
-            Event::Done { id } => self.finish(&id),
+            Event::Done { id } => {
+                self.finish(&id);
+                self.restart_if_free();
+            }
             Event::SelfUpdate(state) => self.set_self_update(state, cx),
-            Event::Failed { id, err } => self.failed(id, err, cx),
+            Event::Failed { id, err } => {
+                self.failed(id, err, cx);
+                self.restart_if_free();
+            }
             Event::ImageReady { url, path } => self.load_picture(url, path, cx),
         }
         cx.notify();
@@ -274,18 +299,10 @@ impl LauncherModel {
         self.self_generation += 1;
         match &state {
             SelfUpdateState::Relaunching => self.quit_requested = true,
-            SelfUpdateState::Ready => {
-                // "Update and restart" was what the user asked for: the new version is started
-                // now, unless an app is being installed or removed (that is not cut short).
-                if self.restart_when_ready
-                    && self.progress.is_empty()
-                    && self.uninstalling.is_empty()
-                {
-                    self.restart_due = true;
-                }
-                self.restart_when_ready = false;
-            }
-            SelfUpdateState::Downloading { .. } | SelfUpdateState::Installing => {}
+            // The restart that the user asked for is decided by `restart_if_free`, below.
+            SelfUpdateState::Ready
+            | SelfUpdateState::Downloading { .. }
+            | SelfUpdateState::Installing => {}
             _ => self.restart_when_ready = false,
         }
         let brief = matches!(
@@ -293,6 +310,7 @@ impl LauncherModel {
             SelfUpdateState::UpToDate | SelfUpdateState::NotConfigured
         );
         self.self_update.apply(state);
+        self.restart_if_free();
         if brief {
             let generation = self.self_generation;
             cx.spawn(async move |this, cx| {
@@ -306,6 +324,23 @@ impl LauncherModel {
                 .ok();
             })
             .detach();
+        }
+    }
+
+    /// Whether an app is being installed or removed.
+    pub fn apps_busy(&self) -> bool {
+        !self.progress.is_empty() || !self.uninstalling.is_empty()
+    }
+
+    /// The restart that the user asked for is due when the update is in place and no app is being
+    /// installed or removed: an install is never cut short.
+    fn restart_if_free(&mut self) {
+        if self.restart_when_ready
+            && *self.self_update.state() == SelfUpdateState::Ready
+            && !self.apps_busy()
+        {
+            self.restart_when_ready = false;
+            self.restart_due = true;
         }
     }
 

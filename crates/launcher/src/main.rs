@@ -194,9 +194,11 @@ fn start(locale: Locale, backend: BackendHandle, startup_error: Option<OpError>,
     })
     .detach();
     cx.on_action(|_: &actions::Quit, cx| cx.quit());
+    cx.on_action(|_: &actions::Hide, cx| cx.hide());
+    cx.on_action(|_: &actions::HideOthers, cx| cx.hide_other_apps());
     // The menu bar of a Mac has the check for updates; Windows has the settings page only.
     #[cfg(target_os = "macos")]
-    cx.set_menus(actions::app_menus(locale));
+    cx.set_menus(actions::app_menus(locale, true));
 
     let BackendHandle { commands, events } = backend;
     let options = window_options(locale, cx);

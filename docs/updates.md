@@ -19,9 +19,10 @@ says about it is in `crates/ui-model/src/self_update.rs` (tested without a windo
   While the update is downloaded it shows the progress, then "Installing the update…".
 - **Update and restart.** The button downloads and installs the update and, as soon as it is in place,
   starts the new version and closes the window. If an app is being installed or removed at that
-  moment, the restart waits: the pill then says "Hedgerow 1.2.0 is ready" with the button **Restart**,
-  so nothing that is going on is cut short.
-- **Check for updates.** On a Mac it is in the app menu (*Hedgerow*, *Check for updates …*); on both
+  moment, the restart waits for it: the pill says "Hedgerow 1.2.0 is ready", the button **Restart** is
+  dimmed with the line "Wait until the install is done.", and the new version is started when the last
+  install or removal ends. An install of an app is never cut short.
+- **Check for updates.** On a Mac it is in the app menu (*Hedgerow*, *Check for updates…*; it is dimmed while a check or an update is going on); on both
   systems it is a button on the settings page, with the answer next to it. The answer ("Hedgerow is
   up to date.", or "This version of Hedgerow does not check for updates." for a build without a key)
   shows for a few seconds, also in the pill, wherever the user is in the window.
@@ -75,13 +76,13 @@ says about it is in `crates/ui-model/src/self_update.rs` (tested without a windo
      renames (the old bundle is moved aside, the new one is moved in); the old bundle comes back if the
      second fails. A crash between the two leaves no `Hedgerow.app`; installing again restores it.
 5. **Restart.** The update is in place but the old program keeps running until it is restarted: by
-   *Update and restart* as soon as the update is in place, or by *Restart* when an app was being
-   installed at that moment. The launcher then starts the new one with `--relaunched` (Windows: the new
+   *Update and restart* as soon as the update is in place (when the last install or removal of an app has
+   ended), or by *Restart*. The launcher then starts the new one with `--relaunched` (Windows: the new
    `hedgerow.exe`; macOS: `open -n Hedgerow.app --args --relaunched`) and the window closes. The new
    program waits for the instance lock of the old one for up to 15 seconds.
 
 A debug build, and a program with the version `0.0.0` (a build from the repository), has no key and makes no
-checks; a check that is asked for answers "not set up in this build". There is no switch to turn it on.
+checks; a check that is asked for answers "This version of Hedgerow does not check for updates." There is no switch to turn it on.
 
 ### Where the launcher can not update itself
 
@@ -120,20 +121,26 @@ job publishes the draft.
 
 | Job | What it does |
 |---|---|
-| `preflight` | Builds `hedgerow-tool` (no secret in the environment, no build cache) and fails, and builds nothing else, when `HEDGEROW_UPDATE_KEY` or its password is missing, when one of the Apple secrets is missing (macOS is signed and notarized, see [signing.md](signing.md)), when `crates/launcher/keys/update.pub` or `crates/catalog/keys/*.pub` is still a placeholder, or when the tag and any crate that release-please bumps disagree on the version. Then it signs a file of random bytes as the version `0.0.0-keycheck` (below every release, so no launcher could accept it) and checks it against the public key in the launcher, so a key that does not belong to `update.pub` stops the release before anything is built; the file is deleted and never uploaded. The tool is handed on as an artifact, and the jobs that use it check its hash. |
-| `build-windows` | Compiles (no secret; its token can only write to the draft). Builds and packs the NSIS installer (per user) with `cargo-packager`, attaches it to the draft, and makes `Hedgerow_<version>_windows_x86_64.zip` with `scripts/package-launcher.sh`. The zip goes on as an artifact with a file of its hash. |
-| `build-macos` | Compiles (no secret and no token). Builds the universal binary and the app around it with `cargo-packager`, **not signed**, and hands the app on as a tar archive. Its hash is an output of the job. |
-| `macos-sign` | Compiles nothing, has no build cache and no Rust steps, and is the only job with the Apple secrets. Checks the archive against the hash from the output of `build-macos` and looks at it before it is unpacked (`scripts/macos-take-over.sh`), then signs the app, has Apple notarize it, staples the ticket and makes `Hedgerow_<version>_universal.dmg` (`scripts/macos-sign.sh`: only `codesign`, `notarytool`, `stapler` and `hdiutil` run). Without any secret it verifies the result as a Mac would (`scripts/macos-verify.sh`), attaches the disk image to the draft and makes `Hedgerow.app.tar.gz`, the file the launcher updates itself with, which goes on as an artifact with a file of its hash. |
-| `sign` | Compiles nothing and has no build cache. Checks the hash of the tool, that both update files are listed in the sums of their own system, and that the files match them, then (the only job with the update key besides `preflight`) signs the two update files with `hedgerow-tool sign-file` (the signed comment names the file and the version), checks the signatures against the key that is built into the launcher, writes `latest.json` with `scripts/make-latest.mjs` (the changelog of the release becomes `notes`, `scripts/update-notes.mjs`) and attaches the files, the `.sig` files, `latest.json` and `SHA256SUMS` (the hashes of what is attached). |
-| `publish` | Downloads what is on the draft, and checks it: the hashes in `SHA256SUMS`, both installers are there, `scripts/check-latest.mjs` (the four systems, the right addresses, the signed comment of every signature names its file and the version, every signature is the one of its `.sig` file, every file and `.sig` is an asset), and `hedgerow-tool verify-file --launcher-embedded` on both update files. Only then is the draft published. |
+| `preflight` | Compiles (builds `hedgerow-tool`, no secret, no build cache). It is only told whether each secret is set (`true` or `false`), never the value, and fails, building nothing else, when `HEDGEROW_UPDATE_KEY` or its password is missing, when one of the Apple secrets is missing (macOS is signed and notarized, see [signing.md](signing.md)), when `crates/launcher/keys/update.pub` or `crates/catalog/keys/*.pub` is still a placeholder, or when the tag and any crate that release-please bumps disagree on the version. The tool is handed on as an artifact, and its hash is an output of the job. |
+| `keycheck` | Compiles nothing. Checks the tool against the hash from `preflight`, then signs a file of random bytes as the version `0.0.0-keycheck` (below every release, so no launcher could accept it) and checks it against the public key in the launcher, so a key that does not belong to `update.pub` stops the release before anything is built; the file is deleted and never uploaded. Both builds wait for it. |
+| `build-windows` | Compiles (no secret, token with read access only). Builds and packs the NSIS installer (per user) with `cargo-packager`, and makes `Hedgerow_<version>_windows_x86_64.zip` with `scripts/package-launcher.sh`. The installer and the zip go on as artifacts; their hashes are outputs of the job. |
+| `build-macos` | Compiles (no secret, token with read access only). Builds the universal binary and the app around it with `cargo-packager`, **not signed**, and hands the app on as a tar archive. Its hash is an output of the job. |
+| `macos-sign` | Compiles nothing, has no build cache and no Rust steps, token with read access only, and is the only job with the Apple secrets. Checks the archive against the hash from the output of `build-macos` and looks at it before it is unpacked (`scripts/macos-take-over.sh`), then signs the app, has Apple notarize it, staples the ticket, and makes `Hedgerow_<version>_universal.dmg`, which is signed, notarized and stapled too (`scripts/macos-sign.sh`: only `codesign`, `notarytool`, `stapler` and `hdiutil` run). Without any secret it verifies the result as a Mac would (`scripts/macos-verify.sh`) and makes `Hedgerow.app.tar.gz`, the file the launcher updates itself with. The disk image and the file go on as artifacts; their hashes are outputs of the job. |
+| `sign` | Compiles nothing and has no build cache. The only job with the token that writes to the draft, besides `publish` and `release-please`. Checks the hash of the tool, and the hashes of the two installers and the two update files against the outputs of the jobs that made them (and that both update files are listed in the sums that came with them), then signs the two update files with `hedgerow-tool sign-file` (the update key is only in that step; the signed comment names the file and the version), checks the signatures against the key that is built into the launcher, writes `latest.json` with `scripts/make-latest.mjs` (the changelog of the release becomes `notes`, as plain text: `scripts/update-notes.mjs`) and attaches the installers, the update files, the `.sig` files, `latest.json` and `SHA256SUMS` (the hashes of everything that is attached, the installers included). |
+| `publish` | Downloads what is on the draft, and checks it: the hashes in `SHA256SUMS` (installers included), both installers are there and are in the sums, `scripts/check-latest.mjs` (the four systems, the right addresses, the signed comment of every signature names its file and the version, every signature is the one of its `.sig` file, every file and `.sig` is an asset), and `hedgerow-tool verify-file --launcher-embedded` on both update files. Only then is the draft published. |
 
-Compiling is only done in `build-windows` and `build-macos`, which have no secret; the two jobs that
-have one (`macos-sign` with the Apple secrets, `sign` with the update key) compile nothing. What they
-take over from the jobs that compile is data: the tool and the update files travel with a hash (the
-tool's from the output of `preflight`, the macOS app's from the output of `build-macos`), the
-archive of the app is looked at before it is unpacked, and every signature is checked again against the
-key in the launcher. The hashes in the artifact itself (`SHA256SUMS-*`) catch a file that was damaged or
-mixed up on its way, not a job that was taken over, which is why no secret is in a job that compiles.
+**Who has what.** The jobs that compile (`preflight`, `build-windows`, `build-macos`) have no secret and
+a token that can only read, so a build script of a dependency has nothing to take. The jobs that have a
+secret compile nothing: `keycheck` and `sign` have the update key and run only the tool that `preflight`
+built (after checking its hash), `macos-sign` has the Apple secrets and runs only the tools of macOS and
+the scripts of this repository. The token that writes to the draft is in `release-please`, `sign` and
+`publish`. What a job takes over from a job that compiled is data: its hash comes as an output of the job
+that made it (not from the artifact itself, which any later step of the run could replace), and what is
+signed or published is looked at again. The hashes in the artifacts (`SHA256SUMS-*`) only list what
+each artifact holds and catch a file that was mixed up. One thing is left: `hedgerow-tool` runs in
+`keycheck` and `sign` with the update key in its environment, so the crates that are linked into it can
+see the key. That is much less than every build script and procedural macro of the build graph, and is
+why the dependencies of the tool should stay few (`scripts/check-dependencies.sh`).
 
 `latest.json` has the format of the apps (and of the Tauri updater):
 

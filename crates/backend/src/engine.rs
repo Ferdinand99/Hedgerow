@@ -29,7 +29,7 @@ use crate::errors::{OpError, OpErrorKind};
 use crate::fsutil::{clear_dir, ensure_private_dir};
 use crate::images::ImageCache;
 use crate::instance::InstanceLock;
-use crate::self_update::SelfUpdate;
+use crate::self_update::{SelfUpdate, SelfWork};
 use crate::state::{build_state, CatalogSource, Inputs, LauncherState};
 use crate::{Command, Event, HEDGEROW_ILLUSTRATION_URL};
 
@@ -619,15 +619,12 @@ impl Ctx {
                     }
                 });
             }
+            // In line, in the order they came: see `Ctx::self_update_worker`.
             Command::CheckSelfUpdate { manual } => {
-                tokio::spawn(async move { ctx.check_self_update(manual).await });
+                ctx.queue_self_work(SelfWork::Check { manual });
             }
-            Command::InstallSelfUpdate => {
-                tokio::spawn(async move { ctx.install_self_update().await });
-            }
-            Command::Relaunch => {
-                tokio::spawn(async move { ctx.relaunch_self().await });
-            }
+            Command::InstallSelfUpdate => ctx.queue_self_work(SelfWork::Install),
+            Command::Relaunch => ctx.queue_self_work(SelfWork::Relaunch),
             Command::Cancel(id) => {
                 if let Some(cancel) = self.lock_busy().cancels.get(&id) {
                     let _ = cancel.send(true);
@@ -696,6 +693,10 @@ pub(crate) async fn run(deps: AppDeps, commands: Receiver<Command>, events: Send
     {
         let ctx = ctx.clone();
         tokio::spawn(async move { ctx.refresh().await });
+    }
+    {
+        let ctx = ctx.clone();
+        tokio::spawn(async move { ctx.self_update_worker().await });
     }
     {
         let ctx = ctx.clone();

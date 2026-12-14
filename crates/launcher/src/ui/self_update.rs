@@ -2,7 +2,7 @@
 //! and what its buttons do. What it says and which buttons it has is decided in
 //! `hedgerow_ui_model::self_update`; this file draws it and sends the commands.
 
-use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, Role};
+use gpui::{div, point, prelude::*, px, AnyElement, Context, FontWeight, KeyDownEvent, Role};
 use hedgerow_backend::Command;
 use hedgerow_ui_model::{
     self_update_model, t, SelfAction, SelfProgress, SelfTone, SelfUpdateModel,
@@ -17,7 +17,12 @@ impl RootView {
     /// What the pill says now, or `None` when there is nothing to say (read by the tests).
     pub(crate) fn self_update_view(&self, cx: &gpui::App) -> Option<SelfUpdateModel> {
         let model = self.model.read(cx);
-        self_update_model(&model.self_update, self.locale, cfg!(target_os = "macos"))
+        self_update_model(
+            &model.self_update,
+            self.locale,
+            cfg!(target_os = "macos"),
+            model.apps_busy(),
+        )
     }
 
     // ---- what the buttons do ------------------------------------------------------------
@@ -42,7 +47,9 @@ impl RootView {
 
     /// "Restart": starts the new version; the window closes when the backend says it has started.
     pub fn on_self_restart(&mut self, cx: &mut Context<Self>) {
-        if !self.model.read(cx).self_update.can_restart() {
+        let model = self.model.read(cx);
+        // Not while an app is being installed or removed: that is never cut short.
+        if !model.self_update.can_restart() || model.apps_busy() {
             return;
         }
         self.send(Command::Relaunch, cx);
@@ -59,6 +66,8 @@ impl RootView {
         let Some(offer) = self.model.read(cx).self_update.offer().cloned() else {
             return;
         };
+        self.notes_scroll
+            .set_offset(gpui::point(gpui::px(0.0), gpui::px(0.0)));
         self.model.update(cx, |model, cx| {
             model.sheet = Some(Sheet::SelfUpdateNotes {
                 version: offer.version.to_string(),
@@ -66,6 +75,25 @@ impl RootView {
             });
             cx.notify();
         });
+    }
+
+    /// Scrolls the release notes with the keyboard (the notes are a tab stop of the sheet).
+    pub(crate) fn on_notes_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let scroll = &self.notes_scroll;
+        let max = f32::from(scroll.max_offset().y).abs();
+        let now = f32::from(scroll.offset().y);
+        let target = match event.keystroke.key.as_str() {
+            "down" => now - 40.0,
+            "up" => now + 40.0,
+            "pagedown" => now - 240.0,
+            "pageup" => now + 240.0,
+            "home" => 0.0,
+            "end" => -max,
+            _ => return,
+        };
+        scroll.set_offset(point(scroll.offset().x, px(target.clamp(-max, 0.0))));
+        cx.stop_propagation();
+        cx.notify();
     }
 
     /// Closes the sheet when it is the release notes (the update has been asked for).
@@ -174,6 +202,16 @@ impl RootView {
             ));
         }
 
+        if let Some(hint) = view.hint.clone() {
+            pill = pill.child(
+                div()
+                    .text_size(px(12.0))
+                    .line_height(px(16.0))
+                    .text_color(th.text_secondary)
+                    .child(hint),
+            );
+        }
+
         if view.notes {
             // In a row of its own, so that the link is only as wide as its text.
             pill = pill.child(
@@ -206,14 +244,17 @@ impl RootView {
                 SelfAction::Restart => ("self-update-restart", ButtonKind::Primary),
             };
             let action = button.action;
-            pill = pill.child(
-                compact_button(id, button.label, kind, &th).on_click(cx.listener(
-                    move |this, _, _, cx| match action {
+            let pressed = compact_button(id, button.label, kind, button.enabled, &th);
+            pill = pill.child(if button.enabled {
+                pressed
+                    .on_click(cx.listener(move |this, _, _, cx| match action {
                         SelfAction::Install => this.on_self_install(cx),
                         SelfAction::Restart => this.on_self_restart(cx),
-                    },
-                )),
-            );
+                    }))
+                    .into_any_element()
+            } else {
+                pressed.into_any_element()
+            });
         }
         Some(pill.into_any_element())
     }

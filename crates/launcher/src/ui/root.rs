@@ -9,14 +9,14 @@ use std::time::Duration;
 
 use gpui::{
     div, point, prelude::*, px, Context, Entity, FocusHandle, FontWeight, KeyDownEvent, Pixels,
-    Point, Subscription, Window,
+    Point, ScrollHandle, Subscription, Window,
 };
 use hedgerow_backend::{BackendHandle, Command, OpError};
 use hedgerow_catalog::AppId;
 use hedgerow_ui_model::{banner_model, card_model, library, startup_banner, Locale, PrimaryAction};
 
 use crate::actions::{
-    CheckForUpdates, CloseOverlay, FocusNext, FocusPrev, FocusSearch, Quit, RefreshCatalog,
+    About, CheckForUpdates, CloseOverlay, FocusNext, FocusPrev, FocusSearch, Quit, RefreshCatalog,
     ROOT_CONTEXT,
 };
 use crate::assets::FONT_FAMILY;
@@ -101,6 +101,10 @@ pub struct RootView {
     pub(crate) overlay: Option<Overlay>,
     /// The program has been told to end, because the new version has been started.
     pub(crate) quit_sent: bool,
+    /// The release notes, which scroll (also with the keyboard).
+    pub(crate) notes_scroll: ScrollHandle,
+    /// Whether the menu bar shows the check for updates as dimmed (a check or an update is going on).
+    menu_busy: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -129,6 +133,12 @@ impl RootView {
             if quit && !this.quit_sent {
                 this.quit_sent = true;
                 cx.quit();
+            }
+            let busy = model.read(cx).self_update.is_busy();
+            if busy != this.menu_busy {
+                this.menu_busy = busy;
+                #[cfg(target_os = "macos")]
+                cx.set_menus(crate::actions::app_menus(this.locale, !busy));
             }
             cx.notify();
         });
@@ -163,6 +173,8 @@ impl RootView {
             news_focus,
             overlay: None,
             quit_sent: false,
+            notes_scroll: ScrollHandle::new(),
+            menu_busy: false,
             _subscriptions: vec![appearance, observed, activation],
         };
         view.start_carousel(cx);
@@ -470,6 +482,7 @@ impl Render for RootView {
             .on_action(
                 cx.listener(|this, _: &CheckForUpdates, _, cx| this.on_check_for_updates(cx)),
             )
+            .on_action(cx.listener(|this, _: &About, _, cx| this.go(Page::Settings, cx)))
             .on_action(
                 cx.listener(|this, _: &FocusNext, window, cx| this.cycle_focus(true, window, cx)),
             )

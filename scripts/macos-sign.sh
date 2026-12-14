@@ -14,7 +14,7 @@
 #   APPLE_API_ISSUER, APPLE_API_KEY, APPLE_API_KEY_CONTENT   the App Store Connect API key
 #
 # Writes <out folder>/Hedgerow.app (signed, hardened runtime, notarized, stapled) and
-# <out folder>/Hedgerow_<version>_universal.dmg (code-signed; the app in it is the notarized one).
+# <out folder>/Hedgerow_<version>_universal.dmg (code-signed, notarized and stapled too).
 # The certificate lives in a keychain made for this run, and the key file in a folder of its own;
 # both are deleted when the script ends, however it ends. Nothing here prints a secret.
 set -euo pipefail
@@ -56,10 +56,11 @@ rm -f "$work/certificate.p12"
 # Lets codesign use the key without asking (there is nobody to ask).
 security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" >/dev/null
 # The keychain is searched first, with the others after it (the chain of the certificate is built
-# from all of them). It is taken out again when the script ends (the runner is thrown away anyway).
+# from all of them). `cleanup` deletes the keychain when the script ends; the runner is thrown away
+# anyway, so the list is not restored.
 # shellcheck disable=SC2046
 security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
-# Only the counts are printed, never the name of the certificate.
+# Only the count is printed, never the name of the certificate.
 echo "Identities in the keychain: $(security find-identity -p codesigning "$keychain" | tail -1)"
 
 sign() {
@@ -82,30 +83,36 @@ sign --options runtime "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
 
 # ---- notarize and staple --------------------------------------------------------------------------
-zip="$work/Hedgerow.zip"
-ditto -c -k --sequesterRsrc --keepParent "$app" "$zip"
 key_file="$work/AuthKey.p8"
 printf '%s' "$APPLE_API_KEY_CONTENT" > "$key_file"
+
+# Has Apple notarize a file (the app as a zip, or the disk image) and waits for the answer.
 # `notarytool submit --wait` can say "Invalid" with a zero status, and can fail after the submission
 # was made, so the answer is read in both cases.
-set +e
-xcrun notarytool submit "$zip" --key "$key_file" --key-id "$APPLE_API_KEY" \
-  --issuer "$APPLE_API_ISSUER" --wait --timeout 40m --output-format json > "$work/notary.json"
-notary_code=$?
-set -e
-status="$(plutil -extract status raw -o - "$work/notary.json" 2>/dev/null || true)"
-submission="$(plutil -extract id raw -o - "$work/notary.json" 2>/dev/null || true)"
-echo "Notarization ${submission:-?}: ${status:-no answer} (exit status $notary_code)"
-if [ "$status" != "Accepted" ] || [ "$notary_code" -ne 0 ]; then
-  if [ -n "$submission" ]; then
-    xcrun notarytool log "$submission" --key "$key_file" --key-id "$APPLE_API_KEY" \
-      --issuer "$APPLE_API_ISSUER" || true
-  else
-    cat "$work/notary.json" 2>/dev/null || true
+notarize() {
+  local file="$1" status submission notary_code
+  set +e
+  xcrun notarytool submit "$file" --key "$key_file" --key-id "$APPLE_API_KEY" \
+    --issuer "$APPLE_API_ISSUER" --wait --timeout 40m --output-format json > "$work/notary.json"
+  notary_code=$?
+  set -e
+  status="$(plutil -extract status raw -o - "$work/notary.json" 2>/dev/null || true)"
+  submission="$(plutil -extract id raw -o - "$work/notary.json" 2>/dev/null || true)"
+  echo "Notarization ${submission:-?}: ${status:-no answer} (exit status $notary_code)"
+  if [ "$status" != "Accepted" ] || [ "$notary_code" -ne 0 ]; then
+    if [ -n "$submission" ]; then
+      xcrun notarytool log "$submission" --key "$key_file" --key-id "$APPLE_API_KEY" \
+        --issuer "$APPLE_API_ISSUER" || true
+    else
+      cat "$work/notary.json" 2>/dev/null || true
+    fi
+    die "Apple did not accept $(basename "$file") (${status:-no answer})"
   fi
-  die "Apple did not accept the app (${status:-no answer})"
-fi
-rm -f "$key_file"
+}
+
+zip="$work/Hedgerow.zip"
+ditto -c -k --sequesterRsrc --keepParent "$app" "$zip"
+notarize "$zip"
 xcrun stapler staple "$app"
 xcrun stapler validate "$app"
 
@@ -125,4 +132,10 @@ for attempt in 1 2 3; do
   sleep $((attempt * 5))
 done
 sign "$dmg"
-echo "Signed and notarized $app, and made $dmg"
+# The disk image is notarized and stapled too, so that Gatekeeper accepts it as it is (the app in it
+# is the notarized one).
+notarize "$dmg"
+xcrun stapler staple "$dmg"
+xcrun stapler validate "$dmg"
+rm -f "$key_file"
+echo "Signed and notarized $app and $dmg"

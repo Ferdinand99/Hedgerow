@@ -171,6 +171,9 @@ pub enum SelfAction {
 pub struct SelfButton {
     pub label: String,
     pub action: SelfAction,
+    /// A button that is not enabled is drawn dim and does nothing (the restart while an app is
+    /// being installed or removed).
+    pub enabled: bool,
 }
 
 /// The progress line of the pill.
@@ -188,6 +191,8 @@ pub struct SelfUpdateModel {
     pub text: String,
     pub progress: Option<SelfProgress>,
     pub button: Option<SelfButton>,
+    /// A line under the text, for what the button waits for.
+    pub hint: Option<String>,
     /// The release notes can be opened (there are some to read).
     pub notes: bool,
     /// The failure can be closed.
@@ -213,23 +218,33 @@ pub fn error_key(kind: OpErrorKind, on_mac: bool) -> &'static str {
 }
 
 /// What the pill says, or `None` when there is nothing to say. `on_mac` picks the text for a
-/// program that can not replace itself where it is.
+/// program that can not replace itself where it is. `apps_busy` is true while an app is being
+/// installed or removed: the restart is not offered then, so that nothing is cut short.
 pub fn self_update_model(
     tracker: &SelfUpdateTracker,
     locale: Locale,
     on_mac: bool,
+    apps_busy: bool,
 ) -> Option<SelfUpdateModel> {
     let version = tracker.offer().map(|o| o.version.to_string());
     let has_notes = tracker.offer().is_some_and(|o| !o.notes.trim().is_empty());
     let button = |key: &str, action| SelfButton {
         label: t(locale, key).to_string(),
         action,
+        enabled: action != SelfAction::Restart || !apps_busy,
+    };
+    let wait_hint = |button: &Option<SelfButton>| {
+        button
+            .as_ref()
+            .filter(|b| !b.enabled)
+            .map(|_| t(locale, "selfupdate.wait_for_apps").to_string())
     };
     let quiet = |key: &str| SelfUpdateModel {
         tone: SelfTone::Quiet,
         text: t(locale, key).to_string(),
         progress: None,
         button: None,
+        hint: None,
         notes: false,
         can_dismiss: false,
     };
@@ -247,6 +262,7 @@ pub fn self_update_model(
             ),
             progress: None,
             button: Some(button("selfupdate.install", SelfAction::Install)),
+            hint: None,
             notes: has_notes,
             can_dismiss: false,
         },
@@ -265,6 +281,7 @@ pub fn self_update_model(
                 text,
                 progress: Some(fraction.map_or(SelfProgress::Unknown, SelfProgress::Known)),
                 button: None,
+                hint: None,
                 notes: false,
                 can_dismiss: false,
             }
@@ -274,25 +291,31 @@ pub fn self_update_model(
             text: t(locale, "selfupdate.installing").to_string(),
             progress: Some(SelfProgress::Unknown),
             button: None,
+            hint: None,
             notes: false,
             can_dismiss: false,
         },
-        SelfUpdateState::Ready => SelfUpdateModel {
-            tone: SelfTone::Ready,
-            text: match &version {
-                Some(v) => tf(locale, "selfupdate.ready", &[("version", v)]),
-                None => t(locale, "selfupdate.ready_plain").to_string(),
-            },
-            progress: None,
-            button: Some(button("selfupdate.restart", SelfAction::Restart)),
-            notes: has_notes,
-            can_dismiss: false,
-        },
+        SelfUpdateState::Ready => {
+            let restart = Some(button("selfupdate.restart", SelfAction::Restart));
+            SelfUpdateModel {
+                tone: SelfTone::Ready,
+                text: match &version {
+                    Some(v) => tf(locale, "selfupdate.ready", &[("version", v)]),
+                    None => t(locale, "selfupdate.ready_plain").to_string(),
+                },
+                progress: None,
+                hint: wait_hint(&restart),
+                button: restart,
+                notes: has_notes,
+                can_dismiss: false,
+            }
+        }
         SelfUpdateState::Relaunching => SelfUpdateModel {
             tone: SelfTone::Busy,
             text: t(locale, "selfupdate.relaunching").to_string(),
             progress: Some(SelfProgress::Unknown),
             button: None,
+            hint: None,
             notes: false,
             can_dismiss: false,
         },
@@ -308,6 +331,7 @@ pub fn self_update_model(
                 tone: SelfTone::Problem,
                 text: t(locale, error_key(*kind, on_mac)).to_string(),
                 progress: None,
+                hint: wait_hint(&button),
                 button,
                 notes: false,
                 can_dismiss: true,
@@ -320,7 +344,7 @@ pub fn self_update_model(
 /// The line of the settings page: what the pill says, or a sentence about the checks that the
 /// program makes on its own when there is nothing to say.
 pub fn settings_status(tracker: &SelfUpdateTracker, locale: Locale, on_mac: bool) -> String {
-    match self_update_model(tracker, locale, on_mac) {
+    match self_update_model(tracker, locale, on_mac, false) {
         Some(model) => model.text,
         None => t(locale, "selfupdate.settings_idle").to_string(),
     }
@@ -372,12 +396,12 @@ mod tests {
     }
 
     fn model(tracker: &SelfUpdateTracker) -> SelfUpdateModel {
-        self_update_model(tracker, Locale::En, false).unwrap()
+        self_update_model(tracker, Locale::En, false, false).unwrap()
     }
 
     #[test]
     fn nothing_is_said_while_nothing_is_on_offer() {
-        assert!(self_update_model(&SelfUpdateTracker::new(), Locale::En, false).is_none());
+        assert!(self_update_model(&SelfUpdateTracker::new(), Locale::En, false, false).is_none());
     }
 
     #[test]
@@ -390,7 +414,7 @@ mod tests {
         assert_eq!(button.action, SelfAction::Install);
         assert_eq!(button.label, "Update and restart");
         assert!(m.notes);
-        let nb = self_update_model(&t, Locale::Nb, false).unwrap();
+        let nb = self_update_model(&t, Locale::Nb, false, false).unwrap();
         assert_eq!(nb.text, "Ny versjon av Hedgerow – 0.2.0");
         assert_eq!(nb.button.unwrap().label, "Oppdater og start på nytt");
     }
@@ -412,7 +436,7 @@ mod tests {
         ]);
         let m = model(&t);
         assert_eq!(m.tone, SelfTone::Busy);
-        assert_eq!(m.text, "Downloading the update · 25 %");
+        assert_eq!(m.text, "Downloading the update\u{a0}· 25\u{a0}%");
         assert_eq!(m.progress, Some(SelfProgress::Known(0.25)));
         assert!(m.button.is_none());
         // The end is not known yet: the line slides and the text has no number.
@@ -444,7 +468,7 @@ mod tests {
         assert_eq!(m.tone, SelfTone::Ready);
         assert_eq!(m.text, "Hedgerow 0.2.0 is ready");
         assert_eq!(m.button.unwrap().action, SelfAction::Restart);
-        let nb = self_update_model(&t, Locale::Nb, false).unwrap();
+        let nb = self_update_model(&t, Locale::Nb, false, false).unwrap();
         assert_eq!(nb.button.unwrap().label, "Start på nytt");
     }
 
@@ -497,17 +521,17 @@ mod tests {
             available("0.2.0", ""),
             SelfUpdateState::Failed(OpErrorKind::NotWritable),
         ]);
-        let mac = self_update_model(&t, Locale::En, true).unwrap();
+        let mac = self_update_model(&t, Locale::En, true, false).unwrap();
         assert_eq!(
             mac.text,
             "Move Hedgerow to the Applications folder and start it again."
         );
         assert!(mac.button.is_none());
         assert!(mac.can_dismiss);
-        let nb = self_update_model(&t, Locale::Nb, true).unwrap();
+        let nb = self_update_model(&t, Locale::Nb, true, false).unwrap();
         assert_eq!(nb.text, "Flytt Hedgerow til Programmer og start på nytt.");
         // Elsewhere there is no Applications folder to speak of.
-        let other = self_update_model(&t, Locale::En, false).unwrap();
+        let other = self_update_model(&t, Locale::En, false, false).unwrap();
         assert!(!other.text.contains("Applications"), "{}", other.text);
     }
 
@@ -536,7 +560,7 @@ mod tests {
         assert!(m.text.contains("signature"), "{}", m.text);
         t.dismiss();
         assert_eq!(*t.state(), SelfUpdateState::Idle);
-        assert!(self_update_model(&t, Locale::En, false).is_none());
+        assert!(self_update_model(&t, Locale::En, false, false).is_none());
     }
 
     #[test]
@@ -549,6 +573,26 @@ mod tests {
             SelfUpdateState::UpToDate,
         ]);
         assert!(t.offer().is_none());
+    }
+
+    #[test]
+    fn the_restart_waits_while_an_app_is_being_installed() {
+        let t = tracker(&[available("0.2.0", ""), SelfUpdateState::Ready]);
+        let busy = self_update_model(&t, Locale::En, false, true).unwrap();
+        let button = busy.button.unwrap();
+        assert_eq!(button.action, SelfAction::Restart);
+        assert!(!button.enabled);
+        assert_eq!(
+            busy.hint.as_deref(),
+            Some("Wait until the install is done.")
+        );
+        let free = model(&t);
+        assert!(free.button.unwrap().enabled);
+        assert!(free.hint.is_none());
+        // The update itself can be asked for any time: only the restart is held back.
+        let t = tracker(&[available("0.2.0", "")]);
+        let offered = self_update_model(&t, Locale::En, false, true).unwrap();
+        assert!(offered.button.unwrap().enabled);
     }
 
     #[test]

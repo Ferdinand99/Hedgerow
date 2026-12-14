@@ -880,7 +880,7 @@ fn a_download_fills_the_line_and_ends_in_a_restart_that_is_started_by_itself(
         total: Some(100),
     }));
     let view = h.root(|v, cx| v.self_update_view(cx)).unwrap();
-    assert_eq!(view.text, "Downloading the update · 50 %");
+    assert_eq!(view.text, "Downloading the update\u{a0}· 50\u{a0}%");
     h.draw();
     h.push(self_update(SelfUpdateState::Installing));
     h.draw();
@@ -894,7 +894,7 @@ fn a_download_fills_the_line_and_ends_in_a_restart_that_is_started_by_itself(
 }
 
 #[gpui::test]
-fn an_update_that_is_ready_waits_for_the_user_when_an_app_is_being_installed(
+fn an_update_that_is_ready_waits_for_the_install_of_an_app_and_then_restarts(
     cx: &mut TestAppContext,
 ) {
     let mut h = Harness::new(cx, Locale::En);
@@ -904,15 +904,98 @@ fn an_update_that_is_ready_waits_for_the_user_when_an_app_is_being_installed(
     h.root(|v, cx| v.on_self_install(cx));
     h.sent();
     h.push(self_update(SelfUpdateState::Ready));
-    // The install of the app is not cut short: the button is there instead.
+    // The install of the app is not cut short: the restart is held back, in the pill too.
     assert!(h.sent().is_empty());
     let view = h.root(|v, cx| v.self_update_view(cx)).unwrap();
     assert_eq!(view.tone, SelfTone::Ready);
-    assert_eq!(view.button.unwrap().action, SelfAction::Restart);
+    let button = view.button.unwrap();
+    assert_eq!(button.action, SelfAction::Restart);
+    assert!(!button.enabled);
+    assert_eq!(
+        view.hint.as_deref(),
+        Some("Wait until the install is done.")
+    );
     h.draw();
+    // Pressing it does nothing while the app is being installed.
+    h.root(|v, cx| v.on_self_restart(cx));
+    assert!(h.sent().is_empty());
+    assert!(!h.root(|v, _| v.quit_sent));
+    // When the install ends the restart that was asked for is made.
+    h.push(Event::Done {
+        id: id("nimble-newt"),
+    });
+    assert_eq!(h.sent(), [Command::Relaunch]);
+}
+
+#[gpui::test]
+fn an_install_that_fails_also_lets_the_waiting_restart_go(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.push(offered("1.2.0", ""));
+    h.root(|v, cx| v.on_primary(&id("nimble-newt"), cx));
+    h.root(|v, cx| v.on_self_install(cx));
+    h.push(self_update(SelfUpdateState::Ready));
+    h.sent();
+    h.push(Event::Failed {
+        id: Some(id("nimble-newt")),
+        err: OpError::new(OpErrorKind::Offline, "x"),
+    });
+    assert_eq!(h.sent(), [Command::Relaunch]);
+}
+
+#[gpui::test]
+fn the_restart_button_works_when_no_app_is_busy_and_the_restart_was_not_asked_for_by_itself(
+    cx: &mut TestAppContext,
+) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    // Ready without the user having asked in this window (a failed start, then dismissed).
+    h.push(self_update(SelfUpdateState::Ready));
+    assert!(h.sent().is_empty());
+    let view = h.root(|v, cx| v.self_update_view(cx)).unwrap();
+    assert!(view.button.unwrap().enabled);
     h.root(|v, cx| v.on_self_restart(cx));
     assert_eq!(h.sent(), [Command::Relaunch]);
-    assert!(!h.root(|v, _| v.quit_sent));
+}
+
+#[gpui::test]
+fn a_download_that_is_only_a_guess_is_taken_back_when_the_backend_says_nothing(
+    cx: &mut TestAppContext,
+) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.push(offered("1.2.0", ""));
+    h.root(|v, cx| v.on_self_install(cx));
+    assert_eq!(
+        h.root(|v, cx| v.self_update_view(cx)).unwrap().tone,
+        SelfTone::Busy
+    );
+    h.cx.executor()
+        .advance_clock(std::time::Duration::from_secs(100));
+    h.cx.run_until_parked();
+    let view = h.root(|v, cx| v.self_update_view(cx)).unwrap();
+    assert_eq!(view.tone, SelfTone::Offer);
+    assert!(view.button.unwrap().enabled);
+    // And the check for updates is not stuck either.
+    h.sent();
+    h.root(|v, cx| v.on_check_for_updates(cx));
+    assert_eq!(h.sent(), [Command::CheckSelfUpdate { manual: true }]);
+}
+
+#[gpui::test]
+fn a_download_that_the_backend_answers_is_not_taken_back(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.push(offered("1.2.0", ""));
+    h.root(|v, cx| v.on_self_install(cx));
+    h.push(self_update(SelfUpdateState::Installing));
+    h.cx.executor()
+        .advance_clock(std::time::Duration::from_secs(100));
+    h.cx.run_until_parked();
+    assert_eq!(
+        h.root(|v, cx| v.self_update_view(cx)).unwrap().text,
+        "Installing the update…"
+    );
 }
 
 #[gpui::test]
@@ -1048,6 +1131,14 @@ fn the_release_notes_open_in_a_sheet_and_the_button_there_updates(cx: &mut TestA
     assert_eq!(focused_overlay_button(&mut h), Some(0));
     h.cx.simulate_keystrokes("tab");
     assert_eq!(focused_overlay_button(&mut h), Some(1));
+    // The notes themselves are the third stop, so that they can be scrolled with the keys.
+    h.cx.simulate_keystrokes("tab");
+    assert_eq!(focused_overlay_button(&mut h), Some(2));
+    h.cx.simulate_keystrokes("tab");
+    assert_eq!(focused_overlay_button(&mut h), Some(0));
+    h.cx.simulate_keystrokes("shift-tab");
+    h.cx.simulate_keystrokes("shift-tab");
+    assert_eq!(focused_overlay_button(&mut h), Some(1));
     // The button of the sheet closes it and asks for the update.
     h.root(|v, cx| v.on_self_install(cx));
     h.model.read_with(h.cx, |m, _| assert!(m.sheet.is_none()));
@@ -1097,4 +1188,30 @@ fn the_settings_page_draws_every_state_of_the_update_in_both_languages(cx: &mut 
         h.root(|v, cx| v.on_show_self_notes(cx));
         h.draw();
     }
+}
+
+#[gpui::test]
+fn long_release_notes_scroll_with_the_keyboard(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    let long: String = (0..60)
+        .map(|n| format!("- Change number {n} of this release\n"))
+        .collect();
+    h.push(offered("1.2.0", &long));
+    h.root(|v, cx| v.on_show_self_notes(cx));
+    h.draw();
+    h.cx.run_until_parked();
+    h.draw();
+    h.cx.simulate_keystrokes("tab tab");
+    assert_eq!(focused_overlay_button(&mut h), Some(2));
+    assert_eq!(h.root(|v, _| v.notes_scroll.offset().y), gpui::px(0.0));
+    h.cx.simulate_keystrokes("down");
+    h.draw();
+    let after_down = h.root(|v, _| v.notes_scroll.offset().y);
+    assert!(after_down < gpui::px(0.0), "{after_down:?}");
+    h.cx.simulate_keystrokes("end");
+    let at_end = h.root(|v, _| v.notes_scroll.offset().y);
+    assert!(at_end < after_down, "{at_end:?}");
+    h.cx.simulate_keystrokes("home");
+    assert_eq!(h.root(|v, _| v.notes_scroll.offset().y), gpui::px(0.0));
 }
