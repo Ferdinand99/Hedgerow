@@ -29,6 +29,12 @@ Move Hedgerow to the Applications folder before you start it for the first time,
 
 How the signing works, and what is checked, is in [docs/signing.md](docs/signing.md); how the launcher updates itself is in [docs/updates.md](docs/updates.md).
 
+## Updating apps
+
+Open **Updates**, choose **Check now**, and review the offered versions. Choose **Update** for one app or **Update all** to install the listed updates one at a time. Hedgerow checks each app again before installing its approved version. If the version offered has changed, review the new offer before updating.
+
+The Updates page shows the result for each app. **Stop after this app** lets the current operation finish and leaves the waiting apps for later. If an app is open, close it yourself and choose **Try remaining updates again**. Other eligible updates can continue after an app-specific failure. A catalog, signature, or disk-space failure stops the sequence so you can resolve the problem before retrying. Closing Hedgerow clears the sequence. Restarting Hedgerow for its own update is a separate action.
+
 ## Privacy
 
 Hedgerow has no telemetry and no account. It makes network requests only to `hedgerow.tools` (the catalog and its signature, icons, screenshots and drawings) and to GitHub (the releases of the apps and of Hedgerow itself), over HTTPS.
