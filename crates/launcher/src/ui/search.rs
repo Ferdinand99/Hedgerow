@@ -129,13 +129,19 @@ impl RootView {
     ) {
         window.focus(&self.search_focus, cx);
         if let Some(index) = self.hit(event.position.x) {
-            self.selecting = true;
             self.query.move_to(index, event.modifiers.shift);
             if event.click_count == 2 {
                 self.query.select_word();
             } else if event.click_count > 2 {
                 self.query.select(0..self.query.text().len());
             }
+            // Preserve the whole initial word or line until the drag leaves it.
+            // Single clicks extend from the fixed anchor, including Shift-click.
+            self.search_drag_origin = Some(if event.click_count >= 2 {
+                self.query.selection()
+            } else {
+                self.query.anchor()..self.query.anchor()
+            });
             self.search_changed(window, cx);
         }
     }
@@ -146,12 +152,23 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.selecting && event.pressed_button == Some(MouseButton::Left) {
-            if let Some(index) = self.hit(event.position.x) {
-                self.query.move_to(index, true);
-                self.search_changed(window, cx);
-            }
+        if event.pressed_button != Some(MouseButton::Left) {
+            return;
         }
+        let Some(origin) = self.search_drag_origin.clone() else {
+            return;
+        };
+        let Some(index) = self.hit(event.position.x) else {
+            return;
+        };
+        if index < origin.start {
+            self.query.move_to(origin.end, false);
+            self.query.move_to(index, true);
+        } else {
+            self.query.move_to(origin.start, false);
+            self.query.move_to(index.max(origin.end), true);
+        }
+        self.search_changed(window, cx);
     }
 
     pub(super) fn search_changed(&self, window: &mut Window, cx: &mut Context<Self>) {

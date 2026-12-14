@@ -8,7 +8,16 @@ pub struct Search {
     text: String,
     anchor: usize,
     caret: usize,
-    marked: Option<Range<usize>>,
+    composition: Option<Composition>,
+}
+
+// Successive IME updates may target different spans. Keep the initial query
+// and both endpoints until the platform confirms or cancels the preedit.
+struct Composition {
+    range: Range<usize>,
+    original: String,
+    anchor: usize,
+    caret: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -39,6 +48,10 @@ impl Search {
         &self.text
     }
 
+    pub fn anchor(&self) -> usize {
+        self.anchor
+    }
+
     pub fn caret(&self) -> usize {
         self.caret
     }
@@ -48,11 +61,45 @@ impl Search {
     }
 
     pub fn marked(&self) -> Option<Range<usize>> {
-        self.marked.clone()
+        self.composition.as_ref().map(|c| c.range.clone())
     }
 
     pub fn unmark(&mut self) {
-        self.marked = None;
+        if self.composition.take().is_some() {
+            self.normalize_selection();
+        }
+    }
+
+    pub fn cancel_composition(&mut self) {
+        if let Some(previous) = self.composition.take() {
+            self.text = previous.original;
+            self.anchor = previous.anchor;
+            self.caret = previous.caret;
+        }
+    }
+
+    fn next_boundary(&self, index: usize) -> usize {
+        self.text
+            .grapheme_indices(true)
+            .find(|&(i, _)| i >= index)
+            .map_or(self.text.len(), |(i, _)| i)
+    }
+
+    fn normalize_selection(&mut self) {
+        // A deletion can join clusters on opposite sides of the edit. Move
+        // a collapsed caret past the new cluster and expand ranges outwards.
+        let selection = self.selection();
+        let end = self.next_boundary(selection.end);
+        let start = if selection.is_empty() {
+            end
+        } else {
+            self.hit_boundary(selection.start)
+        };
+        (self.anchor, self.caret) = if self.anchor > self.caret {
+            (end, start)
+        } else {
+            (start, end)
+        };
     }
 
     pub fn from_utf16(&self, range: Range<usize>) -> Range<usize> {
@@ -67,6 +114,9 @@ impl Search {
     pub fn select(&mut self, range: Range<usize>) {
         self.anchor = range.start;
         self.caret = range.end;
+        if self.composition.is_none() {
+            self.normalize_selection();
+        }
     }
 
     pub fn replace(
@@ -76,6 +126,12 @@ impl Search {
         composing: bool,
         relative_selection: Option<Range<usize>>,
     ) {
+        // Windows can also signal cancellation with an implicit empty commit.
+        // An explicit deletion, or a deletion outside composition, is an edit.
+        if input.is_empty() && (composing || (range.is_none() && self.composition.is_some())) {
+            self.cancel_composition();
+            return;
+        }
         let target = range
             .map(|r| self.from_utf16(r))
             .or_else(|| self.marked())
@@ -86,8 +142,18 @@ impl Search {
             .replace(char::is_control, "");
         let start = target.start;
         let end = start + input.len();
+        if composing {
+            let composition = self.composition.get_or_insert_with(|| Composition {
+                range: start..end,
+                original: self.text.clone(),
+                anchor: self.anchor,
+                caret: self.caret,
+            });
+            composition.range = start..end;
+        } else {
+            self.composition = None;
+        }
         self.text.replace_range(target, &input);
-        self.marked = (composing && !input.is_empty()).then_some(start..end);
         self.select(
             relative_selection
                 .map(|r| {
@@ -122,9 +188,9 @@ impl Search {
 
     pub fn move_to(&mut self, index: usize, extend: bool) {
         self.unmark();
-        self.caret = index;
+        self.caret = self.hit_boundary(index);
         if !extend {
-            self.anchor = index;
+            self.anchor = self.caret;
         }
     }
 
@@ -198,6 +264,63 @@ mod tests {
         assert_eq!(q.text(), "🥝日y");
         assert!(q.marked().is_none());
         assert_eq!(q.utf16(q.from_utf16(1..usize::MAX)), 2..4);
+    }
+
+    #[test]
+    fn cancellation_restores_a_reversed_selection_but_deletion_and_commit_do_not() {
+        let mut q = Search::default();
+        q.replace(None, "🥝abc", false, None);
+        q.navigate(false, Step::Character, false);
+        q.navigate(false, Step::Character, true);
+        for marked in [true, false] {
+            q.replace(None, "に", true, None);
+            q.replace(None, "日本", true, Some(1..2));
+            q.replace(None, "", marked, None);
+            assert_eq!(q.text(), "🥝abc");
+            assert_eq!(q.utf16(q.selection()), 3..4);
+            assert_eq!(q.caret(), q.selection().start);
+            assert!(q.marked().is_none());
+        }
+        q.replace(None, "に", true, None);
+        q.replace(None, "日", false, None);
+        q.cancel_composition();
+        assert_eq!(q.text(), "🥝a日c");
+        q.replace(Some(3..4), "に", true, None);
+        q.replace(Some(3..4), "", false, None);
+        assert_eq!(q.text(), "🥝ac");
+        q.delete(false, Step::Character);
+        assert_eq!(q.text(), "🥝c");
+    }
+
+    #[test]
+    fn joining_clusters_keeps_the_caret_after_the_new_grapheme() {
+        let mut q = Search::default();
+        for keyboard in [true, false] {
+            q.replace(None, "🇳x🇴", false, None);
+            if keyboard {
+                q.navigate(false, Step::Line, false);
+                q.navigate(true, Step::Character, false);
+                q.delete(true, Step::Character);
+            } else {
+                q.replace(Some(2..3), "", false, None);
+            }
+            assert_eq!(q.text(), "🇳🇴");
+            assert_eq!(q.caret(), q.text().len());
+            q.delete(false, Step::Character);
+            assert_eq!(q.text(), "");
+        }
+    }
+
+    #[test]
+    fn preedit_keeps_exact_offsets_until_unmarked() {
+        let mut q = Search::default();
+        q.replace(None, "e\u{301}x", true, Some(1..1));
+        assert_eq!(q.selection(), 1..1);
+        q.unmark();
+        assert_eq!(q.utf16(q.selection()), 2..2);
+        q.select(q.from_utf16(1..3));
+        assert_eq!(q.utf16(q.selection()), 0..3);
+        assert_eq!(&q.text()[q.from_utf16(1..2)], "\u{301}");
     }
 
     #[test]

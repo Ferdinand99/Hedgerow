@@ -569,6 +569,175 @@ fn search_composition_uses_platform_offsets(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn cancelling_preedit_restores_filtered_apps_and_reversed_selection(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler;
+    let mut h = Harness::new(cx, Locale::En);
+    let mut apps = state();
+    apps.apps[0].entry.name = "🦔newt".into();
+    h.cx.update(|window, _| window.activate_window());
+    h.cx.run_until_parked();
+    h.push(Event::State(apps));
+    h.root(|v, cx| v.go(Page::AllApps, cx));
+    h.draw();
+    h.cx.dispatch_action(actions::FocusSearch);
+    h.draw();
+    let root = h.root.clone();
+    h.cx.update(|window, cx| {
+        root.update(cx, |v, cx| {
+            v.replace_text_in_range(None, "🦔newt", window, cx);
+        })
+    });
+    h.cx.simulate_keystrokes("left shift-left");
+    for escape in [true, false] {
+        h.cx.update(|window, cx| {
+            root.update(cx, |v, cx| {
+                v.replace_and_mark_text_in_range(None, "に", None, window, cx);
+                v.replace_and_mark_text_in_range(None, "日本", None, window, cx);
+                assert!(v.visible_apps(cx).is_empty());
+                if !escape {
+                    v.replace_and_mark_text_in_range(None, "", None, window, cx);
+                }
+            })
+        });
+        if escape {
+            h.cx.simulate_keystrokes("escape");
+        }
+        h.cx.update(|window, cx| {
+            root.update(cx, |v, cx| {
+                assert_eq!(v.query.text(), "🦔newt");
+                let selection = v.selected_text_range(false, window, cx).unwrap();
+                assert_eq!(selection.range, 4..5);
+                assert!(selection.reversed);
+                assert_eq!(v.visible_apps(cx), [id("nimble-newt")]);
+            })
+        });
+    }
+    h.cx.update(|window, cx| {
+        root.update(cx, |v, cx| {
+            v.replace_and_mark_text_in_range(None, "日", None, window, cx);
+            window.focus(&v.focus, cx);
+        })
+    });
+    // GPUI compares the old and new focus paths when drawing the next frame.
+    h.draw();
+    h.cx.run_until_parked();
+    h.root(|v, _| {
+        assert_eq!(v.query.text(), "🦔ne日t");
+        assert!(v.query.marked().is_none());
+    });
+}
+
+#[gpui::test]
+fn platform_selection_inside_a_grapheme_does_not_split_it(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler;
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.cx.dispatch_action(actions::FocusSearch);
+    h.draw();
+    let root = h.root.clone();
+    h.cx.update(|window, cx| {
+        root.update(cx, |v, cx| {
+            v.replace_text_in_range(None, "e\u{301}x", window, cx);
+            v.set_selected_text_range(1..1, window, cx);
+            assert_eq!(
+                v.selected_text_range(false, window, cx).unwrap().range,
+                2..2
+            );
+            assert_eq!(
+                v.text_for_range(1..2, &mut None, window, cx).as_deref(),
+                Some("\u{301}")
+            );
+        })
+    });
+    h.cx.simulate_keystrokes("backspace");
+    assert_eq!(h.root(|v, _| v.query.text().to_owned()), "x");
+}
+
+#[gpui::test]
+fn multi_click_keeps_its_unit_until_dragged_past_it(cx: &mut TestAppContext) {
+    use gpui::{point, px, Bounds, EntityInputHandler, MouseButton, MouseDownEvent};
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.cx.dispatch_action(actions::FocusSearch);
+    h.draw();
+    h.cx.simulate_keystrokes("a space n e w t space b");
+    h.draw();
+    let root = h.root.clone();
+    let [start, middle, end] = h.cx.update(|window, cx| {
+        root.update(cx, |v, cx| {
+            [0, 4, 8].map(|i| {
+                v.bounds_for_range(i..i, Bounds::default(), window, cx)
+                    .unwrap()
+                    .center()
+            })
+        })
+    });
+    for (click_count, target, expected) in [
+        (2, middle, "newt"),
+        (3, middle, "a newt b"),
+        (2, start, "a newt"),
+        (2, end, "newt b"),
+        (1, end, "wt b"),
+    ] {
+        h.cx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: middle,
+            click_count,
+            ..Default::default()
+        });
+        let target = target + point(px(0.), px(1.));
+        h.cx.simulate_mouse_move(target, MouseButton::Left, Default::default());
+        h.cx.simulate_mouse_up(target, MouseButton::Left, Default::default());
+        h.root(|v, _| {
+            assert_eq!(&v.query.text()[v.query.selection()], expected);
+            assert!(v.search_drag_origin.is_none());
+        });
+    }
+}
+
+#[gpui::test]
+fn search_shortcut_respects_menus_and_sheets(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    for sheet in [false, true] {
+        let page = Page::App(id("patient-partridge"));
+        h.root(|v, cx| {
+            v.go(page.clone(), cx);
+            if sheet {
+                v.on_uninstall_requested(&id("patient-partridge"), cx);
+            } else {
+                v.menu = Some(super::root::OpenMenu {
+                    id: id("patient-partridge"),
+                    at: gpui::point(gpui::px(500.), gpui::px(400.)),
+                });
+            }
+        });
+        h.draw();
+        h.cx.run_until_parked();
+        assert_eq!(focused_overlay_button(&mut h), Some(0));
+        h.cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-k"
+        } else {
+            "ctrl-k"
+        });
+        h.cx.simulate_keystrokes("n tab shift-tab");
+        assert_eq!(focused_overlay_button(&mut h), Some(0));
+        h.cx.simulate_keystrokes("escape");
+        h.draw();
+        h.cx.run_until_parked();
+        h.root(|v, _| {
+            assert!(v.overlay.is_none());
+            assert!(v.query.text().is_empty());
+            assert_eq!(v.page, page);
+        });
+        let root = h.root.clone();
+        assert!(h
+            .cx
+            .update(|window, cx| root.read(cx).focus.contains_focused(window, cx)));
+    }
+}
+
+#[gpui::test]
 fn a_detection_that_failed_is_drawn(cx: &mut TestAppContext) {
     let mut h = Harness::new(cx, Locale::En);
     let mut s = state();

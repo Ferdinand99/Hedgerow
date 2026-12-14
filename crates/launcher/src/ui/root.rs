@@ -94,7 +94,7 @@ pub struct RootView {
     pub(crate) view_mode: ViewMode,
     pub(crate) query: hedgerow_ui_model::search::Search,
     pub(crate) search_layout: Option<super::search::Layout>,
-    pub(crate) selecting: bool,
+    pub(crate) search_drag_origin: Option<std::ops::Range<usize>>,
     pub(crate) menu: Option<OpenMenu>,
     pub(crate) carousel: Carousel,
     pub(crate) focus: FocusHandle,
@@ -155,7 +155,7 @@ impl RootView {
         let search_focus = cx.focus_handle().tab_stop(true);
         let blur = cx.on_blur(&search_focus, window, |this, _, cx| {
             this.query.unmark();
-            this.selecting = false;
+            this.search_drag_origin = None;
             cx.notify();
         });
         let news_focus = cx.focus_handle();
@@ -170,7 +170,7 @@ impl RootView {
             view_mode: ViewMode::Grid,
             query: Default::default(),
             search_layout: None,
-            selecting: false,
+            search_drag_origin: None,
             menu: None,
             carousel: Carousel {
                 index: 0,
@@ -350,7 +350,7 @@ impl RootView {
             cx.notify();
         } else if self.query.marked().is_some() {
             // Escape during composition cancels the preedit, preserving the rest of the query.
-            self.query.replace(None, "", false, None);
+            self.query.cancel_composition();
             self.search_changed(window, cx);
         } else if !self.query.text().is_empty() {
             self.query = Default::default();
@@ -383,6 +383,9 @@ impl RootView {
     }
 
     fn on_focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu.is_some() || self.model.read(cx).sheet.is_some() {
+            return;
+        }
         if !matches!(self.page, Page::Home | Page::AllApps) {
             self.page = Page::Home;
         }

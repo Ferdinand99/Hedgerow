@@ -202,11 +202,11 @@ impl RootView {
             .on_mouse_move(cx.listener(Self::search_drag))
             .on_mouse_up(
                 gpui::MouseButton::Left,
-                cx.listener(|this, _, _, _| this.selecting = false),
+                cx.listener(|this, _, _, _| this.search_drag_origin = None),
             )
             .on_mouse_up_out(
                 gpui::MouseButton::Left,
-                cx.listener(|this, _, _, _| this.selecting = false),
+                cx.listener(|this, _, _, _| this.search_drag_origin = None),
             )
             .w(px(260.0))
             .h(px(40.0))
