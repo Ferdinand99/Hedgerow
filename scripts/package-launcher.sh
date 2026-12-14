@@ -56,12 +56,19 @@ windows_zip() {
   fi
   [ "$(printf '%s\n' "$listing" | LC_ALL=C sort)" = "$(printf 'LICENSE\nTHIRD-PARTY-NOTICES\nhedgerow.exe\n' | LC_ALL=C sort)" ] \
     || die "the zip does not hold exactly the three files: $listing"
-  echo "$zip"
+  printable_path "$zip"
 }
 
 # Git Bash on Windows hands native programs a path they understand, a Mac or a Linux needs nothing.
 cygpath_if_needed() {
   if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else printf '%s' "$1"; fi
+}
+
+# The path of the result as it is printed for the caller: with forward slashes and a drive letter on
+# Windows (C:/...), where a program that is not a bash script does not understand /d/a/....
+printable_path() {
+  if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s
+' "$1"; fi
 }
 
 macos_targz() {
@@ -87,7 +94,7 @@ macos_targz() {
     die "the archive holds AppleDouble files"
   fi
   printf '%s\n' "$entries" | grep -qx 'Hedgerow.app/Contents/Info.plist' || die "no Info.plist in the archive"
-  echo "$out_abs"
+  printable_path "$out_abs"
 }
 
 case "${1:-}" in

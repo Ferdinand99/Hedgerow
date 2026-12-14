@@ -45,7 +45,10 @@ mod real {
     fn bash() -> PathBuf {
         #[cfg(windows)]
         {
-            let roots = [std::env::var_os("ProgramFiles"), Some("C:\\Program Files".into())];
+            let roots = [
+                std::env::var_os("ProgramFiles"),
+                Some("C:\\Program Files".into()),
+            ];
             for root in roots.into_iter().flatten() {
                 let candidate = Path::new(&root).join("Git").join("bin").join("bash.exe");
                 if candidate.is_file() {
