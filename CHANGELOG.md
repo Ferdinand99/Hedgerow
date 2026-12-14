@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0](https://github.com/Ferdinand99/Hedgerow/compare/v0.1.1...v0.2.0) (2026-12-14)
+
+
+### Features
+
+* improve app details, search and the macOS installer ([#30](https://github.com/Ferdinand99/Hedgerow/issues/30)) ([e131399](https://github.com/Ferdinand99/Hedgerow/commit/e131399e26d34dfee0add5e0f0927918375540d4))
+
 ## [0.1.1](https://github.com/Ferdinand99/Hedgerow/compare/v0.1.0...v0.1.1) (2026-12-14)
 
 
