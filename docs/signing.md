@@ -9,8 +9,9 @@ warnings a user sees. The minisign check of the update files holds whether or no
 - **macOS: signed and notarized from the first release.** The app is signed with a Developer ID
   Application certificate, with the hardened runtime and a secure timestamp, and notarized by Apple; the
   notarization ticket is stapled to the app. It opens without a warning from Gatekeeper, also offline.
-  The release workflow checks this (`codesign`, `spctl`, `stapler validate`) on the finished app, and
-  again on the copy that is unpacked from the `.app.tar.gz` the launcher updates itself with. The
+  The release workflow checks this (`codesign`, `spctl`, `stapler validate`) on the finished app. The
+  copy that is unpacked from the `.app.tar.gz` the launcher updates itself with gets `codesign
+  --verify` and `stapler validate`. The
   disk image (`Hedgerow_<version>_universal.dmg`) is code-signed, notarized and stapled too, and the app
   inside it is signed, notarized and stapled. A release without the Apple secrets is not built unsigned:
   the `preflight` job stops it.
@@ -60,13 +61,13 @@ release workflow and in the signing check alike:
 
 The disk image and `Hedgerow.app.tar.gz` leave `macos-sign` as artifacts, with their hashes as outputs
 of the job; the job that attaches them to the draft (`sign`) checks them. The job `macos-sign` has a
-token that can only read. Before the release can be trusted the signing check workflow opens the disk
-image as well (licence texts, link to Applications, `spctl`).
+token that can only read. The release opens the disk image and checks the licence texts in it, and
+the signing check workflow also checks the link to Applications in it.
 
 Why two jobs: a step that has a secret is not safe from the steps before it in the same job. A build
 script in one of the dependencies runs when the program is compiled, and could change the tools of the
-next step or the files it reads; a job that compiles nothing and runs only Apple's tools and the scripts
-of this repository has nothing of that kind to fear. What the signing job takes over is data, and it
+next step or the files it reads; a job that compiles nothing and runs only Apple's tools, the scripts
+of this repository and pinned GitHub actions has nothing of that kind to fear. What the signing job takes over is data, and it
 is signed for what it is: the program that was built.
 
 The workflow **macOS signing check** (`.github/workflows/macos-signing.yml`, Actions, Run workflow)

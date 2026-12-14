@@ -155,7 +155,7 @@ describe("linkTargets", () => {
     const md = "a [x](one.md) b ![i](two.png \"title\")\n`[no](code.md)`\n```\n[no](fence.md)\n```\n[ref]: three.md\n";
     assert.deepEqual(linkTargets(md), ["one.md", "two.png", "three.md"]);
   });
-  it("finds a link whose text wraps over a line break, and not one in a fence or in code over two lines", () => {
+  it("finds a link whose text wraps over a line break, and not one in a fence or in a code span", () => {
     const md = "see [the long\ntext of it](wrapped.md) and\n[another\nlabel over\nthree lines](third.md#part).\n\n```\n[no](fence.md)\n```\n";
     assert.deepEqual(linkTargets(md), ["wrapped.md", "third.md#part"]);
   });

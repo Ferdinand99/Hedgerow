@@ -212,7 +212,7 @@ embedded launcher update key
   hold as for an app: the signature, the signed name, the signed version, and a `VerifiedArtifact`
   that the install code needs. The installers (`-setup.exe`, the disk image) are for the first
   install, are not signed with the update key and are not used by the self-update. At most
-  300 MB is downloaded, in at most 45 minutes, and a download that is cut off leaves no file.
+  300 MiB is downloaded, in at most 45 minutes, and a download that is cut off leaves no file.
 - **Only newer.** A release is offered only when it is newer than the running program. An older one,
   which an old cached copy of `latest.json` can be, is never offered, and the same version is not an
   update either.
@@ -233,8 +233,12 @@ embedded launcher update key
 - **A place that can not be replaced.** Before anything is downloaded the launcher checks that it can
   replace itself where it is. A macOS app that runs from App Translocation (started from the
   Downloads folder or from a disk image) and a folder that the user can not write to are told to
-  move Hedgerow to the Applications folder first. A bundle that was renamed is told that it must be
-  called `Hedgerow.app`.
+  move Hedgerow to the Applications folder first, and so is a bundle that was renamed (it must be
+  called `Hedgerow.app`; that name is only in the log). On a Mac the user sees the same message for
+  all of these: "Move Hedgerow to the Applications folder and start it again." On Windows, a folder
+  that the user can not write to (a per-machine install in Program Files) gives "Hedgerow can't
+  replace itself in the folder it runs from (for example Program Files). Install it again for your
+  own user."
 - **Windows.** The zip must hold exactly `hedgerow.exe`, `LICENSE` and `THIRD-PARTY-NOTICES`, each
   once, and nothing else. A folder, a link, `..`, an absolute path, a backslash, an encrypted entry or
   a fourth file is refused, the names are compared as they are stored and the sizes are checked
@@ -304,7 +308,7 @@ Everything the launcher fetches goes through one client type, `Net`, and the rul
 - **Size limits** on every body, checked against `Content-Length` and against the bytes that
   arrive. The catalog and `latest.json` are at most 1 MiB, a signature at most 4 KiB, a picture at
   most 5 MiB and the release file of an app at most 1 GiB (the launcher's own update at most
-  300 MB). The HTTP client has no support for compressed bodies, so a body is taken as it is.
+  300 MiB). The HTTP client has no support for compressed bodies, so a body is taken as it is.
 - **Time limits.** A connection may take 30 seconds to be made and may be silent for 60 seconds. A
   small download (catalog, `latest.json`, signature) takes at most 2 minutes in all, however
   slowly the bytes come, and a release file at most 45 minutes.
@@ -596,5 +600,5 @@ The rules above have tests in the repository. A few that show the main promises:
   Translocation, and a swap that fails and keeps the old program). The `self_update_real` tests
   replace a running program on Windows and macOS in CI.
 - `scripts/*.test.mjs`: the scripts of the release (`latest.json`, its checks, the packager
-  configuration).
+  hash checks).
 - `scripts/check-dependencies.sh`: the launcher does not link the signing code.

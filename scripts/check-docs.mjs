@@ -7,7 +7,8 @@
 //     variable HEDGEROW_FORBIDDEN_WORDS (a CI secret), one word or phrase per line or separated by
 //     commas. Without the variable this check is skipped (on a push to main in GitHub Actions the
 //     skip is shown as a warning, so a missing secret is noticed). A hit is shown as `file:line`
-//     and never shows the word. A hit in a file NAME is only counted: the path would show the word,
+//     and never shows the word. A hit in a file NAME is only counted, because the path would show
+//     the word,
 //   - every relative link in docs/ points at a file that exists (and, in a Markdown file, at a
 //     heading that exists).
 //
