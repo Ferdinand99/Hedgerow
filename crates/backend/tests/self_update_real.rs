@@ -179,7 +179,9 @@ mod real {
         assert_eq!(read(&folder.join("LICENSE")), LICENSE);
         assert_eq!(read(&folder.join("THIRD-PARTY-NOTICES")), NOTICES);
         assert!(
-            w.program_dir().iter().all(|n| !n.starts_with(".hedgerow-update-")),
+            w.program_dir()
+                .iter()
+                .all(|n| !n.starts_with(".hedgerow-update-")),
             "{:?}",
             w.program_dir()
         );
