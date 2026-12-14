@@ -26,12 +26,13 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use hedgerow_backend::{
-    AppCard, AppUpdate, BackendHandle, CatalogInfo, CatalogSource, Command, Event, LauncherState,
-    OpError, OpErrorKind, OpEvent, QueueItem, QueueItemStatus, SelfUpdateState, UpdateQueue,
-    HEDGEROW_ILLUSTRATION_URL,
+    AppCard, AppUpdate, BackendHandle, CatalogInfo, CatalogSource, Command, Event,
+    InstallSelection, LauncherState, OpError, OpErrorKind, OpEvent, QueueItem, QueueItemStatus,
+    SelfUpdateState, UpdateQueue, HEDGEROW_ILLUSTRATION_URL,
 };
-use hedgerow_catalog::{AppEntry, Freshness, NewsItem};
-use hedgerow_core::{app_view, InstallKind, Installation, Managed, Offer, Target};
+use hedgerow_catalog::{AppEntry, AppId, Freshness, NewsItem};
+use hedgerow_core::{app_view, AppStatus, InstallKind, Installation, Managed, Offer, Target};
+use hedgerow_ui_model::cards::catalog_download_bytes;
 use jiff::Timestamp;
 use semver::Version;
 use serde_json::json;
@@ -395,6 +396,14 @@ fn app_cards(target: Option<Target>, fresh: Freshness, scenario: &str) -> Vec<Ap
                     }
                 }
             }
+            if scenario == "installing" && demo.id == "patient-partridge" {
+                if let Some(windows) = &mut entry.platforms.windows_x86_64 {
+                    windows.download_bytes = Some(29 * 1024 * 1024);
+                }
+                if let Some(mac) = &mut entry.platforms.darwin_universal {
+                    mac.download_bytes = Some(29 * 1024 * 1024);
+                }
+            }
             let offer = Some(Ok(Offer::Available(entry.latest_version.clone())));
             let view = app_view(
                 &entry,
@@ -645,12 +654,10 @@ pub fn start(scenario: &str) -> BackendHandle {
             let nn = hedgerow_catalog::AppId::new("nimble-newt").expect("an id");
             match scenario.as_str() {
                 "installing" => {
+                    let selected = announce_demo_release(&current, &pp, &event_tx);
                     let _ = event_tx.try_send(Event::Progress {
                         id: pp.clone(),
-                        ev: OpEvent::Downloading {
-                            received: 18 * 1024 * 1024,
-                            total: Some(29 * 1024 * 1024),
-                        },
+                        ev: demo_download(selected.as_ref(), 62),
                     });
                 }
                 "running" => {
@@ -731,13 +738,11 @@ pub fn start(scenario: &str) -> BackendHandle {
                     _ => {}
                 }
                 if let Command::Install(id) = command {
+                    let selected = announce_demo_release(&current, &id, &event_tx);
                     for step in 1..=10u64 {
                         let _ = event_tx.try_send(Event::Progress {
                             id: id.clone(),
-                            ev: OpEvent::Downloading {
-                                received: step * 3 * 1024 * 1024,
-                                total: Some(30 * 1024 * 1024),
-                            },
+                            ev: demo_download(selected.as_ref(), step * 10),
                         });
                         std::thread::sleep(Duration::from_millis(400));
                     }
@@ -873,15 +878,50 @@ impl DemoQueue {
             let id = row.update.id.clone();
             self.finishes = Some(now + Duration::from_millis(900));
             self.publish(tx);
+            let selected = announce_demo_release(state, &id, tx);
             let _ = tx.try_send(Event::Progress {
                 id,
-                ev: OpEvent::Installing,
+                ev: demo_download(selected.as_ref(), 50),
             });
         } else {
             self.state.active = false;
             self.state.stopping = false;
             self.publish(tx);
         }
+    }
+}
+
+fn announce_demo_release(
+    state: &LauncherState,
+    id: &AppId,
+    tx: &async_channel::Sender<Event>,
+) -> Option<InstallSelection> {
+    let card = state.apps.iter().find(|card| &card.entry.id == id)?;
+    let (installed, version) = match &card.view.status {
+        AppStatus::UpdateAvailable { installed, latest } => {
+            (Some(installed.clone()), latest.clone())
+        }
+        _ => (None, card.view.latest.clone()?),
+    };
+    let download_bytes = catalog_download_bytes(&card.entry, &version, state.target);
+    let release = InstallSelection {
+        installed,
+        version,
+        download_bytes,
+    };
+    let _ = tx.try_send(Event::InstallSelected {
+        id: id.clone(),
+        release: release.clone(),
+    });
+    Some(release)
+}
+
+fn demo_download(release: Option<&InstallSelection>, percent: u64) -> OpEvent {
+    let total = release.and_then(|r| r.download_bytes);
+    let sample = total.unwrap_or(30 * 1024 * 1024);
+    OpEvent::Downloading {
+        received: sample.saturating_mul(percent) / 100,
+        total,
     }
 }
 
@@ -904,18 +944,68 @@ mod tests {
     use hedgerow_backend::UpdateCheckStatus;
     use std::time::Instant;
 
-    fn next_state(events: &async_channel::Receiver<Event>) -> LauncherState {
+    fn next_event(events: &async_channel::Receiver<Event>) -> Event {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             assert!(Instant::now() < deadline, "the demo did not send state");
             match events.try_recv() {
-                Ok(Event::State(state)) => return state,
-                Ok(_) => {}
+                Ok(event) => return event,
                 Err(async_channel::TryRecvError::Empty) => {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 Err(err) => panic!("the demo stopped: {err}"),
             }
+        }
+    }
+
+    fn next_state(events: &async_channel::Receiver<Event>) -> LauncherState {
+        loop {
+            if let Event::State(state) = next_event(events) {
+                return state;
+            }
+        }
+    }
+
+    #[test]
+    fn overview_demo_downloads_use_each_selected_apps_fixture_size() {
+        let handle = start("overview");
+        let current = next_state(&handle.events);
+        let sizes = if current.target == Some(Target::MacUniversal) {
+            [12, 18]
+        } else {
+            [9, 15]
+        };
+        for (id, mib) in ["nimble-newt", "patient-partridge"].into_iter().zip(sizes) {
+            let id = AppId::new(id).unwrap();
+            let expected = mib * 1024 * 1024;
+            handle
+                .commands
+                .try_send(Command::Install(id.clone()))
+                .unwrap();
+            let mut selection_seen = false;
+            let mut download_seen = false;
+            loop {
+                match next_event(&handle.events) {
+                    Event::InstallSelected { id: app, release } if app == id => {
+                        assert_eq!(release.download_bytes, Some(expected));
+                        selection_seen = true;
+                    }
+                    Event::Progress {
+                        id: app,
+                        ev: OpEvent::Downloading { received, total },
+                    } if app == id => {
+                        assert!(selection_seen);
+                        assert_eq!(total, Some(expected));
+                        if !download_seen {
+                            assert_eq!(received, expected / 10);
+                        }
+                        download_seen = true;
+                    }
+                    Event::Done { id: app } if app == id => break,
+                    _ => {}
+                }
+            }
+            assert!(download_seen);
         }
     }
 
