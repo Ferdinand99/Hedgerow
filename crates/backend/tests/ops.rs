@@ -5,7 +5,9 @@ mod support;
 
 use std::time::Duration;
 
-use hedgerow_backend::{is_homepage_url, CatalogSource, Command, Event, OpErrorKind, OpEvent};
+use hedgerow_backend::{
+    is_homepage_url, CatalogSource, Command, Event, OpErrorKind, OpEvent, UpdateCheckStatus,
+};
 use hedgerow_catalog::Freshness;
 use hedgerow_core::{AppStatus, Managed, UnavailableReason};
 use support::tls_server::Reply;
@@ -23,6 +25,73 @@ fn progress_of(events: &[Event]) -> Vec<OpEvent> {
             _ => None,
         })
         .collect()
+}
+
+#[tokio::test]
+async fn failed_app_and_catalog_checks_do_not_advance_the_last_success() {
+    let w = World::start(Options {
+        installed: Some(nsis_user("1.2.3")),
+        ..Options::default()
+    })
+    .await;
+    let initial = wait_state(&w.handle, |s| {
+        s.update_check.status == UpdateCheckStatus::Pending
+    })
+    .await;
+    assert!(initial.catalog.is_none());
+    assert!(initial.update_check.last_success.is_none());
+    let checked = wait_state(&w.handle, |s| {
+        s.update_check.status == UpdateCheckStatus::Complete
+    })
+    .await;
+    assert_eq!(checked.update_check.last_success, Some(now()));
+    assert!(checked.update_check.checked.contains(&id(NN)));
+
+    w.set_clock("2026-12-14T01:00:00Z");
+    w.routes.set(
+        "/github.com/Ferdinand99/Nimble-Newt/releases/latest/download/latest.json",
+        Reply::Status(503),
+    );
+    w.send(Command::Refresh);
+    let partial = wait_state(&w.handle, |s| {
+        s.update_check.status == UpdateCheckStatus::Incomplete
+    })
+    .await;
+    assert_eq!(
+        partial.update_check.last_success,
+        checked.update_check.last_success
+    );
+    assert!(partial.update_check.checked.is_empty());
+
+    w.routes.set(
+        "/hedgerow.tools/catalog/v1/catalog.json.sig",
+        Reply::Ok(b"bad signature".to_vec()),
+    );
+    w.send(Command::Refresh);
+    let rejected = wait_state(&w.handle, |s| {
+        s.update_check.status == UpdateCheckStatus::Failed(OpErrorKind::SignatureInvalid)
+    })
+    .await;
+    assert_eq!(
+        rejected.update_check.last_success,
+        checked.update_check.last_success
+    );
+    assert!(
+        rejected.catalog.is_some(),
+        "the previous verified catalog stays cached"
+    );
+
+    publish(&w.routes, w.server.port, &Options::default());
+    w.set_clock("2026-12-14T02:00:00Z");
+    w.send(Command::Refresh);
+    let recovered = wait_state(&w.handle, |s| {
+        s.update_check.status == UpdateCheckStatus::Complete
+    })
+    .await;
+    assert_eq!(
+        recovered.update_check.last_success,
+        Some("2026-12-14T02:00:00Z".parse().unwrap())
+    );
 }
 
 #[tokio::test]
@@ -831,7 +900,11 @@ async fn an_app_the_system_can_not_look_up_is_not_shown_as_not_installed() {
         ..Options::default()
     })
     .await;
-    let state = w.ready().await;
+    let state = wait_state(&w.handle, |s| {
+        s.update_check.status == UpdateCheckStatus::Incomplete
+    })
+    .await;
+    assert!(state.update_check.last_success.is_none());
     assert_eq!(state.apps[0].view.status, AppStatus::DetectionFailed);
     assert!(state.apps[0].install_location.is_none());
     assert_eq!(state.apps[0].view.actions, hedgerow_core::Actions::NONE);

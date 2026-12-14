@@ -7,7 +7,7 @@ use gpui::{
 use hedgerow_backend::AppCard;
 use hedgerow_catalog::AppId;
 use hedgerow_ui_model::{
-    card_model_for, filter_apps, format, library, t, updates, Activity, CardModel,
+    card_model_for, filter_apps, format, library, t, Activity, CardModel, UpdatesStatus,
 };
 
 use super::app_card::{screenshot_alt, AppCardView};
@@ -502,22 +502,58 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let locale = self.locale;
-        let ids: Vec<AppId> = {
-            let model = self.model.read(cx);
-            model
-                .state
-                .as_ref()
-                .map(|s| updates(s).into_iter().map(|c| c.entry.id.clone()).collect())
-                .unwrap_or_default()
+        let (ids, status, last_success) = {
+            let updates = self.model.read(cx).app_updates();
+            (
+                updates
+                    .apps
+                    .iter()
+                    .map(|c| c.entry.id.clone())
+                    .collect::<Vec<_>>(),
+                updates.status,
+                updates.last_success_text(locale),
+            )
         };
+        let can_check = status != UpdatesStatus::Checking;
+        let check = button(
+            "updates-check",
+            t(locale, "updates.check_now"),
+            ButtonKind::Plain,
+            can_check,
+            36.0,
+            &self.theme,
+        )
+        .debug_selector(|| "updates-check".into())
+        .when(can_check, |b| {
+            b.on_click(cx.listener(|this, _, _, cx| {
+                if this.model.read(cx).app_updates().status != UpdatesStatus::Checking {
+                    this.on_retry(cx);
+                }
+            }))
+        });
         let body = if ids.is_empty() {
-            self.empty_message(t(locale, "updates.none"))
-                .into_any_element()
+            self.empty_message(status.text(locale)).into_any_element()
         } else {
             self.card_collection(&ids, window, cx)
         };
         self.page_frame("updates")
-            .child(self.page_header(t(locale, "updates.title"), None, false, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(self.page_header(t(locale, "updates.title"), None, false, cx))
+                    .child(check),
+            )
+            .when_some(last_success, |page, text| {
+                page.child(div().text_color(self.theme.text_secondary).child(text))
+            })
+            .when(
+                !ids.is_empty() && status == UpdatesStatus::Incomplete,
+                |page| page.child(div().text_color(self.theme.warn).child(status.text(locale))),
+            )
             .child(body)
             .into_any_element()
     }

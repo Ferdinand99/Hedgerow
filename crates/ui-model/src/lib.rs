@@ -26,7 +26,9 @@ pub use cards::{
 };
 pub use errors::message_for;
 pub use i18n::{match_locale, t, tf, Locale, EN_JSON, NB_JSON};
-pub use library::{filter_apps, library, updates, DownloadBarModel};
+pub use library::{
+    filter_apps, library, updates, updates_status, DownloadBarModel, UpdatesModel, UpdatesStatus,
+};
 pub use news::{news_slides, welcome_slide, NewsAction, NewsSlide};
 pub use picture::{is_picture, picture_aspect};
 pub use self_update::{

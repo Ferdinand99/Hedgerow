@@ -55,7 +55,9 @@ pub use self_update::{
 /// news. It is on the catalog host, so the image cache fetches it like any other picture.
 pub const HEDGEROW_ILLUSTRATION_URL: &str =
     "https://hedgerow.tools/assets/apps/hedgerow-illustration-light.png";
-pub use state::{AppCard, CatalogInfo, CatalogSource, LauncherState};
+pub use state::{
+    AppCard, CatalogInfo, CatalogSource, LauncherState, UpdateCheck, UpdateCheckStatus,
+};
 
 use std::path::PathBuf;
 

@@ -118,6 +118,11 @@ fn state() -> LauncherState {
             ),
         ],
         target: Some(Target::WindowsX64),
+        update_check: hedgerow_backend::UpdateCheck {
+            status: hedgerow_backend::UpdateCheckStatus::Complete,
+            checked: [id("patient-partridge")].into(),
+            last_success: None,
+        },
         launcher_version: ver("1.0.0"),
         news: vec![
             news("a", "Patient Partridge", None),
@@ -184,6 +189,27 @@ impl Harness {
             window.draw(cx).clear(cx);
         });
     }
+}
+
+#[gpui::test]
+fn check_now_refreshes_the_apps_and_waits_for_the_running_check(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::Nb);
+    h.push(Event::State(state()));
+    h.root(|v, cx| v.go(Page::Updates, cx));
+    h.draw();
+    let button = h.cx.debug_bounds("updates-check").unwrap();
+    h.cx.simulate_click(button.center(), gpui::Modifiers::default());
+    h.cx.run_until_parked();
+    assert_eq!(h.sent(), [Command::Refresh]);
+
+    let mut checking = state();
+    checking.update_check.status = hedgerow_backend::UpdateCheckStatus::Checking;
+    h.push(Event::State(checking));
+    h.draw();
+    let button = h.cx.debug_bounds("updates-check").unwrap();
+    h.cx.simulate_click(button.center(), gpui::Modifiers::default());
+    h.cx.run_until_parked();
+    assert!(h.sent().is_empty());
 }
 
 #[gpui::test]

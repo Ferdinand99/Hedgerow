@@ -9,7 +9,8 @@ use std::path::PathBuf;
 
 use hedgerow_catalog::{freshness, AppEntry, AppId, Freshness, NewsItem, VerifiedCatalog};
 use hedgerow_core::{
-    app_view, check_offer, select_asset, ArtifactError, Installation, LatestManifest, Offer, Target,
+    app_view, check_offer, select_asset, AppStatus, ArtifactError, Installation, LatestManifest,
+    Managed, Offer, Target,
 };
 use jiff::Timestamp;
 use semver::Version;
@@ -50,16 +51,46 @@ pub struct AppCard {
     pub icon: Option<PathBuf>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UpdateCheckStatus {
+    #[default]
+    Pending,
+    Checking,
+    Failed(OpErrorKind),
+    Incomplete,
+    Complete,
+}
+
+/// Evidence from the app update check. Cached offers can still describe an app, but they do
+/// not count as answers from this check.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpdateCheck {
+    pub status: UpdateCheckStatus,
+    /// Installed, launcher-managed apps with a valid response in this check.
+    pub checked: HashSet<AppId>,
+    /// The most recent successful check in this process.
+    pub last_success: Option<Timestamp>,
+}
+
 /// The whole state of the launcher.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LauncherState {
     /// `None` while there is no catalog at all (a first start without a network).
     pub catalog: Option<CatalogInfo>,
     pub apps: Vec<AppCard>,
+    pub update_check: UpdateCheck,
     pub target: Option<Target>,
     pub launcher_version: Version,
     /// The news of the catalog for the carousel, newest first (empty without a catalog).
     pub news: Vec<NewsItem>,
+}
+
+pub(crate) fn has_target(app: &AppEntry, target: Option<Target>) -> bool {
+    match target {
+        Some(Target::WindowsX64) => app.platforms.windows_x86_64.is_some(),
+        Some(Target::MacUniversal) => app.platforms.darwin_universal.is_some(),
+        None => false,
+    }
 }
 
 /// What `latest.json` says for one app, judged against what is installed. `None` when it has not
@@ -94,16 +125,32 @@ pub(crate) struct Inputs<'a> {
     /// Apps that the system could not say anything about.
     pub detect_failed: &'a HashSet<AppId>,
     pub manifests: &'a HashMap<AppId, Result<LatestManifest, ArtifactError>>,
+    pub checked_manifests: &'a HashSet<AppId>,
+    pub last_success: Option<Timestamp>,
+    pub check_succeeded: bool,
     pub icons: &'a HashMap<Url, PathBuf>,
     /// Whether the releases are being asked for what they offer now.
     pub checking: bool,
 }
 
 pub(crate) fn build_state(i: &Inputs<'_>) -> LauncherState {
+    let status = if i.checking {
+        UpdateCheckStatus::Checking
+    } else if let Some(kind) = i.last_error {
+        UpdateCheckStatus::Failed(kind)
+    } else {
+        UpdateCheckStatus::Pending
+    };
+    let mut update_check = UpdateCheck {
+        status,
+        last_success: i.last_success,
+        ..UpdateCheck::default()
+    };
     let Some(verified) = i.catalog else {
         return LauncherState {
             catalog: None,
             apps: Vec::new(),
+            update_check,
             target: i.target,
             launcher_version: i.launcher_version.clone(),
             news: Vec::new(),
@@ -111,6 +158,7 @@ pub(crate) fn build_state(i: &Inputs<'_>) -> LauncherState {
     };
     let catalog = verified.catalog();
     let fresh = freshness(catalog, i.now);
+    let mut incomplete = false;
     let apps = catalog
         .apps
         .iter()
@@ -137,23 +185,41 @@ pub(crate) fn build_state(i: &Inputs<'_>) -> LauncherState {
                 fresh,
                 i.launcher_version,
             );
+            let detection_missing =
+                i.detect_failed.contains(&app.id) || !i.installs.contains_key(&app.id);
+            if has_target(app, i.target) && detection_missing {
+                incomplete = true;
+            } else if let Some(inst) = inst.filter(|inst| {
+                inst.managed == Managed::ByLauncher
+                    && !matches!(view.status, AppStatus::Unavailable(_))
+            }) {
+                if inst.version.is_some()
+                    && i.checked_manifests.contains(&app.id)
+                    && matches!(&offer, Some(Ok(_)))
+                {
+                    update_check.checked.insert(app.id.clone());
+                } else {
+                    incomplete = true;
+                }
+            }
             if i.detect_failed.contains(&app.id)
-                && !matches!(view.status, hedgerow_core::AppStatus::Unavailable(_))
+                && !matches!(view.status, AppStatus::Unavailable(_))
             {
-                view.status = hedgerow_core::AppStatus::DetectionFailed;
+                view.status = AppStatus::DetectionFailed;
                 view.actions = hedgerow_core::Actions::NONE;
             }
             // Waiting for the answer of the release: shown as such, and not as a final status.
-            if i.checking && manifest.is_none() && fresh == Freshness::Fresh {
-                use hedgerow_core::AppStatus;
-                if matches!(
+            if i.checking
+                && manifest.is_none()
+                && fresh == Freshness::Fresh
+                && matches!(
                     view.status,
                     AppStatus::NotInstalled | AppStatus::Installed { .. }
-                ) {
-                    view.status = AppStatus::Checking;
-                    view.actions.install = false;
-                    view.actions.update = false;
-                }
+                )
+            {
+                view.status = AppStatus::Checking;
+                view.actions.install = false;
+                view.actions.update = false;
             }
             AppCard {
                 install_location: inst
@@ -165,6 +231,16 @@ pub(crate) fn build_state(i: &Inputs<'_>) -> LauncherState {
             }
         })
         .collect();
+    if status == UpdateCheckStatus::Pending
+        && i.source == CatalogSource::Network
+        && fresh == Freshness::Fresh
+    {
+        update_check.status = if incomplete || !i.check_succeeded {
+            UpdateCheckStatus::Incomplete
+        } else {
+            UpdateCheckStatus::Complete
+        };
+    }
     LauncherState {
         catalog: Some(CatalogInfo {
             seq: catalog.seq,
@@ -175,6 +251,7 @@ pub(crate) fn build_state(i: &Inputs<'_>) -> LauncherState {
             last_error: i.last_error,
         }),
         apps,
+        update_check,
         target: i.target,
         launcher_version: i.launcher_version.clone(),
         news: catalog.news.clone(),

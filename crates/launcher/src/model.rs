@@ -12,12 +12,14 @@ use std::time::{Duration, Instant};
 use gpui::{App, AppContext as _, Context, Entity, Image, ImageFormat};
 use hedgerow_backend::{
     AppCard, Command, Event, LauncherState, OpError, OpErrorKind, OpEvent, SelfUpdateState,
-    MAX_IMAGE_BYTES,
+    UpdateCheckStatus, MAX_IMAGE_BYTES,
 };
 use hedgerow_catalog::AppId;
 use hedgerow_ui_model::{
-    format, is_picture, message_for, picture_aspect, Locale, SelfUpdateTracker,
+    format, is_picture, message_for, picture_aspect, updates_status, Locale, SelfUpdateTracker,
+    UpdatesModel,
 };
+use jiff::Timestamp;
 use url::Url;
 
 /// How long a message stays before it goes away on its own.
@@ -79,7 +81,7 @@ pub struct LauncherModel {
     pub uninstalling: HashSet<AppId>,
     pub toasts: Vec<Toast>,
     pub sheet: Option<Sheet>,
-    /// A catalog check that the user asked for and that has not been answered yet.
+    /// An app update check requested by the window or reported by the backend.
     pub refreshing: bool,
     /// Why the backend could not be started, until it has been started again. The window shows
     /// it as a banner and does not wait for a catalog that can not come.
@@ -105,6 +107,15 @@ pub struct LauncherModel {
 }
 
 impl LauncherModel {
+    pub fn app_updates(&self) -> UpdatesModel<'_> {
+        updates_status(
+            self.state.as_ref(),
+            self.refreshing,
+            self.startup_error.is_some(),
+            Timestamp::now(),
+        )
+    }
+
     pub fn new(locale: Locale) -> LauncherModel {
         LauncherModel {
             locale,
@@ -274,8 +285,8 @@ impl LauncherModel {
     pub fn apply(&mut self, event: Event, cx: &mut Context<Self>) {
         match event {
             Event::State(state) => {
+                self.refreshing = state.update_check.status == UpdateCheckStatus::Checking;
                 self.state = Some(state);
-                self.refreshing = false;
             }
             Event::Progress { id, ev } => {
                 self.tracks.entry(id.clone()).or_insert_with(|| Track {

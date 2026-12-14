@@ -5,8 +5,7 @@ use gpui::{
     Window,
 };
 use hedgerow_catalog::AppId;
-use hedgerow_core::AppStatus;
-use hedgerow_ui_model::{sidebar_status, t, updates, SidebarStatus};
+use hedgerow_ui_model::{sidebar_status, t, SidebarStatus, UpdatesStatus};
 
 use super::components::{app_icon, dot, icon};
 use super::root::{Page, RootView};
@@ -24,10 +23,11 @@ impl RootView {
         let locale = self.locale;
 
         // Read what the menu shows, then let go of the model before the listeners are made.
-        let (update_count, installed, status) = {
+        let (update_count, update_status, installed, status) = {
             let model = self.model.read(cx);
             let state = model.state.as_ref();
-            let update_count = state.map_or(0, |s| updates(s).len());
+            let updates = model.app_updates();
+            let update_count = updates.apps.len();
             let installed: Vec<(AppId, String, bool, Option<crate::model::Picture>)> = state
                 .map(|s| {
                     hedgerow_ui_model::library(s, &model.busy_apps())
@@ -36,7 +36,7 @@ impl RootView {
                             (
                                 c.entry.id.clone(),
                                 c.entry.name.clone(),
-                                matches!(c.view.status, AppStatus::UpdateAvailable { .. }),
+                                updates.apps.iter().any(|app| app.entry.id == c.entry.id),
                                 model.picture(&c.entry.icon_url).cloned(),
                             )
                         })
@@ -46,7 +46,7 @@ impl RootView {
             let info = state.and_then(|s| s.catalog.as_ref());
             let loading = (state.is_none() || model.refreshing) && model.startup_error.is_none();
             let status = sidebar_status(info, loading, locale);
-            (update_count, installed, status)
+            (update_count, updates.status, installed, status)
         };
 
         // On a Mac the traffic lights sit in the top left corner of the menu.
@@ -125,7 +125,16 @@ impl RootView {
                     Some(update_count).filter(|n| *n > 0),
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.go(Page::Updates, cx))),
-            );
+            )
+            .when(update_status != UpdatesStatus::Available, |nav| {
+                nav.child(
+                    div()
+                        .mx(px(10.0))
+                        .text_size(px(11.0))
+                        .text_color(th.text_secondary)
+                        .child(update_status.text(locale)),
+                )
+            });
 
         if !installed.is_empty() {
             nav = nav.child(

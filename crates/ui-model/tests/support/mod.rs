@@ -131,6 +131,23 @@ pub fn catalog_info(freshness: Freshness, source: CatalogSource) -> CatalogInfo 
 pub fn state(apps: Vec<AppCard>, news: Vec<NewsItem>) -> LauncherState {
     LauncherState {
         catalog: Some(catalog_info(Freshness::Fresh, CatalogSource::Network)),
+        update_check: hedgerow_backend::UpdateCheck {
+            status: hedgerow_backend::UpdateCheckStatus::Complete,
+            checked: apps
+                .iter()
+                .filter(|app| {
+                    matches!(
+                        app.view.status,
+                        hedgerow_core::AppStatus::Installed {
+                            managed: Managed::ByLauncher,
+                            version: Some(_),
+                        } | hedgerow_core::AppStatus::UpdateAvailable { .. }
+                    )
+                })
+                .map(|app| app.entry.id.clone())
+                .collect(),
+            last_success: None,
+        },
         apps,
         target: WIN,
         launcher_version: ver("1.0.0"),

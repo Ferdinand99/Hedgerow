@@ -529,6 +529,18 @@ fn state(scenario: &str) -> LauncherState {
         card.icon = None;
     }
     LauncherState {
+        update_check: hedgerow_backend::UpdateCheck {
+            status: last_error.map_or(
+                hedgerow_backend::UpdateCheckStatus::Complete,
+                hedgerow_backend::UpdateCheckStatus::Failed,
+            ),
+            checked: apps
+                .iter()
+                .filter(|app| app.view.actions.update || app.view.actions.uninstall)
+                .map(|app| app.entry.id.clone())
+                .collect(),
+            last_success: last_error.is_none().then(jiff::Timestamp::now),
+        },
         catalog: Some(CatalogInfo {
             seq: 42,
             generated_at: "2026-12-13T04:17:00Z".parse().expect("a time"),

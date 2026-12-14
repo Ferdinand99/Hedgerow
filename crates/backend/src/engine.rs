@@ -30,11 +30,15 @@ use crate::fsutil::{clear_dir, ensure_private_dir};
 use crate::images::ImageCache;
 use crate::instance::InstanceLock;
 use crate::self_update::{SelfUpdate, SelfWork};
-use crate::state::{build_state, CatalogSource, Inputs, LauncherState};
+use crate::state::{
+    build_state, has_target, CatalogSource, Inputs, LauncherState, UpdateCheckStatus,
+};
 use crate::{Command, Event, HEDGEROW_ILLUSTRATION_URL};
 
 /// How often the catalog is fetched again while the program runs.
 const REFRESH_EVERY: Duration = Duration::from_secs(6 * 3600);
+/// A cached catalog can expire between checks while the window is idle.
+const CHECK_FRESHNESS_EVERY: Duration = Duration::from_secs(30);
 /// How many requests for `latest.json` or for pictures are in flight at once.
 const PARALLEL_FETCHES: usize = 4;
 /// How long finding what is installed may take (it asks the registry, the store and the disk).
@@ -61,6 +65,10 @@ pub(crate) struct Shared {
     pub detect_failed: HashSet<AppId>,
     /// What `latest.json` of each app said when it was last fetched.
     pub manifests: HashMap<AppId, Result<LatestManifest, ArtifactError>>,
+    pub checked_manifests: HashSet<AppId>,
+    pub last_success: Option<Timestamp>,
+    /// A later app operation can change what is installed, but cannot complete a failed check.
+    check_succeeded: bool,
     pub icons: HashMap<Url, PathBuf>,
     pub refreshing: bool,
     /// False once the check of the folders at the start failed: nothing is installed or written
@@ -122,11 +130,26 @@ impl Drop for OpGuard {
 }
 
 /// Ends the refresh flag when the refresh ends, however it ends.
-struct RefreshGuard(Arc<Ctx>);
+struct RefreshGuard<'a> {
+    ctx: &'a Ctx,
+    finished: bool,
+}
 
-impl Drop for RefreshGuard {
+impl Drop for RefreshGuard<'_> {
     fn drop(&mut self) {
-        self.0.lock_shared().refreshing = false;
+        let mut shared = self.ctx.lock_shared();
+        shared.refreshing = false;
+        if !self.finished {
+            shared.last_error = Some(OpErrorKind::Other);
+        }
+        let now = self.ctx.now();
+        let mut state = self.ctx.state(&shared, now, self.finished);
+        shared.check_succeeded = state.update_check.status == UpdateCheckStatus::Complete;
+        if shared.check_succeeded {
+            shared.last_success = Some(now);
+            state.update_check.last_success = Some(now);
+        }
+        self.ctx.send(Event::State(state));
     }
 }
 
@@ -159,6 +182,9 @@ impl Ctx {
                 installs: HashMap::new(),
                 detect_failed: HashSet::new(),
                 manifests: HashMap::new(),
+                checked_manifests: HashSet::new(),
+                last_success: None,
+                check_succeeded: false,
                 icons: HashMap::new(),
                 refreshing: false,
                 storage_ok: true,
@@ -203,26 +229,32 @@ impl Ctx {
         let _ = self.events.try_send(event);
     }
 
-    pub(crate) fn state(&self) -> LauncherState {
-        let shared = self.lock_shared();
+    fn state(&self, shared: &Shared, now: Timestamp, check_succeeded: bool) -> LauncherState {
         build_state(&Inputs {
             catalog: shared.catalog.as_ref(),
             source: shared.source,
             last_error: shared.last_error,
-            now: self.now(),
+            now,
             target: self.target,
             launcher_version: &self.launcher_version,
             installs: &shared.installs,
             detect_failed: &shared.detect_failed,
             manifests: &shared.manifests,
+            checked_manifests: &shared.checked_manifests,
+            last_success: shared.last_success,
+            check_succeeded,
             icons: &shared.icons,
             checking: shared.refreshing,
         })
     }
 
     pub(crate) fn emit_state(&self) {
-        let state = self.state();
-        self.send(Event::State(state));
+        let shared = self.lock_shared();
+        self.send(Event::State(self.state(
+            &shared,
+            self.now(),
+            shared.check_succeeded,
+        )));
     }
 
     /// Runs `f` on a blocking thread and waits for it, at most `limit`. When the time is up the
@@ -351,7 +383,11 @@ impl Ctx {
         if let Err(e) = prepared {
             // The folders can not be trusted: nothing is installed, and nothing is read from or
             // written to the cache, until the program is started again.
-            self.lock_shared().storage_ok = false;
+            {
+                let mut shared = self.lock_shared();
+                shared.storage_ok = false;
+                shared.last_error = Some(e.kind);
+            }
             self.send(Event::Failed { id: None, err: e });
             self.emit_state();
             return;
@@ -438,6 +474,10 @@ impl Ctx {
                     }
                 }
             }
+        } else {
+            self.lock_shared()
+                .detect_failed
+                .extend(apps.iter().map(|app| app.id.clone()));
         }
     }
 
@@ -449,14 +489,20 @@ impl Ctx {
                 return;
             }
             shared.refreshing = true;
+            shared.checked_manifests.clear();
         }
-        let flag = RefreshGuard(self.clone());
+        let mut flag = RefreshGuard {
+            ctx: self,
+            finished: false,
+        };
         self.emit_state();
         self.refresh_steps().await;
-        // The flag is down before the last state is sent, so that nothing is shown as "being
-        // checked" any longer.
+        flag.finished = true;
+        // Artwork is separate from the update check and does not delay its result.
         drop(flag);
-        self.emit_state();
+        if self.lock_shared().storage_ok {
+            self.load_images().await;
+        }
     }
 
     async fn refresh_steps(self: &Arc<Self>) {
@@ -491,8 +537,6 @@ impl Ctx {
         self.after_catalog_known().await;
         self.emit_state();
         self.fetch_offers().await;
-        self.emit_state();
-        self.load_images().await;
     }
 
     /// `latest.json` of every app that has a build for this system, a few at a time.
@@ -509,11 +553,7 @@ impl Ctx {
                 .catalog()
                 .apps
                 .iter()
-                .filter(|a| match self.target {
-                    Some(Target::WindowsX64) => a.platforms.windows_x86_64.is_some(),
-                    Some(Target::MacUniversal) => a.platforms.darwin_universal.is_some(),
-                    None => false,
-                })
+                .filter(|app| has_target(app, self.target))
                 .cloned()
                 .collect()
         };
@@ -533,7 +573,9 @@ impl Ctx {
             // A release that can not be asked now keeps what it said the last time.
             if let Ok(bytes) = fetched {
                 let manifest = parse_latest(&bytes);
-                self.lock_shared().manifests.insert(id, manifest);
+                let mut shared = self.lock_shared();
+                shared.checked_manifests.insert(id.clone());
+                shared.manifests.insert(id, manifest);
             }
         }
     }
@@ -690,6 +732,9 @@ pub(crate) async fn run(deps: AppDeps, commands: Receiver<Command>, events: Send
     let mut ticker =
         tokio::time::interval_at(tokio::time::Instant::now() + REFRESH_EVERY, REFRESH_EVERY);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut freshness_ticker = tokio::time::interval(CHECK_FRESHNESS_EVERY);
+    freshness_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_freshness = None;
     {
         let ctx = ctx.clone();
         tokio::spawn(async move { ctx.refresh().await });
@@ -711,6 +756,15 @@ pub(crate) async fn run(deps: AppDeps, commands: Receiver<Command>, events: Send
             _ = ticker.tick() => {
                 let ctx = ctx.clone();
                 tokio::spawn(async move { ctx.refresh().await });
+            }
+            _ = freshness_ticker.tick() => {
+                let shared = ctx.lock_shared();
+                let now = ctx.now();
+                let current = shared.catalog.as_ref().map(|catalog| freshness(catalog.catalog(), now));
+                if current != last_freshness {
+                    last_freshness = current;
+                    ctx.send(Event::State(ctx.state(&shared, now, shared.check_succeeded)));
+                }
             }
         }
     }
