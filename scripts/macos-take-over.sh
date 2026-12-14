@@ -23,7 +23,7 @@ dest="$3"
 archive="$handover/Hedgerow.unsigned.app.tar"
 [ -f "$archive" ] || die "no $archive"
 
-echo "$want  $archive" | shasum -a 256 -c - || die "the archive is not the one that was built"
+"$(dirname "$0")/check-hash.sh" "$want" "$archive" || die "the archive is not the one that was built"
 
 # Everything in it is inside Hedgerow.app, and nothing has a way out of it (no absolute path, no
 # `..`).

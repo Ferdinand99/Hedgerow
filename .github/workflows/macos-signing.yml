@@ -54,7 +54,7 @@ jobs:
         run: scripts/macos-build-unsigned.sh "$RUNNER_TEMP/handover"
       - name: Hash of the app
         id: handover
-        run: echo "sha256=$(cut -d' ' -f1 "$RUNNER_TEMP/handover/SHA256SUMS")" >> "$GITHUB_OUTPUT"
+        run: scripts/sha256-output.sh sha256 "$RUNNER_TEMP/handover/Hedgerow.unsigned.app.tar"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: macos-unsigned

@@ -3,6 +3,7 @@
 # `publish` job, after everything is attached and checked:
 #
 #   release-please  -> the release PR, and the draft when the PR is merged
+#   lockfile        -> refreshes Cargo.lock on the release PR (compiles nothing)
 #   preflight       -> the keys and secrets are in place (it is only told whether a secret is set,
 #                      never its value), the versions agree; builds hedgerow-tool
 #   keycheck        -> the update key belongs to the key in the launcher (the update key; compiles
@@ -26,8 +27,8 @@
 # would not be safe from a build script that ran earlier in the same job. The jobs that have a
 # secret compile nothing and have no build cache: `keycheck` and `sign` have the update key and run
 # only the tool that `preflight` built, `macos-sign` has the Apple secrets and runs only Apple's tools
-# and the scripts of this repository. The one write token (`sign`, `publish`, `release-please`) is in
-# jobs that compile nothing. What a job takes over from a job that compiled is data: it is checked
+# and the scripts of this repository. The token that writes (`release-please`, `lockfile`, `sign`,
+# `publish`) is only in jobs that compile nothing. What a job takes over from a job that compiled is data: it is checked
 # against a hash that comes as an output of the job that made it (not from the artifact itself),
 # and a file that is signed or published is looked at again before that. What is left: the crates
 # that are linked into `hedgerow-tool` run in `keycheck` and `sign` with the update key in the
@@ -209,7 +210,7 @@ jobs:
         run: cargo build --release --locked -p hedgerow-tool
       - name: Hash of the tool
         id: tool
-        run: echo "sha256=$(sha256sum target/release/hedgerow-tool | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+        run: scripts/sha256-output.sh sha256 target/release/hedgerow-tool
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: hedgerow-tool
@@ -236,7 +237,7 @@ jobs:
         env:
           TOOL_SHA256: ${{ needs.preflight.outputs.tool_sha256 }}
         run: |
-          echo "$TOOL_SHA256  tool/hedgerow-tool" | sha256sum -c -
+          scripts/check-hash.sh "$TOOL_SHA256" tool/hedgerow-tool
           chmod +x tool/hedgerow-tool
       - name: The update key belongs to the key that is built into the launcher
         env:
@@ -324,11 +325,9 @@ jobs:
           shopt -s nullglob
           installers=(out/*-setup.exe)
           [ "${#installers[@]}" -eq 1 ] || { echo "::error::expected one installer, found ${#installers[@]}"; exit 1; }
-          cd out
-          sha256sum "Hedgerow_${VERSION}_windows_x86_64.zip" > SHA256SUMS-windows
-          cat SHA256SUMS-windows
-          echo "zip=$(sha256sum "Hedgerow_${VERSION}_windows_x86_64.zip" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-          echo "installer=$(sha256sum "$(basename "${installers[0]}")" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          (cd out && sha256sum "Hedgerow_${VERSION}_windows_x86_64.zip" > SHA256SUMS-windows && cat SHA256SUMS-windows)
+          scripts/sha256-output.sh zip "out/Hedgerow_${VERSION}_windows_x86_64.zip"
+          scripts/sha256-output.sh installer "${installers[0]}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: update-windows
@@ -344,8 +343,8 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # Compiles for macOS: the universal binary, and the app made from it, NOT signed. No secret and
-  # no token: the next job takes over the app and signs it.
+  # Compiles for macOS: the universal binary, and the app made from it, NOT signed. No secret and a
+  # read-only token: the next job takes over the app and signs it.
   build-macos:
     name: Build release (macos)
     needs: [release-please, preflight, keycheck]
@@ -377,7 +376,7 @@ jobs:
         run: scripts/macos-build-unsigned.sh "$RUNNER_TEMP/handover"
       - name: Hash of the app
         id: handover
-        run: echo "sha256=$(cut -d' ' -f1 "$RUNNER_TEMP/handover/SHA256SUMS")" >> "$GITHUB_OUTPUT"
+        run: scripts/sha256-output.sh sha256 "$RUNNER_TEMP/handover/Hedgerow.unsigned.app.tar"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: macos-unsigned
@@ -443,11 +442,9 @@ jobs:
       - name: Hashes of what is handed over
         id: hashes
         run: |
-          cd out
-          shasum -a 256 Hedgerow.app.tar.gz > SHA256SUMS-macos
-          cat SHA256SUMS-macos
-          echo "targz=$(shasum -a 256 Hedgerow.app.tar.gz | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-          echo "dmg=$(shasum -a 256 "Hedgerow_${VERSION}_universal.dmg" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          (cd out && shasum -a 256 Hedgerow.app.tar.gz > SHA256SUMS-macos && cat SHA256SUMS-macos)
+          scripts/sha256-output.sh targz out/Hedgerow.app.tar.gz
+          scripts/sha256-output.sh dmg "out/Hedgerow_${VERSION}_universal.dmg"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: update-macos
@@ -506,25 +503,21 @@ jobs:
           TARGZ_SHA256: ${{ needs.macos-sign.outputs.targz_sha256 }}
           DMG_SHA256: ${{ needs.macos-sign.outputs.dmg_sha256 }}
         run: |
-          echo "$TOOL_SHA256  tool/hedgerow-tool" | sha256sum -c -
+          scripts/check-hash.sh "$TOOL_SHA256" tool/hedgerow-tool
           chmod +x tool/hedgerow-tool
           ls -la update
           if [ "$DRY" = "true" ]; then version=0.0.0-dryrun; else version="${TAG#v}"; fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
           # The hashes of the files come as outputs of the jobs that made them, not from the
-          # artifacts: a job that is run later can not change them.
+          # artifacts: a job that is run later can not change them. An output that is empty or
+          # is not a hash fails here (check-hash.sh).
           shopt -s nullglob
           installers=(update/Hedgerow_*-setup.exe)
           [ "${#installers[@]}" -eq 1 ] || { echo "::error::expected one Windows installer, found ${#installers[@]}"; exit 1; }
-          {
-            echo "$ZIP_SHA256  update/Hedgerow_${version}_windows_x86_64.zip"
-            echo "$WINDOWS_INSTALLER_SHA256  ${installers[0]}"
-            echo "$TARGZ_SHA256  update/Hedgerow.app.tar.gz"
-            echo "$DMG_SHA256  update/Hedgerow_${version}_universal.dmg"
-          } > expected.sha256
-          sha256sum -c expected.sha256
-          if [ "$DRY" = "true" ]; then version=0.0.0-dryrun; else version="${TAG#v}"; fi
-          echo "VERSION=$version" >> "$GITHUB_ENV"
+          scripts/check-hash.sh "$ZIP_SHA256" "update/Hedgerow_${version}_windows_x86_64.zip"
+          scripts/check-hash.sh "$WINDOWS_INSTALLER_SHA256" "${installers[0]}"
+          scripts/check-hash.sh "$TARGZ_SHA256" update/Hedgerow.app.tar.gz
+          scripts/check-hash.sh "$DMG_SHA256" "update/Hedgerow_${version}_universal.dmg"
           # Each file is checked against the sums that came with it, and each of the two update
           # files must be listed in the sums of its own system (a sums file that left one out would
           # check nothing for it).
@@ -535,7 +528,7 @@ jobs:
             [ -f "update/$file" ] || { echo "::error::$file was not handed over"; exit 1; }
             awk -v f="$file" '$2 == f || $2 == "*" f { found = 1 } END { exit !found }' "$sums" \
               || { echo "::error::$file is not listed in $sums"; exit 1; }
-            (cd update && sha256sum -c "${pair%%:*}")
+            (cd update && sha256sum --strict -c "${pair%%:*}")
           done
       - name: Sign the update files
         env:
@@ -616,7 +609,7 @@ jobs:
         env:
           TOOL_SHA256: ${{ needs.preflight.outputs.tool_sha256 }}
         run: |
-          echo "$TOOL_SHA256  tool/hedgerow-tool" | sha256sum -c -
+          scripts/check-hash.sh "$TOOL_SHA256" tool/hedgerow-tool
           chmod +x tool/hedgerow-tool
       # What is checked is the draft as it is on GitHub now, not what the earlier jobs had on their
       # disks: the files are downloaded from the release.
@@ -635,7 +628,7 @@ jobs:
           done < assets.list
           ls -la assets
       - name: What was attached is what the sign job made
-        run: (cd assets && sha256sum -c SHA256SUMS)
+        run: (cd assets && sha256sum --strict -c SHA256SUMS)
       - name: The installers are there, and are in the sums
         run: |
           shopt -s nullglob

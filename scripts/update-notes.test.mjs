@@ -72,8 +72,23 @@ describe("plainText", () => {
 
   it("keeps a number that is not a reference, and plain text as it is", () => {
     assert.equal(plainText("Fixes 3 bugs (all of them)"), "Fixes 3 bugs (all of them)");
-    assert.equal(plainText("a (deadbeef) b"), "a b");
     assert.equal(plainText("a (face) b"), "a (face) b");
+  });
+
+  it("does not take a word made of hex digits for a commit", () => {
+    assert.equal(plainText("The page was (defaced) and (deadbeef) stays"), "The page was (defaced) and (deadbeef) stays");
+    assert.equal(plainText("Fixed in commit a1b2c3d4"), "Fixed in");
+    assert.equal(plainText("x ([a1b2c3d](https://h/o/r/commit/a1b2c3d4))"), "x");
+    assert.equal(plainText("see [a1b2c3d](https://h/o/r/commit/a1b2c3d4e5) now"), "see  now");
+    assert.equal(plainText("closes (#12, #13)"), "closes");
+  });
+
+  it("removes italics, strike-through, entities and bare addresses", () => {
+    assert.equal(plainText("an *italic* and _another_ word, ~~gone~~ for good"), "an italic and another word, gone for good");
+    assert.equal(plainText("snake_case_name and 2 * 3 * 4 stay"), "snake_case_name and 2 * 3 * 4 stay");
+    assert.equal(plainText("Fish &amp; chips &lt;3 &#39;x&#39; &#x41;"), "Fish & chips <3 'x' A");
+    assert.equal(plainText("See https://example.org/a?b=1 for more"), "See for more");
+    assert.equal(plainText("- *a* item"), "- a item");
   });
 
   it("drops html and comments and uses the description of an image", () => {

@@ -971,7 +971,7 @@ fn a_download_that_is_only_a_guess_is_taken_back_when_the_backend_says_nothing(
         SelfTone::Busy
     );
     h.cx.executor()
-        .advance_clock(std::time::Duration::from_secs(100));
+        .advance_clock(std::time::Duration::from_secs(400));
     h.cx.run_until_parked();
     let view = h.root(|v, cx| v.self_update_view(cx)).unwrap();
     assert_eq!(view.tone, SelfTone::Offer);
@@ -983,6 +983,23 @@ fn a_download_that_is_only_a_guess_is_taken_back_when_the_backend_says_nothing(
 }
 
 #[gpui::test]
+fn a_download_that_waits_in_line_behind_a_check_is_still_believed_after_two_minutes(
+    cx: &mut TestAppContext,
+) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.push(offered("1.2.0", ""));
+    h.root(|v, cx| v.on_self_install(cx));
+    h.cx.executor()
+        .advance_clock(std::time::Duration::from_secs(150));
+    h.cx.run_until_parked();
+    assert_eq!(
+        h.root(|v, cx| v.self_update_view(cx)).unwrap().tone,
+        SelfTone::Busy
+    );
+}
+
+#[gpui::test]
 fn a_download_that_the_backend_answers_is_not_taken_back(cx: &mut TestAppContext) {
     let mut h = Harness::new(cx, Locale::En);
     h.push(Event::State(state()));
@@ -990,7 +1007,7 @@ fn a_download_that_the_backend_answers_is_not_taken_back(cx: &mut TestAppContext
     h.root(|v, cx| v.on_self_install(cx));
     h.push(self_update(SelfUpdateState::Installing));
     h.cx.executor()
-        .advance_clock(std::time::Duration::from_secs(100));
+        .advance_clock(std::time::Duration::from_secs(400));
     h.cx.run_until_parked();
     assert_eq!(
         h.root(|v, cx| v.self_update_view(cx)).unwrap().text,

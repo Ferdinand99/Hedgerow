@@ -44,8 +44,8 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-
 use std::time::{Duration, Instant};
+
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use hedgerow_core::{
@@ -643,6 +643,12 @@ impl Ctx {
             self.announce_current();
             return;
         }
+        // The window shows the install as begun at once; this is what confirms it, before anything
+        // that can take long (the release is asked for again, the folder is looked at).
+        self.announce(SelfUpdateState::Downloading {
+            received: 0,
+            total: None,
+        });
         match self.install_self_inner().await {
             Ok(true) => self.announce(SelfUpdateState::Ready),
             Ok(false) => self.announce(SelfUpdateState::UpToDate),
@@ -761,8 +767,9 @@ impl Ctx {
 
         let version = offer.version.clone();
         {
-            // No time limit: this is work on the local disk, and the run guard of the caller is held
-            // until it is over, so a second install can not start beside one that is still going.
+            // No time limit: this is work on the local disk, and the worker takes no other command
+            // until this one is over, so a second install can not start beside one that is still
+            // going.
             let place = place.clone();
             tokio::task::spawn_blocking(move || {
                 // Removed after the verified file is closed (the artifact is consumed).

@@ -27,8 +27,11 @@ const MAX_TOASTS: usize = 3;
 /// How long an answer to "Check for updates" ("up to date") stays before it goes away.
 const SELF_ANSWER_FOR: Duration = Duration::from_secs(8);
 /// How long the window believes in a download that it has shown as begun without hearing the
-/// backend. The backend answers every command, so this only covers a backend that is gone.
-const SELF_GUESS_FOR: Duration = Duration::from_secs(90);
+/// backend. The backend confirms an install as soon as it takes it up, but it takes commands one at
+/// a time, so the install can wait behind a check that is running (two minutes at most when the
+/// release host does not answer). Five minutes is longer than that, and only covers a backend that
+/// is gone.
+const SELF_GUESS_FOR: Duration = Duration::from_secs(300);
 
 /// A message at the bottom of the window.
 #[derive(Debug, Clone, PartialEq, Eq)]
