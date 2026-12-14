@@ -5,7 +5,9 @@ use gpui::{
     anchored, deferred, div, prelude::*, px, Anchor, AnyElement, Context, Div, FocusHandle,
     FontWeight, IntoElement, Role, Stateful, Window,
 };
-use hedgerow_ui_model::{card_model_for, notes_lines, notes_title, t, tf, Activity, CardModel};
+use hedgerow_ui_model::{
+    card_model_for, notes_title, notes_view, t, tf, Activity, CardModel, NoteLine,
+};
 
 use super::app_card::menu_panel;
 use super::components::{button, ButtonKind};
@@ -281,14 +283,30 @@ impl RootView {
                     &th,
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.on_self_install(cx)));
-                // Plain text, line by line: nothing in the notes is read as markup.
-                let lines = notes_lines(&notes, locale).into_iter().map(|line| {
-                    if line.is_empty() {
-                        div().h(px(8.0)).into_any_element()
-                    } else {
-                        div().w_full().child(line).into_any_element()
-                    }
-                });
+                // Plain text, line by line: nothing in the notes is read as markup. A list item
+                // has a bullet of its own, so that a long one wraps under its first word.
+                let lines = notes_view(&notes, locale)
+                    .into_iter()
+                    .map(|line| match line {
+                        NoteLine::Blank => div().h(px(8.0)).into_any_element(),
+                        NoteLine::Heading(text) => div()
+                            .w_full()
+                            .mt(px(2.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(th.text)
+                            .child(text)
+                            .into_any_element(),
+                        NoteLine::Item { text, depth } => div()
+                            .w_full()
+                            .flex()
+                            .items_start()
+                            .gap(px(8.0))
+                            .pl(px(8.0 + 16.0 * f32::from(depth)))
+                            .child(div().flex_none().w(px(8.0)).child("\u{2022}"))
+                            .child(div().flex_1().min_w_0().child(text))
+                            .into_any_element(),
+                        NoteLine::Text(text) => div().w_full().child(text).into_any_element(),
+                    });
                 let ring = th.brand;
                 let notes_stop = handles.get(2).cloned();
                 body = Some(

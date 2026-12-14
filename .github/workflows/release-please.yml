@@ -311,6 +311,17 @@ jobs:
           cargo packager --release --formats nsis
           scripts/package-launcher.sh windows-zip "$VERSION" target/release/hedgerow.exe LICENSE THIRD-PARTY-NOTICES out
           ls -la out
+      # cargo-packager names the installer after the package and the version of Cargo.toml
+      # (`hedgerow_0.0.0_x64-setup.exe` in a dry run), and everything after this step goes by one
+      # name, the same as the other files of the release: Hedgerow_<version>_x64-setup.exe. (The
+      # version of the program inside is the one of Cargo.toml, which release-please bumps.)
+      - name: Name the installer
+        run: |
+          shopt -s nullglob
+          made=(out/*-setup.exe)
+          [ "${#made[@]}" -eq 1 ] || { echo "::error::cargo-packager made ${#made[@]} installers, expected one"; exit 1; }
+          mv "${made[0]}" "out/Hedgerow_${VERSION}_x64-setup.exe"
+          ls -la out
       - name: The release binary has no test hooks
         run: |
           # The smoke mode of CI draws the window into a file and exits; it must not be in a release.

@@ -2,20 +2,30 @@
 
 Hedgerow is the official desktop launcher for the Hedgerow apps. It shows a signed catalog of the official apps and installs, opens, updates and uninstalls them, using only files that are verified against the Hedgerow keys. It also updates itself the same way.
 
-It runs on Windows (x64) and macOS (universal, macOS 11 or newer) and is written in Rust with [gpui](https://www.gpui.rs).
+It runs on Windows and macOS and is written in Rust with [gpui](https://www.gpui.rs).
+
+![The main window of Hedgerow in the dark theme: the side menu with Home, All apps and Updates, and the library as a list with Open and Update buttons. The apps shown are demo data.](docs/images/main-window-dark.png)
+
+_The main window (dark theme, with demo data)._
 
 > **Status: early development.** The window shows the signed catalog, and it installs, updates, opens and removes the official apps. Expect rough edges.
 
 ## Download
 
-Releases are published on the [GitHub Releases](https://github.com/Ferdinand99/Hedgerow/releases) page: an installer for Windows and a disk image for macOS.
+Download the latest version from the [Releases page](https://github.com/Ferdinand99/Hedgerow/releases/latest): an installer for Windows and a disk image for macOS. Hedgerow then updates itself.
+
+### System requirements
+
+- **Windows:** Windows 10 or Windows 11, 64-bit (x64).
+- **macOS:** macOS 11 (Big Sur) or newer, on Apple silicon and Intel Macs (one universal app).
+- An internet connection: the catalog and the apps are downloaded over HTTPS.
 
 Move Hedgerow to the Applications folder before you start it for the first time, so that it can update itself there.
 
 ### The first start: SmartScreen and Gatekeeper
 
-- **macOS:** the app is signed with a Developer ID certificate and notarized by Apple, so Gatekeeper opens it without a warning.
 - **Windows:** the installer is not code-signed yet, so SmartScreen shows "Windows protected your PC" the first time. Choose **More info**, then **Run anyway**.
+- **macOS:** the app is signed with a Developer ID certificate and notarized by Apple, so Gatekeeper opens it without a warning.
 
 How the signing works, and what is checked, is in [docs/signing.md](docs/signing.md); how the launcher updates itself is in [docs/updates.md](docs/updates.md).
 
