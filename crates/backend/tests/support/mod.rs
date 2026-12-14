@@ -253,6 +253,9 @@ pub const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x
 
 // ---- the platform ----------------------------------------------------------------------------
 
+type DetectHook =
+    dyn Fn(Option<Installation>) -> Result<Option<Installation>, PlatformError> + Send + Sync;
+
 #[derive(Default)]
 pub struct FakeInner {
     pub installed: Mutex<Vec<Version>>,
@@ -269,6 +272,7 @@ pub struct FakeInner {
     pub name_taken: AtomicBool,
     /// Called every time the platform is asked whether the app runs.
     pub running_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    pub detect_hook: Mutex<Option<Arc<DetectHook>>>,
 }
 
 /// A platform that records what it is asked to do. It only ever installs a `VerifiedArtifact`,
@@ -349,7 +353,12 @@ impl Platform for Fake {
         if app.id.as_str() != "nimble-newt" {
             return Ok(None);
         }
-        Ok(self.current())
+        let found = self.current();
+        let hook = self.0.detect_hook.lock().unwrap().clone();
+        match hook {
+            Some(hook) => hook(found),
+            None => Ok(found),
+        }
     }
 
     fn is_running(&self, _inst: &Installation) -> bool {
@@ -493,10 +502,18 @@ pub struct World {
 
 impl World {
     pub async fn start(options: Options) -> World {
+        Self::start_with_routes(options, |_| {}).await
+    }
+
+    pub async fn start_with_routes(
+        options: Options,
+        prepare_routes: impl FnOnce(&Routes),
+    ) -> World {
         let routes = Routes::default();
         let server = server(&routes).await;
         let port = server.port;
         publish(&routes, port, &options);
+        prepare_routes(&routes);
 
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");

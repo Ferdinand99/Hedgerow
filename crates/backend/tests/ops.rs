@@ -3,19 +3,38 @@
 
 mod support;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use hedgerow_backend::{
-    is_homepage_url, CatalogSource, Command, Event, OpErrorKind, OpEvent, UpdateCheckStatus,
+    is_homepage_url, CatalogSource, Command, Event, LauncherState, OpErrorKind, OpEvent,
+    UpdateCheckStatus,
 };
 use hedgerow_catalog::Freshness;
 use hedgerow_core::{AppStatus, Managed, UnavailableReason};
+use hedgerow_platform::PlatformError;
 use support::tls_server::Reply;
 use support::*;
 use url::Url;
 
 const NN: &str = "nimble-newt";
 const PP: &str = "patient-partridge";
+const NEWT_LATEST: &str =
+    "/github.com/Ferdinand99/Nimble-Newt/releases/latest/download/latest.json";
+const NEWT_ICON: &str = "/hedgerow.tools/catalog/v1/icons/nimble-newt.png";
+
+async fn refresh_apps(w: &World) -> LauncherState {
+    w.send(Command::Refresh);
+    wait_state(&w.handle, |s| {
+        s.update_check.status == UpdateCheckStatus::Checking
+    })
+    .await;
+    wait_state(&w.handle, |s| {
+        s.update_check.status != UpdateCheckStatus::Checking
+    })
+    .await
+}
 
 fn progress_of(events: &[Event]) -> Vec<OpEvent> {
     events
@@ -25,6 +44,200 @@ fn progress_of(events: &[Event]) -> Vec<OpEvent> {
             _ => None,
         })
         .collect()
+}
+
+#[tokio::test]
+async fn older_or_unusable_installer_offers_do_not_complete_the_check() {
+    let w = World::start(Options {
+        installed: Some(nsis_user("1.2.2")),
+        ..Options::default()
+    })
+    .await;
+    let first = wait_state(&w.handle, |s| {
+        s.update_check.status == UpdateCheckStatus::Complete
+    })
+    .await;
+    assert!(first.apps[0].view.actions.update);
+
+    // An old manifest first matches what is installed, then appears newer than the installation.
+    // Neither answer can overrule the newer version already named by the signed catalog.
+    publish_release(&w.routes, w.server.port, NN, "1.2.2", app_key());
+    for installed in ["1.2.2", "1.2.1"] {
+        w.fake.set_installation(Some(nsis_user(installed)));
+        w.set_clock("2026-12-14T01:00:00Z");
+        let stale = refresh_apps(&w).await;
+        assert_eq!(stale.update_check.status, UpdateCheckStatus::Incomplete);
+        assert_eq!(
+            stale.update_check.last_success,
+            first.update_check.last_success
+        );
+        assert!(stale.update_check.checked.is_empty());
+        assert!(stale.apps[0].view.latest.is_none());
+        assert!(!stale.apps[0].view.actions.update);
+    }
+
+    let wrong_kind = sign_app_file(b"fixture", app_key(), "Nimble Newt.app.tar.gz", "1.2.4");
+    for signature in [String::from("!"), wrong_kind] {
+        let manifest = serde_json::json!({
+            "version": "1.2.4",
+            "platforms": {
+                "windows-x86_64": {
+                    "signature": signature,
+                    "url": format!("https://localhost:{}/dl/{NN}/setup.exe", w.server.port),
+                },
+            },
+        });
+        w.routes.set(NEWT_LATEST, Reply::Ok(bytes_of(&manifest)));
+        let defective = refresh_apps(&w).await;
+        assert_eq!(defective.update_check.status, UpdateCheckStatus::Incomplete);
+        assert_eq!(
+            defective.update_check.last_success,
+            first.update_check.last_success
+        );
+        assert!(defective.update_check.checked.is_empty());
+        assert!(defective.apps[0].view.latest.is_none());
+        assert!(!defective.apps[0].view.actions.update);
+    }
+
+    for version in ["1.2.3", "1.2.4"] {
+        publish_release(&w.routes, w.server.port, NN, version, app_key());
+        w.set_clock("2026-12-14T02:00:00Z");
+        let fresh = refresh_apps(&w).await;
+        assert_eq!(fresh.update_check.status, UpdateCheckStatus::Complete);
+        assert_eq!(
+            fresh.update_check.last_success,
+            Some("2026-12-14T02:00:00Z".parse().unwrap())
+        );
+        assert!(fresh.update_check.checked.contains(&id(NN)));
+        assert_eq!(fresh.apps[0].view.latest, Some(ver(version)));
+        assert!(fresh.apps[0].view.actions.update);
+    }
+    assert_eq!(w.download_hits(), 0);
+}
+
+#[tokio::test]
+async fn a_late_scan_cannot_overwrite_an_install_or_resurrect_a_removed_app() {
+    assert_scan_loses_to_operation(Command::Install(id(NN)), false, false).await;
+    assert_scan_loses_to_operation(Command::Uninstall(id(NN)), false, false).await;
+    assert_scan_loses_to_operation(Command::Install(id(NN)), true, false).await;
+    assert_scan_loses_to_operation(Command::Install(id(NN)), false, true).await;
+}
+
+async fn assert_scan_loses_to_operation(command: Command, late_failure: bool, post_failure: bool) {
+    let w = World::start(Options {
+        installed: Some(nsis_user("1.2.2")),
+        ..Options::default()
+    })
+    .await;
+    let first = wait_state(&w.handle, |s| {
+        s.update_check.status == UpdateCheckStatus::Complete
+    })
+    .await;
+    let first_call = AtomicBool::new(true);
+    let captured = Arc::new(tokio::sync::Notify::new());
+    let (release, released) = mpsc::channel();
+    let released = Mutex::new(released);
+    *w.fake.0.detect_hook.lock().unwrap() = Some(Arc::new({
+        let captured = Arc::clone(&captured);
+        move |found| {
+            let first = first_call.swap(false, Ordering::SeqCst);
+            if first {
+                captured.notify_one();
+                released
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(15))
+                    .unwrap();
+            }
+            if (first && late_failure)
+                || (post_failure
+                    && found.as_ref().and_then(|i| i.version.as_ref()) == Some(&ver("1.2.3")))
+            {
+                return Err(PlatformError::Io("test detection error".into()));
+            }
+            Ok(found)
+        }
+    }));
+
+    w.set_clock("2026-12-14T03:00:00Z");
+    w.send(Command::Refresh);
+    tokio::time::timeout(Duration::from_secs(5), captured.notified())
+        .await
+        .unwrap();
+    let installing = matches!(command, Command::Install(_));
+    w.send(command);
+    let operation = w.until_end(NN).await;
+    assert!(matches!(operation.last(), Some(Event::Done { .. })));
+    release.send(()).unwrap();
+    let settled = wait_state(&w.handle, |s| {
+        s.update_check.status != UpdateCheckStatus::Checking
+    })
+    .await;
+    let app = &settled.apps[0];
+    assert!(!app.view.actions.update);
+    if post_failure {
+        assert_eq!(app.view.status, AppStatus::DetectionFailed);
+        assert_eq!(settled.update_check.status, UpdateCheckStatus::Incomplete);
+        assert_eq!(
+            settled.update_check.last_success,
+            first.update_check.last_success
+        );
+        assert!(settled.update_check.checked.is_empty());
+    } else {
+        assert_eq!(settled.update_check.status, UpdateCheckStatus::Complete);
+        assert_eq!(
+            settled.update_check.last_success,
+            Some("2026-12-14T03:00:00Z".parse().unwrap())
+        );
+        assert_eq!(settled.update_check.checked.contains(&id(NN)), installing);
+        if installing {
+            assert!(
+                matches!(&app.view.status, AppStatus::Installed { version: Some(version), .. } if *version == ver("1.2.3"))
+            );
+        } else {
+            assert_eq!(app.view.status, AppStatus::NotInstalled);
+        }
+    }
+}
+
+#[tokio::test]
+async fn repeated_checks_finish_while_a_single_image_request_is_held() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let w = World::start_with_routes(Options::default(), |routes| {
+        routes.set(
+            NEWT_ICON,
+            Reply::Held {
+                started: Arc::clone(&started),
+                release: Arc::clone(&release),
+                bytes: PNG.to_vec(),
+            },
+        );
+    })
+    .await;
+    wait_state(&w.handle, |s| {
+        s.update_check.status == UpdateCheckStatus::Complete
+    })
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        let checked = refresh_apps(&w).await;
+        assert_eq!(checked.update_check.status, UpdateCheckStatus::Complete);
+        assert!(checked.apps[0].icon.is_none());
+    }
+    let requests = || {
+        w.server
+            .requests()
+            .iter()
+            .filter(|r| r.path == NEWT_ICON)
+            .count()
+    };
+    assert_eq!(requests(), 1);
+    release.notify_one();
+    wait_state(&w.handle, |s| s.apps[0].icon.is_some()).await;
+    assert_eq!(requests(), 1);
 }
 
 #[tokio::test]

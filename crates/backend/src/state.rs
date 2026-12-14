@@ -9,8 +9,8 @@ use std::path::PathBuf;
 
 use hedgerow_catalog::{freshness, AppEntry, AppId, Freshness, NewsItem, VerifiedCatalog};
 use hedgerow_core::{
-    app_view, check_offer, select_asset, AppStatus, ArtifactError, Installation, LatestManifest,
-    Managed, Offer, Target,
+    app_view, check_offer, select_asset, signed_file_name_hint, AppStatus, ArtifactError,
+    ArtifactKind, Installation, LatestManifest, Managed, Offer, Target,
 };
 use jiff::Timestamp;
 use semver::Version;
@@ -93,6 +93,34 @@ pub(crate) fn has_target(app: &AppEntry, target: Option<Target>) -> bool {
     }
 }
 
+pub(crate) fn installer_kind(target: Target) -> ArtifactKind {
+    match target {
+        Target::WindowsX64 => ArtifactKind::NsisSetup,
+        Target::MacUniversal => ArtifactKind::AppTarGz,
+    }
+}
+
+fn check_visible_offer(
+    app: &AppEntry,
+    target: Option<Target>,
+    manifest: &LatestManifest,
+    installed: Option<&Version>,
+) -> Result<Offer, ArtifactError> {
+    if manifest.version.cmp_precedence(&app.latest_version).is_lt() {
+        return Err(ArtifactError::BelowMinVersion {
+            offered: manifest.version.clone(),
+            min: app.latest_version.clone(),
+        });
+    }
+    if let Some(target) = target {
+        let asset = select_asset(manifest, target)?;
+        // This checks the envelope and file kind. The installer still verifies the actual bytes.
+        signed_file_name_hint(&asset.signature, installer_kind(target))
+            .ok_or(ArtifactError::BadSignatureEncoding)?;
+    }
+    check_offer(manifest, &app.min_version, installed)
+}
+
 /// What `latest.json` says for one app, judged against what is installed. `None` when it has not
 /// been fetched.
 fn offer_for(
@@ -105,12 +133,7 @@ fn offer_for(
         Ok(m) => m,
         Err(e) => return Some(Err(e.clone())),
     };
-    if let Some(target) = target {
-        if let Err(e) = select_asset(manifest, target) {
-            return Some(Err(e));
-        }
-    }
-    Some(check_offer(manifest, &app.min_version, installed))
+    Some(check_visible_offer(app, target, manifest, installed))
 }
 
 /// Everything [`build_state`] reads.

@@ -25,8 +25,7 @@ use std::time::{Duration, Instant};
 use hedgerow_catalog::{AppId, Freshness};
 use hedgerow_core::{
     app_view, check_offer, parse_latest, select_asset, signed_file_name_hint, verify_artifact,
-    AppStatus, ArtifactKind, Managed, Offer, Target, UnavailableReason, MAX_ARTIFACT_BYTES,
-    MAX_LATEST_BYTES,
+    AppStatus, Managed, Offer, UnavailableReason, MAX_ARTIFACT_BYTES, MAX_LATEST_BYTES,
 };
 use tokio::sync::watch;
 use url::Url;
@@ -34,6 +33,7 @@ use url::Url;
 use crate::engine::Ctx;
 use crate::errors::{OpError, OpErrorKind};
 use crate::fsutil::ensure_private_dir;
+use crate::state::installer_kind;
 use crate::{Event, OpEvent};
 
 /// The longest a download may take in all, however slowly the bytes come.
@@ -218,10 +218,7 @@ impl Ctx {
             Offer::Available(version) => version,
         };
         let asset = select_asset(&manifest, target)?.clone();
-        let kind = match target {
-            Target::WindowsX64 => ArtifactKind::NsisSetup,
-            Target::MacUniversal => ArtifactKind::AppTarGz,
-        };
+        let kind = installer_kind(target);
 
         // The folder of this operation. The file in it carries the name the signature gives:
         // the platform code runs an installer only when its name is the signed one.
@@ -293,20 +290,18 @@ impl Ctx {
         }
         let platform = self.platform.clone();
         let entry = app.clone();
+        let platform_guard = Arc::clone(&guard);
         let installed = self
             .blocking(INSTALL_TIMEOUT, move || {
-                // Both are let go when the install is over, even if the wait for it was given up
-                // on: the slot of the app is not free while an installer runs, and the folder is
-                // removed after the file is closed (the artifact is consumed by the install).
-                let _guard = guard;
+                // The blocking task keeps the slot and files alive even if the wait times out.
+                // The artifact is closed before the folder is removed.
+                let _guard = platform_guard;
                 let _cleanup = cleanup;
                 platform.install(&entry, verified, existing.as_ref())
             })
             .await?
             .map_err(OpError::from)?;
-        self.lock_shared()
-            .installs
-            .insert(app.id.clone(), Some(installed));
+        self.record_installation(&app.id, installed);
         // What the system says now is what counts.
         let _ = self.detect_one(&app).await;
         Ok(())
@@ -387,8 +382,9 @@ impl Ctx {
         }
         let platform = self.platform.clone();
         let (entry, found) = (app.clone(), inst.clone());
+        let platform_guard = Arc::clone(&guard);
         self.blocking(UNINSTALL_TIMEOUT, move || {
-            let _guard = guard;
+            let _guard = platform_guard;
             platform.uninstall(&entry, &found)
         })
         .await?

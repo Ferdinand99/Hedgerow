@@ -59,10 +59,7 @@ pub(crate) struct Shared {
     pub catalog: Option<VerifiedCatalog>,
     pub source: CatalogSource,
     pub last_error: Option<OpErrorKind>,
-    /// What is installed, by app. An app that is not in the map has not been looked up yet.
-    pub installs: HashMap<AppId, Option<Installation>>,
-    /// Apps that the system could not say anything about the last time it was asked.
-    pub detect_failed: HashSet<AppId>,
+    installations: Installations,
     /// What `latest.json` of each app said when it was last fetched.
     pub manifests: HashMap<AppId, Result<LatestManifest, ArtifactError>>,
     pub checked_manifests: HashSet<AppId>,
@@ -76,6 +73,47 @@ pub(crate) struct Shared {
     pub storage_ok: bool,
     /// Whether the leftovers of installs that did not finish have been cleaned up (once per run).
     pub swept: bool,
+}
+
+type Detection = Result<Option<Installation>, ()>;
+
+#[derive(Default)]
+struct Installations {
+    /// An absent entry has not been looked up yet.
+    known: HashMap<AppId, Option<Installation>>,
+    failed: HashSet<AppId>,
+    /// A bulk scan must not overwrite a result published by an app operation after it began.
+    revisions: HashMap<AppId, u64>,
+}
+
+impl Installations {
+    fn revision(&self, id: &AppId) -> u64 {
+        self.revisions.get(id).copied().unwrap_or_default()
+    }
+
+    fn record(&mut self, id: &AppId, found: Detection) {
+        *self.revisions.entry(id.clone()).or_default() += 1;
+        match found {
+            Ok(found) => {
+                self.failed.remove(id);
+                self.known.insert(id.clone(), found);
+            }
+            Err(()) => {
+                self.failed.insert(id.clone());
+            }
+        }
+    }
+
+    fn record_scan(&mut self, scanned: Vec<(AppId, u64)>, found: Result<Vec<Detection>, OpError>) {
+        let mut found = found.unwrap_or_default().into_iter();
+        for (id, revision) in scanned {
+            // A timed-out scan has no answers. Only mark apps that still have the same revision.
+            let result = found.next().unwrap_or(Err(()));
+            if self.revision(&id) == revision {
+                self.record(&id, result);
+            }
+        }
+    }
 }
 
 /// Which operations are running.
@@ -97,6 +135,7 @@ pub(crate) struct Ctx {
     pub target: Option<Target>,
     pub store: CatalogStore,
     pub images: ImageCache,
+    image_requests: watch::Sender<()>,
     pub events: Sender<Event>,
     pub shared: Mutex<Shared>,
     pub busy: Mutex<Busy>,
@@ -154,7 +193,7 @@ impl Drop for RefreshGuard<'_> {
 }
 
 impl Ctx {
-    fn new(deps: AppDeps, events: Sender<Event>) -> Ctx {
+    fn new(deps: AppDeps, events: Sender<Event>, image_requests: watch::Sender<()>) -> Ctx {
         let data_dir = deps.data_dir;
         let clock: Arc<dyn Fn() -> Timestamp + Send + Sync> = Arc::from(deps.clock);
         let store = CatalogStore::new(&data_dir);
@@ -169,6 +208,7 @@ impl Ctx {
             keys: deps.keys,
             platform: Arc::from(deps.platform),
             images: ImageCache::new(data_dir.join("images")).with_clock(clock.clone()),
+            image_requests,
             data_dir,
             clock,
             launcher_version: deps.launcher_version,
@@ -179,8 +219,7 @@ impl Ctx {
                 catalog: None,
                 source: CatalogSource::Cache,
                 last_error: None,
-                installs: HashMap::new(),
-                detect_failed: HashSet::new(),
+                installations: Installations::default(),
                 manifests: HashMap::new(),
                 checked_manifests: HashSet::new(),
                 last_success: None,
@@ -237,8 +276,8 @@ impl Ctx {
             now,
             target: self.target,
             launcher_version: &self.launcher_version,
-            installs: &shared.installs,
-            detect_failed: &shared.detect_failed,
+            installs: &shared.installations.known,
+            detect_failed: &shared.installations.failed,
             manifests: &shared.manifests,
             checked_manifests: &shared.checked_manifests,
             last_success: shared.last_success,
@@ -299,7 +338,7 @@ impl Ctx {
         self: &Arc<Self>,
         id: &AppId,
         installing: bool,
-    ) -> Result<(OpGuard, watch::Receiver<bool>), OpError> {
+    ) -> Result<(Arc<OpGuard>, watch::Receiver<bool>), OpError> {
         let mut busy = self.lock_busy();
         if busy.apps.contains(id) {
             return Err(OpError::new(
@@ -320,17 +359,16 @@ impl Ctx {
         let (tx, rx) = watch::channel(false);
         busy.cancels.insert(id.clone(), tx);
         Ok((
-            OpGuard {
+            Arc::new(OpGuard {
                 ctx: self.clone(),
                 id: id.clone(),
                 installing,
-            },
+            }),
             rx,
         ))
     }
 
-    /// Looks the app up on the system and keeps what it finds. A platform that can not say
-    /// counts as not installed.
+    /// Looks the app up on the system and records even an inconclusive result or timeout.
     pub(crate) async fn detect_one(
         self: &Arc<Self>,
         app: &AppEntry,
@@ -339,19 +377,18 @@ impl Ctx {
         let entry = app.clone();
         let found = self
             .blocking(DETECT_TIMEOUT, move || platform.detect(&entry))
-            .await?;
-        let mut shared = self.lock_shared();
-        match found {
-            Ok(found) => {
-                shared.detect_failed.remove(&app.id);
-                shared.installs.insert(app.id.clone(), found.clone());
-                Ok(found)
-            }
-            Err(e) => {
-                shared.detect_failed.insert(app.id.clone());
-                Err(OpError::from(e))
-            }
-        }
+            .await
+            .and_then(|result| result.map_err(OpError::from));
+        self.lock_shared()
+            .installations
+            .record(&app.id, found.as_ref().cloned().map_err(|_| ()));
+        found
+    }
+
+    pub(crate) fn record_installation(&self, id: &AppId, installed: Installation) {
+        self.lock_shared()
+            .installations
+            .record(id, Ok(Some(installed)));
     }
 
     /// Whether the installed app runs now.
@@ -445,40 +482,27 @@ impl Ctx {
     }
 
     async fn detect_all(self: &Arc<Self>, apps: &[AppEntry]) {
+        let scanned = {
+            let shared = self.lock_shared();
+            apps.iter()
+                .map(|app| (app.id.clone(), shared.installations.revision(&app.id)))
+                .collect()
+        };
         let platform = self.platform.clone();
         let list = apps.to_vec();
         let found = self
             .blocking(DETECT_TIMEOUT, move || {
                 list.iter()
-                    .map(|app| (app.id.clone(), platform.detect(app)))
+                    .map(|app| match platform.detect(app) {
+                        Ok(installation) => Ok(installation),
+                        // No build for this system is represented as unavailable.
+                        Err(PlatformError::NotSupported) => Ok(None),
+                        Err(_) => Err(()),
+                    })
                     .collect::<Vec<_>>()
             })
             .await;
-        if let Ok(found) = found {
-            let mut shared = self.lock_shared();
-            for (id, result) in found {
-                match result {
-                    Ok(inst) => {
-                        shared.detect_failed.remove(&id);
-                        shared.installs.insert(id, inst);
-                    }
-                    // An app with no build for this system is not an error: it is shown as
-                    // unavailable.
-                    Err(PlatformError::NotSupported) => {
-                        shared.detect_failed.remove(&id);
-                        shared.installs.insert(id, None);
-                    }
-                    // The system could not say: the app is not shown as "not installed".
-                    Err(_) => {
-                        shared.detect_failed.insert(id);
-                    }
-                }
-            }
-        } else {
-            self.lock_shared()
-                .detect_failed
-                .extend(apps.iter().map(|app| app.id.clone()));
-        }
+        self.lock_shared().installations.record_scan(scanned, found);
     }
 
     /// Fetches the catalog and what follows from it. Does nothing when a refresh is running.
@@ -501,7 +525,7 @@ impl Ctx {
         // Artwork is separate from the update check and does not delay its result.
         drop(flag);
         if self.lock_shared().storage_ok {
-            self.load_images().await;
+            self.image_requests.send_replace(());
         }
     }
 
@@ -580,6 +604,20 @@ impl Ctx {
         }
     }
 
+    /// A refresh can request another pass while pictures load. Only the latest catalog needs a
+    /// pass, and no other worker can write the same cached image out of order.
+    async fn image_worker(self: &Arc<Self>, mut requests: watch::Receiver<()>) {
+        let mut shutdown = self.shutdown.subscribe();
+        tokio::select! {
+            _ = shutdown.wait_for(|stop| *stop) => {}
+            _ = async {
+                while requests.changed().await.is_ok() {
+                    self.load_images().await;
+                }
+            } => {}
+        }
+    }
+
     /// The icons first, then the drawings of the news, then the screenshots and the drawings of
     /// the apps, from the cache or the network. Drawings are fetched in their light variant only
     /// (the launcher draws them on paper in both themes).
@@ -608,7 +646,7 @@ impl Ctx {
                     .filter_map(|a| a.illustration.as_ref().map(|i| i.light.clone())),
             );
             (
-                apps.iter().map(|a| a.icon_url.clone()).collect(),
+                dedup(apps.iter().map(|a| a.icon_url.clone()).collect()),
                 dedup(news),
                 dedup(shots),
             )
@@ -727,7 +765,8 @@ enum Op {
 
 /// Runs the backend until the window drops its end of the commands.
 pub(crate) async fn run(deps: AppDeps, commands: Receiver<Command>, events: Sender<Event>) {
-    let ctx = Arc::new(Ctx::new(deps, events));
+    let (image_requests, requests) = watch::channel(());
+    let ctx = Arc::new(Ctx::new(deps, events, image_requests));
     ctx.startup().await;
     let mut ticker =
         tokio::time::interval_at(tokio::time::Instant::now() + REFRESH_EVERY, REFRESH_EVERY);
@@ -738,6 +777,10 @@ pub(crate) async fn run(deps: AppDeps, commands: Receiver<Command>, events: Send
     {
         let ctx = ctx.clone();
         tokio::spawn(async move { ctx.refresh().await });
+    }
+    {
+        let ctx = ctx.clone();
+        tokio::spawn(async move { ctx.image_worker(requests).await });
     }
     {
         let ctx = ctx.clone();
@@ -770,4 +813,27 @@ pub(crate) async fn run(deps: AppDeps, commands: Receiver<Command>, events: Send
     }
     // The window is gone: downloads that are running end, and take their partial files with them.
     ctx.shutdown.send_replace(true);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_scan_timeout_only_marks_apps_without_a_newer_result() {
+        let removed = AppId::new("nimble-newt").unwrap();
+        let untouched = AppId::new("patient-partridge").unwrap();
+        let mut installations = Installations::default();
+        let scan = vec![
+            (removed.clone(), installations.revision(&removed)),
+            (untouched.clone(), installations.revision(&untouched)),
+        ];
+        installations.record(&removed, Ok(None));
+
+        installations.record_scan(scan, Err(OpError::other("it took too long")));
+
+        assert_eq!(installations.known.get(&removed), Some(&None));
+        assert!(!installations.failed.contains(&removed));
+        assert!(installations.failed.contains(&untouched));
+    }
 }
