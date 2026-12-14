@@ -6,7 +6,7 @@ use gpui::{
     SharedString, Window,
 };
 use hedgerow_catalog::AppId;
-use hedgerow_ui_model::{detail_model_for, t, Activity, PrimaryAction};
+use hedgerow_ui_model::{detail_model_for, t, tf, Activity, PrimaryAction};
 
 use super::app_card::status_line;
 use super::components::{app_icon, button, icon, picture_top_left, progress_bar, ButtonKind};
@@ -39,7 +39,12 @@ impl RootView {
                 } else {
                     model.progress.get(id).map(Activity::Op)
                 };
-                let detail = detail_model_for(card, target, locale, dark, activity);
+                let news = model
+                    .state
+                    .as_ref()
+                    .map(|s| s.news.as_slice())
+                    .unwrap_or(&[]);
+                let detail = detail_model_for(card, target, locale, dark, activity, news);
                 let icon_picture = model.picture(&card.entry.icon_url).cloned();
                 let shots: Vec<(Picture, String)> = detail
                     .screenshots
@@ -50,10 +55,21 @@ impl RootView {
             })
         };
 
+        // Back goes to the page the app was opened from.
+        let back_to = self.back_to.clone();
+        let back_name = t(
+            locale,
+            match back_to {
+                Page::Home => "nav.home",
+                Page::Updates => "nav.updates",
+                Page::Settings => "nav.settings",
+                _ => "nav.all_apps",
+            },
+        );
         let back = div()
             .id("detail-back")
             .role(Role::Link)
-            .aria_label(t(locale, "detail.back"))
+            .aria_label(tf(locale, "detail.back_to", &[("page", back_name)]))
             .focusable()
             .tab_stop(true)
             .flex()
@@ -66,8 +82,8 @@ impl RootView {
             .hover(|s| s.text_color(th.link_hover))
             .focus_visible(|s| s.underline())
             .child(icon("icons/chevron-left.svg", 14.0, th.link))
-            .child(t(locale, "detail.back"))
-            .on_click(cx.listener(|this, _, _, cx| this.go(Page::AllApps, cx)));
+            .child(back_name)
+            .on_click(cx.listener(move |this, _, _, cx| this.go(back_to.clone(), cx)));
 
         let Some((detail, icon_picture, shots)) = data else {
             return div()
@@ -238,6 +254,47 @@ impl RootView {
                             alt,
                         ))
                 }));
+        let whats_new = detail.whats_new.clone().map(|news| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .id("detail-whats-new")
+                                .role(Role::Heading)
+                                .aria_level(2)
+                                .aria_label(t(locale, "detail.whats_new"))
+                                .text_size(px(18.0))
+                                .font_weight(FontWeight::BOLD)
+                                .child(t(locale, "detail.whats_new")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .text_color(th.text_secondary)
+                                .child(news.meta),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(14.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(news.title),
+                )
+                .child(
+                    div()
+                        .text_size(px(14.0))
+                        .line_height(px(21.0))
+                        .text_color(with_alpha(th.text, 0.86))
+                        .child(news.text),
+                )
+        });
         let about = div()
             .flex()
             .flex_col()
@@ -286,6 +343,15 @@ impl RootView {
                 .border_color(th.line)
                 .children(children)
         };
+        // Only an app that Hedgerow installed has had its signature checked.
+        let (signature_title, signature_text) = if detail.signature_checked {
+            ("detail.signature.title", "detail.signature.text")
+        } else {
+            (
+                "detail.signature.title_unsigned",
+                "detail.signature.text_unsigned",
+            )
+        };
         let signature = div()
             .flex()
             .gap(px(12.0))
@@ -312,12 +378,12 @@ impl RootView {
                     .child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(t(locale, "detail.signature.title")),
+                            .child(t(locale, signature_title)),
                     )
                     .child(
                         div()
                             .text_color(th.text_secondary)
-                            .child(t(locale, "detail.signature.text")),
+                            .child(t(locale, signature_text)),
                     ),
             );
 
@@ -372,15 +438,6 @@ impl RootView {
                 .flex_col()
                 .children(rows)
                 .into_any_element()]))
-            .when_some(detail.managed_note.clone(), |d, note| {
-                d.child(
-                    div()
-                        .px(px(4.0))
-                        .text_size(px(13.0))
-                        .text_color(th.text_secondary)
-                        .child(note),
-                )
-            })
             .child(signature)
             .child(
                 div()
@@ -415,6 +472,7 @@ impl RootView {
                             .flex_col()
                             .gap(px(22.0))
                             .child(screenshots)
+                            .children(whats_new)
                             .child(about),
                     )
                     .child(aside),

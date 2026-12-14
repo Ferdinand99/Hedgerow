@@ -4,7 +4,7 @@
 //! one, what the progress says) are tested here without a window.
 
 use hedgerow_backend::{AppCard, OpEvent};
-use hedgerow_catalog::{AppId, License, Localized, Theme};
+use hedgerow_catalog::{AppId, License, Localized, NewsItem, Theme};
 use hedgerow_core::{AppStatus, Managed, Target, UnavailableReason};
 use url::Url;
 
@@ -97,7 +97,7 @@ pub struct CardModel {
     pub menu: Vec<MenuItem>,
 }
 
-fn chip_for(status: &AppStatus, locale: Locale) -> (Chip, String) {
+fn chip_for(status: &AppStatus, target: Option<Target>, locale: Locale) -> (Chip, String) {
     let versioned = |key: &str, unknown: &str, version: Option<&semver::Version>| match version {
         Some(v) => tf(locale, key, &[("version", &v.to_string())]),
         None => t(locale, unknown).to_string(),
@@ -120,11 +120,19 @@ fn chip_for(status: &AppStatus, locale: Locale) -> (Chip, String) {
             ),
             Managed::ByStore => (
                 Chip::ManagedByStore,
-                versioned(
-                    "chip.managed_store",
-                    "chip.managed_store_unknown",
-                    version.as_ref(),
-                ),
+                if target == Some(Target::MacUniversal) {
+                    versioned(
+                        "chip.managed_store_mac",
+                        "chip.managed_store_mac_unknown",
+                        version.as_ref(),
+                    )
+                } else {
+                    versioned(
+                        "chip.managed_store",
+                        "chip.managed_store_unknown",
+                        version.as_ref(),
+                    )
+                },
             ),
         },
         AppStatus::UpdateAvailable { latest, .. } => (
@@ -198,7 +206,7 @@ pub fn card_model_for(
 ) -> CardModel {
     let view = &card.view;
     let actions = view.actions;
-    let (chip, chip_label) = chip_for(&view.status, locale);
+    let (chip, chip_label) = chip_for(&view.status, target, locale);
     let busy = activity.is_some();
     let uninstalling = matches!(activity, Some(Activity::Uninstalling));
 
@@ -310,6 +318,20 @@ pub struct DetailModel {
     pub badges: Vec<String>,
     /// The rows of the panel about the app (label, value).
     pub info_rows: Vec<(String, String)>,
+    /// The newest news item of the catalog that is about this app, for the "What's new" section.
+    pub whats_new: Option<WhatsNew>,
+    /// Whether Hedgerow has checked a signature for what is on the disk (an app that the launcher
+    /// installed); an app that is not installed only has a publisher that signs.
+    pub signature_checked: bool,
+}
+
+/// The "What's new" section of the page of an app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WhatsNew {
+    /// `Version 0.6.0 · 2026-12-12`, or just the date when the version is not known.
+    pub meta: String,
+    pub title: String,
+    pub text: String,
 }
 
 pub fn detail_model(
@@ -319,7 +341,7 @@ pub fn detail_model(
     dark: bool,
     progress: Option<&OpEvent>,
 ) -> DetailModel {
-    detail_model_for(card, target, locale, dark, progress.map(Activity::Op))
+    detail_model_for(card, target, locale, dark, progress.map(Activity::Op), &[])
 }
 
 pub fn detail_model_for(
@@ -328,6 +350,7 @@ pub fn detail_model_for(
     locale: Locale,
     dark: bool,
     activity: Option<Activity<'_>>,
+    news: &[NewsItem],
 ) -> DetailModel {
     let model = card_model_for(card, target, locale, activity);
     let entry = &card.entry;
@@ -358,9 +381,20 @@ pub fn detail_model_for(
         AppStatus::Installed { managed, .. } => Some(*managed),
         _ => None,
     };
+    let mac_store = target == Some(Target::MacUniversal);
     let managed_note = match managed {
         Some(Managed::ByApp) => Some(t(locale, "detail.managed_app").to_string()),
-        Some(Managed::ByStore) => Some(t(locale, "detail.managed_store").to_string()),
+        Some(Managed::ByStore) => Some(
+            t(
+                locale,
+                if mac_store {
+                    "detail.managed_store_mac"
+                } else {
+                    "detail.managed_store"
+                },
+            )
+            .to_string(),
+        ),
         _ => None,
     };
 
@@ -415,6 +449,7 @@ pub fn detail_model_for(
         let key = match managed {
             Managed::ByLauncher => "detail.updated_by_launcher",
             Managed::ByApp => "detail.updated_by_app",
+            Managed::ByStore if mac_store => "detail.updated_by_store_mac",
             Managed::ByStore => "detail.updated_by_store",
         };
         info_rows.push((
@@ -427,7 +462,43 @@ pub fn detail_model_for(
         t(locale, "detail.publisher_value").to_string(),
     ));
 
+    let whats_new = news
+        .iter()
+        .filter(|item| item.app_id.as_ref() == Some(&card.entry.id))
+        .max_by_key(|item| item.published_at)
+        .map(|item| {
+            let date = crate::format::date_label(item.published_at);
+            let meta = match &latest {
+                Some(version) => tf(
+                    locale,
+                    "detail.whats_new_meta",
+                    &[
+                        (
+                            "version",
+                            &tf(locale, "about.version", &[("version", version)]),
+                        ),
+                        ("date", &date),
+                    ],
+                ),
+                None => date,
+            };
+            WhatsNew {
+                meta,
+                title: pick(&item.title, locale).to_string(),
+                text: pick(&item.text, locale).to_string(),
+            }
+        });
+    let signature_checked = matches!(
+        view.status,
+        AppStatus::Installed {
+            managed: Managed::ByLauncher,
+            ..
+        } | AppStatus::UpdateAvailable { .. }
+    );
+
     DetailModel {
+        whats_new,
+        signature_checked,
         can_uninstall: view.actions.uninstall && activity.is_none(),
         description: pick(&entry.description, locale).to_string(),
         card: model,

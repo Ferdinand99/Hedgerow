@@ -79,3 +79,26 @@ fn the_sidebar_line_follows_the_catalog() {
         SidebarStatus::VerifiedOffline
     );
 }
+
+#[test]
+fn a_backend_that_could_not_start_says_why_and_offers_to_try_again() {
+    use hedgerow_backend::{OpError, OpErrorKind};
+    use hedgerow_ui_model::startup_banner;
+    let err = OpError::new(OpErrorKind::PermissionDenied, "detail");
+    let b = startup_banner(&err, Locale::En);
+    assert_eq!(b.kind, BannerKind::StartFailed);
+    assert!(b.retry);
+    assert!(
+        b.text.starts_with("Hedgerow could not start."),
+        "{}",
+        b.text
+    );
+    assert!(b.text.contains("not allowed"), "{}", b.text);
+    assert!(!b.text.contains("detail"));
+    let b = startup_banner(&err, Locale::Nb);
+    assert!(
+        b.text.starts_with("Hedgerow kunne ikke starte."),
+        "{}",
+        b.text
+    );
+}

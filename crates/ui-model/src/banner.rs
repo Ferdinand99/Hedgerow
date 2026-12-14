@@ -1,10 +1,11 @@
 //! The strip at the top of the window when the catalog is not as it should be, and the line at
 //! the bottom of the side menu that says how the catalog is.
 
-use hedgerow_backend::{CatalogInfo, CatalogSource};
+use hedgerow_backend::{CatalogInfo, CatalogSource, OpError};
 use hedgerow_catalog::Freshness;
 
-use crate::i18n::{t, Locale};
+use crate::errors::message_for;
+use crate::i18n::{t, tf, Locale};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BannerKind {
@@ -16,6 +17,9 @@ pub enum BannerKind {
     OfflineCache,
     /// There is none at all.
     NoCatalog,
+    /// The backend could not start (the folders of the launcher, the lock); nothing is fetched
+    /// or installed until it has been started again.
+    StartFailed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +54,20 @@ pub fn banner_model(info: Option<&CatalogInfo>, locale: Locale) -> Option<Banner
         text: t(locale, key).to_string(),
         retry: true,
     })
+}
+
+/// The banner for a backend that could not start, with what went wrong. "Try again" starts it
+/// again.
+pub fn startup_banner(err: &OpError, locale: Locale) -> BannerModel {
+    BannerModel {
+        kind: BannerKind::StartFailed,
+        text: tf(
+            locale,
+            "banner.start_failed",
+            &[("message", &message_for(err, None, locale))],
+        ),
+        retry: true,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -337,9 +337,10 @@ fn detail_says_who_updates_the_app_and_which_version() {
     assert!(own
         .info_rows
         .contains(&("Version".to_string(), "1.0.0 (latest)".to_string())));
-    assert!(own
-        .info_rows
-        .contains(&("Updated by".to_string(), "Hedgerow".to_string())));
+    assert!(own.info_rows.contains(&(
+        "Updated by".to_string(),
+        "Hedgerow and the app itself".to_string()
+    )));
 
     let msi = card_with(
         entry("b", "B", true, true),
@@ -398,4 +399,125 @@ fn detail_badges_name_the_systems_and_the_licence() {
 fn detail_has_the_description_in_the_language() {
     let d = detail_model(&installed("a", "A", "1.0.0"), WIN, Locale::Nb, false, None);
     assert_eq!(d.description, "Beskrivelse av A");
+}
+
+#[test]
+fn whats_new_is_the_newest_news_item_of_this_app() {
+    use hedgerow_ui_model::detail_model_for;
+    let app = updatable("patient-partridge", "Patient Partridge");
+    let news = vec![
+        news_item(
+            "old",
+            "Patient Partridge",
+            Some("patient-partridge"),
+            "2026-12-01T00:00:00Z",
+        ),
+        news_item(
+            "new",
+            "Patient Partridge",
+            Some("patient-partridge"),
+            "2026-12-12T00:00:00Z",
+        ),
+        news_item(
+            "other",
+            "Nimble Newt",
+            Some("nimble-newt"),
+            "2026-12-13T00:00:00Z",
+        ),
+        news_item("family", "Vigilant Vole", None, "2026-12-13T00:00:00Z"),
+    ];
+    let d = detail_model_for(&app, WIN, Locale::Nb, false, None, &news);
+    let w = d.whats_new.unwrap();
+    assert_eq!(w.title, "Patient Partridge nytt");
+    assert_eq!(w.text, "Norsk tekst");
+    assert_eq!(w.meta, "Versjon 0.6.0 · 2026-12-12");
+    let d = detail_model_for(&app, WIN, Locale::En, false, None, &news);
+    assert_eq!(d.whats_new.unwrap().meta, "Version 0.6.0 · 2026-12-12");
+}
+
+#[test]
+fn whats_new_is_left_out_when_the_app_has_no_news() {
+    use hedgerow_ui_model::detail_model_for;
+    let news = vec![news_item(
+        "other",
+        "Nimble Newt",
+        Some("nimble-newt"),
+        "2026-12-13T00:00:00Z",
+    )];
+    let d = detail_model_for(
+        &updatable("patient-partridge", "P"),
+        WIN,
+        Locale::En,
+        false,
+        None,
+        &news,
+    );
+    assert!(d.whats_new.is_none());
+    assert!(
+        detail_model(&updatable("a", "A"), WIN, Locale::En, false, None)
+            .whats_new
+            .is_none()
+    );
+}
+
+#[test]
+fn an_app_that_the_launcher_installs_is_updated_by_hedgerow_and_the_app_itself() {
+    let d = detail_model(&installed("a", "A", "1.0.0"), WIN, Locale::En, false, None);
+    assert!(d.info_rows.contains(&(
+        "Updated by".to_string(),
+        "Hedgerow and the app itself".to_string()
+    )));
+    let d = detail_model(&installed("a", "A", "1.0.0"), WIN, Locale::Nb, false, None);
+    assert!(d.info_rows.contains(&(
+        "Oppdateres".to_string(),
+        "Hedgerow og appen selv".to_string()
+    )));
+}
+
+#[test]
+fn a_store_is_the_app_store_on_a_mac_and_the_microsoft_store_on_windows() {
+    let store = |target| {
+        card_with(
+            entry("b", "B", true, true),
+            Some(target),
+            Some(installation(Some("0.5.0"), Managed::ByStore)),
+            None,
+            Freshness::Fresh,
+        )
+    };
+    let mac = store(Target::MacUniversal);
+    let m = card_model(&mac, Some(Target::MacUniversal), Locale::En, None);
+    assert_eq!(m.chip_label, "Installed 0.5.0 · App Store");
+    let d = detail_model(&mac, Some(Target::MacUniversal), Locale::En, false, None);
+    assert_eq!(d.managed_note.as_deref(), Some("Updated by the App Store"));
+    assert!(d
+        .info_rows
+        .contains(&("Updated by".to_string(), "App Store".to_string())));
+    let win = store(Target::WindowsX64);
+    let m = card_model(&win, WIN, Locale::En, None);
+    assert_eq!(m.chip_label, "Installed 0.5.0 · Microsoft Store");
+    let d = detail_model(&win, WIN, Locale::En, false, None);
+    assert_eq!(
+        d.managed_note.as_deref(),
+        Some("Updated by the Microsoft Store")
+    );
+}
+
+#[test]
+fn a_signature_is_only_said_to_be_checked_for_what_the_launcher_installed() {
+    assert!(
+        detail_model(&installed("a", "A", "1.0.0"), WIN, Locale::En, false, None).signature_checked
+    );
+    assert!(detail_model(&updatable("a", "A"), WIN, Locale::En, false, None).signature_checked);
+    assert!(
+        !detail_model(&not_installed("a", "A"), WIN, Locale::En, false, None).signature_checked
+    );
+    let msi = card_with(
+        entry("b", "B", true, true),
+        WIN,
+        Some(installation(Some("0.5.0"), Managed::ByApp)),
+        None,
+        Freshness::Fresh,
+    );
+    assert!(!detail_model(&msi, WIN, Locale::En, false, None).signature_checked);
 }

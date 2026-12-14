@@ -117,6 +117,12 @@ impl RootView {
 
         div()
             .id("news")
+            // The banner stands still while the pointer or the keyboard is in it.
+            .track_focus(&self.news_focus)
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.carousel.hover = *hovered;
+                cx.notify();
+            }))
             .role(Role::Region)
             .aria_label(t(locale, "news.region"))
             .relative()

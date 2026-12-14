@@ -2,28 +2,45 @@
 //! something before anything else can be done.
 
 use gpui::{
-    anchored, deferred, div, prelude::*, px, Anchor, AnyElement, Context, FontWeight, IntoElement,
-    Role, Window,
+    anchored, deferred, div, prelude::*, px, Anchor, AnyElement, Context, Div, FocusHandle,
+    FontWeight, IntoElement, Role, Stateful, Window,
 };
-use hedgerow_ui_model::{card_model_for, t, tf, Activity};
+use hedgerow_ui_model::{card_model_for, t, tf, Activity, CardModel};
 
 use super::app_card::menu_panel;
 use super::components::{button, ButtonKind};
-use super::root::RootView;
+use super::root::{Overlay, OverlayKind, RootView};
 use crate::model::Sheet;
 
 impl RootView {
     /// Everything that is drawn over the pages, in order from the bottom.
     pub(crate) fn render_overlays(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        let menu_card = self.menu_card(cx);
+        let sheet_open = self.model.read(cx).sheet.is_some();
+        // Whatever is on top has the keyboard: a sheet before a menu.
+        let want = if sheet_open {
+            Some((OverlayKind::Sheet, 2))
+        } else {
+            menu_card
+                .as_ref()
+                .map(|card| (OverlayKind::Menu(card.id.clone()), card.menu.len()))
+        };
+        self.sync_overlay(want, window, cx);
+        let handles = self
+            .overlay
+            .as_ref()
+            .map(|overlay| overlay.handles.clone())
+            .unwrap_or_default();
+
         let mut layers = Vec::new();
-        if let Some(menu) = self.render_menu(cx) {
-            layers.push(menu);
+        if let Some(menu) = menu_card.filter(|_| !sheet_open) {
+            layers.push(self.render_menu(&menu, &handles, cx));
         }
-        if let Some(sheet) = self.render_sheet(cx) {
+        if let Some(sheet) = self.render_sheet(&handles, cx) {
             layers.push(sheet);
         }
         let bar_open = self.model.read(cx).active_download().is_some();
@@ -33,24 +50,97 @@ impl RootView {
         layers
     }
 
-    /// The menu of a card, with a backdrop that closes it on a click anywhere else.
-    fn render_menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let open = self.menu.clone()?;
-        let th = self.theme;
-        let card = {
-            let model = self.model.read(cx);
-            let source = model.card(&open.id)?;
-            let target = model.state.as_ref().and_then(|s| s.target);
-            let activity = if model.uninstalling.contains(&open.id) {
-                Some(Activity::Uninstalling)
-            } else {
-                model.progress.get(&open.id).map(Activity::Op)
-            };
-            card_model_for(source, target, self.locale, activity)
+    /// The model of the card whose menu is open.
+    fn menu_card(&self, cx: &gpui::App) -> Option<CardModel> {
+        let open = self.menu.as_ref()?;
+        let model = self.model.read(cx);
+        let source = model.card(&open.id)?;
+        let target = model.state.as_ref().and_then(|s| s.target);
+        let activity = if model.uninstalling.contains(&open.id) {
+            Some(Activity::Uninstalling)
+        } else {
+            model.progress.get(&open.id).map(Activity::Op)
         };
+        Some(card_model_for(source, target, self.locale, activity))
+    }
+
+    /// Gives the keyboard to the menu or the sheet that has just opened (its first button), keeps
+    /// it there while it is open, and gives it back to where it was when it closes.
+    fn sync_overlay(
+        &mut self,
+        want: Option<(OverlayKind, usize)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match (self.overlay.as_ref(), want) {
+            (None, Some((kind, count))) => {
+                let restore = window.focused(cx);
+                self.open_overlay(kind, count, restore, window, cx);
+            }
+            (Some(open), Some((kind, count)))
+                if open.kind != kind || open.handles.len() != count =>
+            {
+                let restore = open.restore.clone();
+                self.open_overlay(kind, count, restore, window, cx);
+            }
+            (Some(_), None) => {
+                let Some(closed) = self.overlay.take() else {
+                    return;
+                };
+                let root = self.focus.clone();
+                window.defer(cx, move |window, cx| {
+                    match &closed.restore {
+                        Some(before) => window.focus(before, cx),
+                        None => window.focus(&root, cx),
+                    }
+                    // What had the focus may be gone (the button of a page that was left): then
+                    // the window itself takes it, or no key would reach it.
+                    window.on_next_frame(move |window, cx| {
+                        if !root.contains_focused(window, cx) {
+                            window.focus(&root, cx);
+                        }
+                    });
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn open_overlay(
+        &mut self,
+        kind: OverlayKind,
+        count: usize,
+        restore: Option<FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let handles: Vec<FocusHandle> = (0..count)
+            .map(|_| cx.focus_handle().tab_stop(true))
+            .collect();
+        if let Some(first) = handles.first().cloned() {
+            window.defer(cx, move |window, cx| window.focus(&first, cx));
+        }
+        self.overlay = Some(Overlay {
+            kind,
+            handles,
+            restore,
+        });
+    }
+
+    /// The menu of a card, with a backdrop that closes it on a click anywhere else.
+    fn render_menu(
+        &mut self,
+        card: &CardModel,
+        handles: &[FocusHandle],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(open) = self.menu.clone() else {
+            return div().into_any_element();
+        };
+        let th = self.theme;
         let root = cx.entity().downgrade();
         let at = Self::mouse_position_for_menu(open.at);
-        Some(
+        {
             deferred(
                 div()
                     .id("menu-backdrop")
@@ -71,22 +161,42 @@ impl RootView {
                             .position(at)
                             .anchor(Anchor::TopRight)
                             .snap_to_window_with_margin(px(8.0))
-                            .child(menu_panel(root, th, &card)),
+                            .child(menu_panel(root, th, card, handles)),
                     ),
             )
             .priority(10)
-            .into_any_element(),
-        )
+            .into_any_element()
+        }
     }
 
     /// A sheet in the middle of the window over a dimmed ground.
-    fn render_sheet(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_sheet(
+        &mut self,
+        handles: &[FocusHandle],
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let th = self.theme;
         let locale = self.locale;
         let sheet = self.model.read(cx).sheet.clone()?;
+        // The name is looked up when the sheet is drawn: the sheet may have been opened before
+        // the catalog was known.
+        let name_of = |id: &hedgerow_catalog::AppId, stored: &str, cx: &gpui::App| {
+            self.model
+                .read(cx)
+                .card(id)
+                .map(|card| card.entry.name.clone())
+                .unwrap_or_else(|| stored.to_string())
+        };
+        let (safe, other) = (handles.first().cloned(), handles.get(1).cloned());
+        // The buttons of the sheet are the stops of the keyboard while it is open.
+        let track = |button: Stateful<Div>, handle: &Option<FocusHandle>| match handle {
+            Some(handle) => button.track_focus(handle),
+            None => button,
+        };
 
         let (title, text, buttons): (String, String, Vec<AnyElement>) = match sheet {
-            Sheet::CloseApp { name, retry, .. } => {
+            Sheet::CloseApp { id, name, retry } => {
+                let name = name_of(&id, &name, cx);
                 let retry_button = button(
                     "sheet-retry",
                     t(locale, "common.retry"),
@@ -110,10 +220,14 @@ impl RootView {
                 (
                     tf(locale, "sheet.close.title", &[("app", &name)]),
                     tf(locale, "sheet.close.text", &[("app", &name)]),
-                    vec![close.into_any_element(), retry_button.into_any_element()],
+                    vec![
+                        track(close, &safe).into_any_element(),
+                        track(retry_button, &other).into_any_element(),
+                    ],
                 )
             }
             Sheet::ConfirmUninstall { id, name } => {
+                let name = name_of(&id, &name, cx);
                 let confirm = button(
                     "sheet-uninstall",
                     t(locale, "sheet.uninstall.confirm"),
@@ -135,7 +249,10 @@ impl RootView {
                 (
                     tf(locale, "sheet.uninstall.title", &[("app", &name)]),
                     t(locale, "sheet.uninstall.text").to_string(),
-                    vec![cancel.into_any_element(), confirm.into_any_element()],
+                    vec![
+                        track(cancel, &safe).into_any_element(),
+                        track(confirm, &other).into_any_element(),
+                    ],
                 )
             }
         };

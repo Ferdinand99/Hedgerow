@@ -82,3 +82,35 @@ fn the_aspect_comes_from_the_header() {
     );
     assert_eq!(picture_aspect(b"<svg></svg>"), None);
 }
+
+#[test]
+fn a_document_type_that_hides_its_subset_behind_a_quoted_greater_than_is_refused() {
+    let svg =
+        r#"<!DOCTYPE svg SYSTEM "a>" [<!ATTLIST image href CDATA "C:/x.png">]><svg><image/></svg>"#;
+    assert_eq!(sniff_picture(svg.as_bytes()), None);
+    assert_eq!(
+        sniff_picture(b"<!DOCTYPE svg [<!ELEMENT a ANY>]><svg/>"),
+        None
+    );
+    // A plain document type is fine.
+    let plain = r#"<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><svg/>"#;
+    assert_eq!(sniff_picture(plain.as_bytes()), Some(PictureKind::Svg));
+}
+
+#[test]
+fn a_drawing_that_repeats_parts_without_end_is_refused() {
+    let many = format!("<svg>{}</svg>", "<use href=\"#a\"/>".repeat(60));
+    assert_eq!(sniff_picture(many.as_bytes()), None);
+    let some = format!("<svg>{}</svg>", "<use href=\"#a\"/>".repeat(10));
+    assert_eq!(sniff_picture(some.as_bytes()), Some(PictureKind::Svg));
+    let filters = format!("<svg>{}</svg>", "<filter id=\"f\"/>".repeat(6));
+    assert_eq!(sniff_picture(filters.as_bytes()), None);
+}
+
+#[test]
+fn an_html_page_with_a_drawing_in_it_is_not_a_picture() {
+    assert_eq!(
+        sniff_picture(b"<!DOCTYPE html><html><body><svg></svg></body></html>"),
+        None
+    );
+}

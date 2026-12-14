@@ -15,14 +15,16 @@ pub mod news;
 pub mod picture;
 pub mod theme;
 
-pub use banner::{banner_model, sidebar_status, BannerKind, BannerModel, SidebarStatus};
+pub use banner::{
+    banner_model, sidebar_status, startup_banner, BannerKind, BannerModel, SidebarStatus,
+};
 pub use cards::{
     card_model, card_model_for, detail_model, detail_model_for, pick, Activity, ButtonModel,
-    CardModel, Chip, DetailModel, MenuAction, MenuItem, PrimaryAction, ProgressModel,
+    CardModel, Chip, DetailModel, MenuAction, MenuItem, PrimaryAction, ProgressModel, WhatsNew,
 };
 pub use errors::message_for;
 pub use i18n::{match_locale, t, tf, Locale, EN_JSON, NB_JSON};
 pub use library::{filter_apps, library, updates, DownloadBarModel};
 pub use news::{news_slides, welcome_slide, NewsAction, NewsSlide};
 pub use picture::{picture_aspect, sniff_picture, PictureKind};
-pub use theme::{contrast, Metrics, Palette, Paper, Rgba, DARK, LIGHT, METRICS, PAPER};
+pub use theme::{contrast, focus_ring, Metrics, Palette, Paper, Rgba, DARK, LIGHT, METRICS, PAPER};

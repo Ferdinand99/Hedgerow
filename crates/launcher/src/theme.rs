@@ -99,6 +99,16 @@ pub fn with_alpha(c: Rgba, a: f32) -> Rgba {
 }
 
 impl Theme {
+    /// The colour of the keyboard focus ring: on a control filled with the brand colour it is the
+    /// colour of the text on it (so that it shows against the fill), elsewhere the brand colour.
+    pub fn focus_ring(&self, on_brand_fill: bool) -> Rgba {
+        let p = match self.mode {
+            Mode::Light => &LIGHT,
+            Mode::Dark => &DARK,
+        };
+        color(model::focus_ring(p, on_brand_fill))
+    }
+
     /// The outline of a button: a little stronger than the lines between things.
     pub fn line_strong(&self) -> Rgba {
         match self.mode {

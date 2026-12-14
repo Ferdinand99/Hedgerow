@@ -17,7 +17,7 @@ impl RootView {
             (
                 model.state.as_ref().map(|s| s.launcher_version.to_string()),
                 model.state.as_ref().and_then(|s| s.catalog.clone()),
-                model.state.is_none() || model.refreshing,
+                (model.state.is_none() || model.refreshing) && model.startup_error.is_none(),
             )
         };
         let version = version.unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());

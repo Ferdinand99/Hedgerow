@@ -11,15 +11,16 @@ use gpui::{
     div, point, prelude::*, px, Context, Entity, FocusHandle, FontWeight, KeyDownEvent, Pixels,
     Point, Subscription, Window,
 };
-use hedgerow_backend::Command;
+use hedgerow_backend::{BackendHandle, Command, OpError};
 use hedgerow_catalog::AppId;
-use hedgerow_ui_model::{banner_model, card_model, library, Locale, PrimaryAction};
+use hedgerow_ui_model::{banner_model, card_model, library, startup_banner, Locale, PrimaryAction};
 
 use crate::actions::{
     CloseOverlay, FocusNext, FocusPrev, FocusSearch, Quit, RefreshCatalog, ROOT_CONTEXT,
 };
 use crate::assets::FONT_FAMILY;
 use crate::model::{LauncherModel, Sheet};
+use crate::motion;
 use crate::theme::Theme;
 
 /// The page of the window that is open.
@@ -52,7 +53,30 @@ pub struct Carousel {
     pub index: usize,
     /// Goes on by itself until the user has used a button of the banner.
     pub auto: bool,
+    /// The pointer is over the banner: it stands still.
+    pub hover: bool,
+    /// The keyboard is in the banner: it stands still (a slide that changes under the focus
+    /// changes what a press of Enter does).
+    pub focus_within: bool,
 }
+
+/// What lies over the page and has taken the keyboard: the menu of a card or a sheet. While it is
+/// open Tab goes round its own buttons, and when it closes the focus goes back to where it was.
+pub struct Overlay {
+    pub kind: OverlayKind,
+    /// The buttons of the overlay, in order; the first one has the focus when it opens.
+    pub handles: Vec<FocusHandle>,
+    pub(crate) restore: Option<FocusHandle>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OverlayKind {
+    Menu(AppId),
+    Sheet,
+}
+
+/// Starts the backend again after it could not be started (see [`RootView::set_restart`]).
+pub type RestartBackend = fn() -> Result<BackendHandle, OpError>;
 
 /// How long a news slide stays before the next comes.
 const CAROUSEL_EVERY: Duration = Duration::from_secs(7);
@@ -62,13 +86,18 @@ pub struct RootView {
     pub(crate) theme: Theme,
     pub(crate) model: Entity<LauncherModel>,
     commands: async_channel::Sender<Command>,
+    restart: Option<RestartBackend>,
     pub(crate) page: Page,
+    /// Where the page of an app goes back to.
+    pub(crate) back_to: Page,
     pub(crate) view_mode: ViewMode,
     pub(crate) query: String,
     pub(crate) menu: Option<OpenMenu>,
     pub(crate) carousel: Carousel,
     pub(crate) focus: FocusHandle,
     pub(crate) search_focus: FocusHandle,
+    pub(crate) news_focus: FocusHandle,
+    pub(crate) overlay: Option<Overlay>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -86,25 +115,37 @@ impl RootView {
             cx.notify();
         });
         let observed = cx.observe(&model, |_, _, cx| cx.notify());
+        // The system can change the wish for less movement while the program runs; gpui is told
+        // again whenever the window is activated.
+        let activation = cx.observe_window_activation(window, |_, _, cx| {
+            cx.set_reduce_motion(motion::os_reduces_motion());
+        });
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let search_focus = cx.focus_handle().tab_stop(true);
+        let news_focus = cx.focus_handle();
         let view = RootView {
             locale,
             theme: Theme::resolve(window.appearance()),
             model,
             commands,
+            restart: None,
             page: Page::Home,
+            back_to: Page::AllApps,
             view_mode: ViewMode::Grid,
             query: String::new(),
             menu: None,
             carousel: Carousel {
                 index: 0,
                 auto: true,
+                hover: false,
+                focus_within: false,
             },
             focus,
             search_focus,
-            _subscriptions: vec![appearance, observed],
+            news_focus,
+            overlay: None,
+            _subscriptions: vec![appearance, observed, activation],
         };
         view.start_carousel(cx);
         view
@@ -116,9 +157,18 @@ impl RootView {
         &self.theme
     }
 
+    /// Tells the window how to start the backend again, for the "Try again" of a backend that
+    /// could not start.
+    pub fn set_restart(&mut self, restart: RestartBackend) {
+        self.restart = Some(restart);
+    }
+
     /// The banner for the state of the catalog, if there is one (read by the tests).
     pub fn banner(&self, cx: &gpui::App) -> Option<hedgerow_ui_model::BannerModel> {
         let model = self.model.read(cx);
+        if let Some(err) = &model.startup_error {
+            return Some(startup_banner(err, self.locale));
+        }
         let info = model.state.as_ref().and_then(|s| s.catalog.as_ref());
         // Before the first word of the backend there is nothing to say yet.
         model.state.as_ref()?;
@@ -158,9 +208,7 @@ impl RootView {
 
     /// Opens the page of an app.
     pub fn on_open_detail(&mut self, id: &AppId, cx: &mut Context<Self>) {
-        self.menu = None;
-        self.page = Page::App(id.clone());
-        cx.notify();
+        self.go(Page::App(id.clone()), cx);
     }
 
     pub fn on_open_website(&mut self, id: &AppId, cx: &mut Context<Self>) {
@@ -170,6 +218,10 @@ impl RootView {
 
     pub fn go(&mut self, page: Page, cx: &mut Context<Self>) {
         self.menu = None;
+        // The page of an app goes back to the page it was opened from.
+        if matches!(page, Page::App(_)) && !matches!(self.page, Page::App(_)) {
+            self.back_to = self.page.clone();
+        }
         self.page = page;
         cx.notify();
     }
@@ -195,9 +247,35 @@ impl RootView {
         self.send(Command::Uninstall(id.clone()), cx);
     }
 
-    /// Fetches the catalog again.
+    /// Fetches the catalog again. When the backend could not be started it is started again
+    /// first.
     pub fn on_retry(&mut self, cx: &mut Context<Self>) {
-        self.send(Command::Refresh, cx);
+        if self.model.read(cx).startup_error.is_some() {
+            self.restart_backend(cx);
+        } else {
+            self.send(Command::Refresh, cx);
+        }
+    }
+
+    fn restart_backend(&mut self, cx: &mut Context<Self>) {
+        let Some(restart) = self.restart else { return };
+        match restart() {
+            Ok(handle) => {
+                self.commands = handle.commands;
+                self.model.update(cx, |model, cx| {
+                    model.startup_error = None;
+                    model.refreshing = true;
+                    cx.notify();
+                });
+                LauncherModel::pump(&self.model, handle.events, cx);
+            }
+            Err(err) => {
+                self.model.update(cx, |model, cx| {
+                    model.startup_error = Some(err);
+                    cx.notify();
+                });
+            }
+        }
     }
 
     pub fn on_cancel_download(&mut self, id: &AppId, cx: &mut Context<Self>) {
@@ -229,6 +307,28 @@ impl RootView {
             cx.notify();
         } else {
             window.focus(&self.focus, cx);
+        }
+    }
+
+    /// Tab and Shift+Tab. While a menu or a sheet is open they go round its buttons only.
+    fn cycle_focus(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(overlay) = &self.overlay {
+            let count = overlay.handles.len();
+            if count > 0 {
+                let now = overlay.handles.iter().position(|h| h.is_focused(window));
+                let next = match now {
+                    Some(i) if forward => (i + 1) % count,
+                    Some(i) => (i + count - 1) % count,
+                    None => 0,
+                };
+                window.focus(&overlay.handles[next], cx);
+                return;
+            }
+        }
+        if forward {
+            window.focus_next(cx);
+        } else {
+            window.focus_prev(cx);
         }
     }
 
@@ -275,9 +375,15 @@ impl RootView {
     }
 
     fn on_carousel_tick(&mut self, cx: &mut Context<Self>) {
-        // Nothing moves by itself once the user has used the buttons, or when the system asks
-        // for less movement.
-        if !self.carousel.auto || cx.reduce_motion() {
+        // Nothing moves by itself once the user has used the buttons, while the pointer or the
+        // keyboard is in the banner, while another page is open, or when the system asks for less
+        // movement.
+        if !self.carousel.auto
+            || self.carousel.hover
+            || self.carousel.focus_within
+            || self.page != Page::Home
+            || cx.reduce_motion()
+        {
             return;
         }
         let count = self.slide_count(cx);
@@ -322,6 +428,7 @@ impl RootView {
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let th = self.theme;
+        self.carousel.focus_within = self.news_focus.contains_focused(window, cx);
         let sidebar = self.render_sidebar(window, cx);
         let content = self.render_content(window, cx);
         let overlays = self.render_overlays(window, cx);
@@ -337,8 +444,12 @@ impl Render for RootView {
                 cx.listener(|this, _: &FocusSearch, window, cx| this.on_focus_search(window, cx)),
             )
             .on_action(cx.listener(|this, _: &RefreshCatalog, _, cx| this.on_retry(cx)))
-            .on_action(cx.listener(|_, _: &FocusNext, window, cx| window.focus_next(cx)))
-            .on_action(cx.listener(|_, _: &FocusPrev, window, cx| window.focus_prev(cx)))
+            .on_action(
+                cx.listener(|this, _: &FocusNext, window, cx| this.cycle_focus(true, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &FocusPrev, window, cx| this.cycle_focus(false, window, cx)),
+            )
             .on_action(cx.listener(|_, _: &Quit, _, cx| cx.quit()))
             .relative()
             .size_full()

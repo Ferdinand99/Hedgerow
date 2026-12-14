@@ -22,7 +22,7 @@ use gpui::{
     WindowHandle, WindowOptions,
 };
 use hedgerow_backend::{
-    acquire_instance_lock, default_data_dir, spawn_backend, AppDeps, BackendHandle, Command, Event,
+    acquire_instance_lock, default_data_dir, spawn_backend, AppDeps, BackendHandle, Command,
     OpError, OpErrorKind,
 };
 use hedgerow_ui_model::{match_locale, t, Locale};
@@ -49,20 +49,17 @@ fn main() {
         }
         Started::Failed(err) => {
             eprintln!("hedgerow: {err}");
-            // The window opens anyway and says what is wrong; nothing is installed.
+            // The window opens anyway and says what is wrong, with a button that starts the
+            // backend again; nothing is installed meanwhile. These ends of the channels are
+            // closed, so the window hears nothing and sends nothing until the restart.
             let (commands, _closed) = async_channel::unbounded::<Command>();
-            let (events_tx, events) = async_channel::unbounded();
-            let _ = events_tx.try_send(Event::Failed {
-                id: None,
-                err: err.clone(),
-            });
+            let (_events_tx, events) = async_channel::unbounded();
             (BackendHandle { commands, events }, Some(err))
         }
     };
-    let _ = startup_error;
     gpui_platform::application()
         .with_assets(assets::Assets)
-        .run(move |cx: &mut App| start(locale, backend, cx));
+        .run(move |cx: &mut App| start(locale, backend, startup_error, cx));
 }
 
 /// Norwegian when the system language is Norwegian, else English.
@@ -110,9 +107,23 @@ fn start_backend() -> Started {
         Err(e) if e.kind == OpErrorKind::Busy => return Started::AlreadyRunning,
         Err(e) => return Started::Failed(e),
     };
+    // If the dependencies can not be made, the lock they were given is dropped with them and
+    // another launcher may start. That is harmless: it would find the same fault.
     match AppDeps::production(data_dir, lock) {
         Ok(deps) => Started::Running(spawn_backend(deps)),
         Err(e) => Started::Failed(e),
+    }
+}
+
+/// Starts the backend again, for the "Try again" of a window that opened without one.
+fn restart_backend() -> Result<BackendHandle, OpError> {
+    match start_backend() {
+        Started::Running(handle) => Ok(handle),
+        Started::AlreadyRunning => Err(OpError::new(
+            OpErrorKind::Busy,
+            "another Hedgerow is already running",
+        )),
+        Started::Failed(err) => Err(err),
     }
 }
 
@@ -144,7 +155,7 @@ fn window_options(locale: Locale, cx: &mut App) -> WindowOptions {
     }
 }
 
-fn start(locale: Locale, backend: BackendHandle, cx: &mut App) {
+fn start(locale: Locale, backend: BackendHandle, startup_error: Option<OpError>, cx: &mut App) {
     assets::load_fonts(cx);
     actions::bind_keys(cx);
     // gpui does not ask the system for less movement; the launcher does.
@@ -162,9 +173,17 @@ fn start(locale: Locale, backend: BackendHandle, cx: &mut App) {
     let BackendHandle { commands, events } = backend;
     let options = window_options(locale, cx);
     let opening = cx.open_window(options, move |window, cx| {
-        let model = cx.new(|_| LauncherModel::new(locale));
+        let model = cx.new(|_| {
+            let mut model = LauncherModel::new(locale);
+            model.startup_error = startup_error;
+            model
+        });
         LauncherModel::pump(&model, events, cx);
-        cx.new(|cx| RootView::new(locale, model, commands, window, cx))
+        cx.new(|cx| {
+            let mut root = RootView::new(locale, model, commands, window, cx);
+            root.set_restart(restart_backend);
+            root
+        })
     });
     cx.activate(true);
 

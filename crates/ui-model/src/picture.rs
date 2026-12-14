@@ -12,6 +12,10 @@ pub enum PictureKind {
     Svg,
 }
 
+/// The most `<use>` elements and `<filter>` elements that a drawing may have.
+const MAX_USE_ELEMENTS: usize = 50;
+const MAX_FILTERS: usize = 4;
+
 const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
 
 /// The kind of a picture, or `None` when the file is not a PNG and not a self-contained SVG.
@@ -34,6 +38,8 @@ pub fn svg_is_self_contained(text: &str) -> bool {
     }
     for banned in [
         "<!entity",
+        "<!attlist",
+        "<!element",
         "<script",
         "<foreignobject",
         "<feimage",
@@ -48,12 +54,23 @@ pub fn svg_is_self_contained(text: &str) -> bool {
             return false;
         }
     }
-    // A document type with an internal subset declares entities.
+    // A document type may not have an internal subset (the part in [ ... ]): it declares
+    // entities and default values of attributes. Whatever stands between `<!doctype` and the
+    // first `<svg` is looked at as a whole (it may hold no other element either), so a `>` inside a quoted system id does not end the
+    // look early.
     if let Some(start) = lower.find("<!doctype") {
-        match lower[start..].find('>') {
-            Some(end) if !lower[start..start + end].contains('[') => {}
+        let after = &lower[start + "<!doctype".len()..];
+        match after.find("<svg") {
+            Some(end) if !after[..end].contains(['[', '<']) => {}
             _ => return false,
         }
+    }
+    // A drawing that repeats a part or filters many times can hang the window or use all the
+    // memory, every time it is opened. Real drawings use a few.
+    if lower.matches("<use").count() > MAX_USE_ELEMENTS
+        || lower.matches("<filter").count() > MAX_FILTERS
+    {
+        return false;
     }
     references_stay_inside(&lower)
 }

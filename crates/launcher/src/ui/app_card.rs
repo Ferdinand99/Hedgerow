@@ -3,8 +3,8 @@
 //! methods of the root view.
 
 use gpui::{
-    div, prelude::*, px, App, ClickEvent, ElementId, FontWeight, IntoElement, Role, SharedString,
-    WeakEntity, Window,
+    div, prelude::*, px, App, ClickEvent, ElementId, FocusHandle, FontWeight, IntoElement, Role,
+    SharedString, WeakEntity, Window,
 };
 use hedgerow_backend::AppCard;
 use hedgerow_catalog::AppId;
@@ -268,7 +268,12 @@ impl RenderOnce for AppCardView {
 }
 
 /// The entries of the open menu, as buttons in a small panel.
-pub fn menu_panel(root: WeakEntity<RootView>, th: Theme, card: &CardModel) -> impl IntoElement {
+pub fn menu_panel(
+    root: WeakEntity<RootView>,
+    th: Theme,
+    card: &CardModel,
+    handles: &[FocusHandle],
+) -> impl IntoElement {
     use hedgerow_ui_model::MenuAction;
     let mut panel = div()
         .id("card-menu")
@@ -284,7 +289,7 @@ pub fn menu_panel(root: WeakEntity<RootView>, th: Theme, card: &CardModel) -> im
         .border_color(th.line_strong())
         .shadow_lg()
         .occlude();
-    for item in &card.menu {
+    for (index, item) in card.menu.iter().enumerate() {
         let (action, danger) = (item.action, item.danger);
         let id = card.id.clone();
         let weak = root.clone();
@@ -301,8 +306,7 @@ pub fn menu_panel(root: WeakEntity<RootView>, th: Theme, card: &CardModel) -> im
                 ))))
                 .role(Role::MenuItem)
                 .aria_label(item.label.clone())
-                .focusable()
-                .tab_stop(true)
+                .when_some(handles.get(index), |row, handle| row.track_focus(handle))
                 .h(px(36.0))
                 .px(px(12.0))
                 .flex()
@@ -312,7 +316,9 @@ pub fn menu_panel(root: WeakEntity<RootView>, th: Theme, card: &CardModel) -> im
                 .text_color(color)
                 .cursor_pointer()
                 .hover(|s| s.bg(th.line))
-                .focus_visible(|s| s.bg(th.brand_soft))
+                .border_1()
+                .border_color(gpui::rgba(0x00000000))
+                .focus_visible(|s| s.bg(th.brand_soft).border_color(th.brand))
                 .child(item.label.clone())
                 .on_click(move |_, _, cx| {
                     let _ = weak.update(cx, |root, cx| match action {

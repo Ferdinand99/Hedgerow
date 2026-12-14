@@ -171,3 +171,16 @@ fn the_paper_of_the_news_is_readable_in_both_themes() {
     assert!(contrast(PAPER.body, PAPER.background) >= 4.5);
     assert!(contrast(PAPER.accent, PAPER.background) >= 4.5);
 }
+
+#[test]
+fn the_focus_ring_can_be_seen_on_every_fill_it_sits_on() {
+    use hedgerow_ui_model::focus_ring;
+    for p in [&LIGHT, &DARK] {
+        // On a brand-filled control (main buttons, the selected segment): against the fill.
+        assert!(contrast(focus_ring(p, true), p.brand) >= 3.0);
+        // Everywhere else: against the surfaces it can sit on.
+        for ground in [p.bg, p.card, p.surface_raised, p.sidebar] {
+            assert!(contrast(focus_ring(p, false), ground) >= 3.0);
+        }
+    }
+}

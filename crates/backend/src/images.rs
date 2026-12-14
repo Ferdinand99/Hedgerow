@@ -74,6 +74,10 @@ fn is_svg(bytes: &[u8]) -> bool {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return false;
     };
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("<!attlist") || lower.contains("<!element") || lower.contains("<!entity") {
+        return false;
+    }
     let mut rest = text.strip_prefix('\u{feff}').unwrap_or(text);
     loop {
         rest = rest.trim_start();
@@ -88,13 +92,15 @@ fn is_svg(bytes: &[u8]) -> bool {
             };
             rest = &after[end + 3..];
         } else if let Some(after) = rest.strip_prefix("<!DOCTYPE") {
-            let Some(end) = after.find('>') else {
+            // Everything up to the first element is looked at, so a `>` inside a quoted system
+            // id does not end the look early and let an internal subset through.
+            let Some(end) = after.find("<svg") else {
                 return false;
             };
-            if after[..end].contains('[') {
+            if after[..end].contains(['[', '<']) {
                 return false;
             }
-            rest = &after[end + 1..];
+            rest = &after[end..];
         } else {
             break;
         }
@@ -220,6 +226,7 @@ mod tests {
             b"",
             b"<?xml version=\"1.0\"?><note/>",
             b"<!DOCTYPE svg [ <!ENTITY a \"b\"> ]><svg>",
+            b"<!DOCTYPE svg SYSTEM \"a>\" [<!ATTLIST image href CDATA \"C:/x.png\">]><svg><image/></svg>",
             b"<svg\xff",
         ] {
             assert_eq!(sniff(bytes), None, "{:?}", String::from_utf8_lossy(bytes));

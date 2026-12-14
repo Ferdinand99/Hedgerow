@@ -37,11 +37,6 @@ pub fn danger_color(th: &Theme) -> Rgba {
     }
 }
 
-/// The ring that shows where the keyboard is.
-fn focus_ring(th: &Theme) -> Rgba {
-    th.brand
-}
-
 /// A text button. The caller adds `on_click` (a button that can not be used gets none and is
 /// drawn dim). It is a tab stop, and Enter and Space press it.
 pub fn button(
@@ -53,7 +48,8 @@ pub fn button(
     th: &Theme,
 ) -> Stateful<Div> {
     let label: SharedString = label.into();
-    let ring = focus_ring(th);
+    // On the brand fill of a main button the ring is the colour of the text on it.
+    let ring = th.focus_ring(kind == ButtonKind::Primary);
     let base = div()
         .id(id)
         .role(Role::Button)
@@ -115,7 +111,7 @@ pub fn icon_button(
     th: &Theme,
 ) -> Stateful<Div> {
     let label: SharedString = label.into();
-    let ring = focus_ring(th);
+    let ring = th.focus_ring(false);
     div()
         .id(id)
         .role(Role::Button)
@@ -138,7 +134,8 @@ pub fn icon_button(
 }
 
 /// The line that fills while something is downloaded, or slides back and forth while the end is
-/// not known. With reduced motion the unknown one stands still, half full.
+/// not known. With reduced motion the unknown one stands still at the start of its movement (the
+/// first 35 % of the line). The value is in the label for a screen reader.
 pub fn progress_bar(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -146,12 +143,25 @@ pub fn progress_bar(
     height: f32,
     th: &Theme,
 ) -> Stateful<Div> {
-    let label: SharedString = label.into();
     let id: ElementId = id.into();
+    let label: SharedString = match fraction {
+        Some(f) => format!(
+            "{} · {} %",
+            label.into(),
+            (f.clamp(0.0, 1.0) * 100.0).floor() as u32
+        )
+        .into(),
+        None => label.into(),
+    };
     let track = div()
         .id(id.clone())
         .role(Role::ProgressIndicator)
         .aria_label(label)
+        .when_some(fraction, |d, f| {
+            d.aria_numeric_value((f.clamp(0.0, 1.0) * 100.0).floor() as f64)
+                .aria_min_numeric_value(0.0)
+                .aria_max_numeric_value(100.0)
+        })
         .h(px(height))
         .w_full()
         .flex()

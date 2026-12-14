@@ -422,7 +422,6 @@ impl Ctx {
         .map_err(OpError::from)
     }
 
-    /// Opens the page of the app on `hedgerow.tools` in the browser.
     /// Opens an address that the catalog names (a news link or the page of an app) in the
     /// browser. Anything else is refused: the window can not make the launcher open an address of
     /// its own choosing.
@@ -446,6 +445,7 @@ impl Ctx {
             .await?
     }
 
+    /// Opens the page of the app on `hedgerow.tools` in the browser.
     pub(crate) async fn open_homepage(self: &Arc<Self>, id: &AppId) -> Result<(), OpError> {
         let (app, _) = self.app_entry(id)?;
         if !is_homepage_url(&app.homepage) {

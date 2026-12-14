@@ -132,6 +132,17 @@ pub fn contrast(a: Rgba, b: Rgba) -> f64 {
     (hi + 0.05) / (lo + 0.05)
 }
 
+/// The colour of the keyboard focus ring. On a control that is filled with the brand colour the
+/// ring is the colour of the text on it, so that it shows against the fill; elsewhere it is the
+/// brand colour. Both are at least 3:1 against what they sit on (a test keeps it so).
+pub fn focus_ring(p: &Palette, on_brand_fill: bool) -> Rgba {
+    if on_brand_fill {
+        p.on_brand
+    } else {
+        p.brand
+    }
+}
+
 /// The colours of the "paper" that the drawings of the news are shown on, the same in both
 /// themes: the drawings have dark strokes, which only read on a light ground.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

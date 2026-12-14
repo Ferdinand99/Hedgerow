@@ -14,7 +14,10 @@ impl RootView {
         let th = self.theme;
         let banner = self.banner(cx)?;
         let locale = self.locale;
-        let problem = matches!(banner.kind, BannerKind::Outdated | BannerKind::ClockSuspect);
+        let problem = matches!(
+            banner.kind,
+            BannerKind::Outdated | BannerKind::ClockSuspect | BannerKind::StartFailed
+        );
         let accent = if problem { th.warn } else { th.info };
         Some(
             div()

@@ -67,6 +67,9 @@ pub struct LauncherModel {
     pub sheet: Option<Sheet>,
     /// A catalog check that the user asked for and that has not been answered yet.
     pub refreshing: bool,
+    /// Why the backend could not be started, until it has been started again. The window shows
+    /// it as a banner and does not wait for a catalog that can not come.
+    pub startup_error: Option<OpError>,
     pictures: HashMap<Url, Picture>,
     tracks: HashMap<AppId, Track>,
     /// The install or uninstall that was asked for last, by app, to be sent again after the user
@@ -85,6 +88,7 @@ impl LauncherModel {
             toasts: Vec::new(),
             sheet: None,
             refreshing: false,
+            startup_error: None,
             pictures: HashMap::new(),
             tracks: HashMap::new(),
             last_command: HashMap::new(),
@@ -238,7 +242,7 @@ impl LauncherModel {
         // The detail is for whoever reads the log; the user gets the message of the kind.
         eprintln!("hedgerow: {err}");
         self.refreshing = false;
-        let name = id.as_ref().map(|id| self.app_name(id)).unwrap_or_default();
+        let name = id.as_ref().map(|id| self.app_name(id));
         if let Some(id) = &id {
             self.progress.remove(id);
             self.uninstalling.remove(id);
@@ -247,6 +251,7 @@ impl LauncherModel {
         match (err.kind, id) {
             (OpErrorKind::AppRunning, Some(id)) => {
                 let retry = self.last_command.remove(&id);
+                let name = name.unwrap_or_else(|| id.to_string());
                 self.sheet = Some(Sheet::CloseApp { id, name, retry });
             }
             // The user stopped it themselves.
@@ -257,7 +262,7 @@ impl LauncherModel {
                 if let Some(id) = &id {
                     self.last_command.remove(id);
                 }
-                let text = message_for(&err, &name, self.locale);
+                let text = message_for(&err, name.as_deref(), self.locale);
                 self.push_toast(text, cx);
             }
         }

@@ -562,3 +562,188 @@ fn the_news_banner_without_pictures_draws_in_both_languages(cx: &mut TestAppCont
         h.draw();
     }
 }
+
+fn focused_overlay_button(h: &mut Harness) -> Option<usize> {
+    let root = h.root.clone();
+    h.cx.update(|window, cx| {
+        root.read(cx).overlay.as_ref().and_then(|o| {
+            o.handles
+                .iter()
+                .position(|handle| handle.is_focused(window))
+        })
+    })
+}
+
+#[gpui::test]
+fn a_sheet_takes_the_keyboard_and_tab_goes_round_its_buttons(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.root(|v, cx| v.on_uninstall_requested(&id("patient-partridge"), cx));
+    h.draw();
+    h.cx.run_until_parked();
+    // The safe button, Cancel, has the focus.
+    assert_eq!(focused_overlay_button(&mut h), Some(0));
+    h.cx.simulate_keystrokes("tab");
+    assert_eq!(focused_overlay_button(&mut h), Some(1));
+    // Round again, and backwards, without ever leaving the sheet.
+    h.cx.simulate_keystrokes("tab");
+    assert_eq!(focused_overlay_button(&mut h), Some(0));
+    h.cx.simulate_keystrokes("shift-tab");
+    assert_eq!(focused_overlay_button(&mut h), Some(1));
+    // Escape closes it and gives the keyboard back.
+    h.cx.simulate_keystrokes("escape");
+    h.draw();
+    h.cx.run_until_parked();
+    h.model.read_with(h.cx, |m, _| assert!(m.sheet.is_none()));
+    assert!(h.root(|v, _| v.overlay.is_none()));
+    let root_has_focus = {
+        let root = h.root.clone();
+        h.cx.update(|window, cx| root.read(cx).focus.contains_focused(window, cx))
+    };
+    assert!(root_has_focus);
+}
+
+#[gpui::test]
+fn a_menu_takes_the_keyboard_on_its_first_entry(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.root(|v, cx| {
+        v.menu = Some(super::root::OpenMenu {
+            id: id("patient-partridge"),
+            at: gpui::point(gpui::px(500.0), gpui::px(400.0)),
+        });
+        cx.notify();
+    });
+    h.draw();
+    h.cx.run_until_parked();
+    assert_eq!(focused_overlay_button(&mut h), Some(0));
+    let count = h.root(|v, _| v.overlay.as_ref().map_or(0, |o| o.handles.len()));
+    assert!(count >= 2);
+    h.cx.simulate_keystrokes("shift-tab");
+    assert_eq!(focused_overlay_button(&mut h), Some(count - 1));
+}
+
+#[gpui::test]
+fn a_backend_that_could_not_start_shows_a_banner_that_stays_and_try_again_starts_it(
+    cx: &mut TestAppContext,
+) {
+    use std::sync::Mutex;
+    static STARTED: Mutex<Option<Receiver<Command>>> = Mutex::new(None);
+    fn restart() -> Result<hedgerow_backend::BackendHandle, OpError> {
+        let (commands, command_rx) = async_channel::unbounded();
+        let (_event_tx, events) = async_channel::unbounded();
+        *STARTED.lock().unwrap() = Some(command_rx);
+        Ok(hedgerow_backend::BackendHandle { commands, events })
+    }
+
+    let mut h = Harness::new(cx, Locale::En);
+    h.model.update(h.cx, |m, _| {
+        m.startup_error = Some(OpError::new(OpErrorKind::PermissionDenied, "x"))
+    });
+    h.root(|v, _| v.set_restart(restart));
+    let banner = h.root(|v, cx| v.banner(cx)).unwrap();
+    assert_eq!(banner.kind, BannerKind::StartFailed);
+    assert!(banner.text.contains("could not start"));
+    assert!(banner.retry);
+    // No state will come, and still the banner stays; every page draws.
+    for page in [Page::Home, Page::AllApps, Page::Settings] {
+        h.root(|v, cx| v.go(page, cx));
+        h.draw();
+    }
+    h.root(|v, cx| v.on_retry(cx));
+    h.model
+        .read_with(h.cx, |m, _| assert!(m.startup_error.is_none()));
+    // Commands now go to the backend that was started.
+    h.root(|v, cx| v.send(Command::Refresh, cx));
+    let received = STARTED.lock().unwrap().take().unwrap().try_recv();
+    assert_eq!(received, Ok(Command::Refresh));
+}
+
+#[gpui::test]
+fn a_restart_that_fails_keeps_the_banner(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::Nb);
+    h.model.update(h.cx, |m, _| {
+        m.startup_error = Some(OpError::new(OpErrorKind::PermissionDenied, "x"))
+    });
+    h.root(|v, _| v.set_restart(|| Err(OpError::new(OpErrorKind::NotWritable, "still"))));
+    h.root(|v, cx| v.on_retry(cx));
+    let banner = h.root(|v, cx| v.banner(cx)).unwrap();
+    assert!(banner.text.starts_with("Hedgerow kunne ikke starte."));
+    assert!(
+        banner.text.contains("skrive til sin egen mappe"),
+        "{}",
+        banner.text
+    );
+}
+
+#[gpui::test]
+fn a_catalog_that_fails_its_signature_is_not_reported_as_an_app(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.push(Event::Failed {
+        id: None,
+        err: OpError::new(OpErrorKind::SignatureInvalid, "bad"),
+    });
+    h.model.read_with(h.cx, |m, _| {
+        let text = &m.toasts.last().unwrap().text;
+        assert!(text.contains("catalog"), "{text}");
+        assert!(!text.to_lowercase().contains("the app"), "{text}");
+    });
+}
+
+#[gpui::test]
+fn the_carousel_waits_while_the_pointer_or_the_keyboard_is_in_it_and_on_other_pages(
+    cx: &mut TestAppContext,
+) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    let tick = |h: &mut Harness| {
+        h.cx.executor()
+            .advance_clock(std::time::Duration::from_secs(8));
+        h.cx.run_until_parked();
+        h.root(|v, _| v.carousel.index)
+    };
+    h.root(|v, _| v.carousel.hover = true);
+    assert_eq!(tick(&mut h), 0);
+    h.root(|v, _| v.carousel.hover = false);
+    h.root(|v, _| v.carousel.focus_within = true);
+    assert_eq!(tick(&mut h), 0);
+    h.root(|v, _| v.carousel.focus_within = false);
+    h.root(|v, cx| v.go(Page::Settings, cx));
+    assert_eq!(tick(&mut h), 0);
+    h.root(|v, cx| v.go(Page::Home, cx));
+    assert_eq!(tick(&mut h), 1);
+}
+
+#[gpui::test]
+fn the_page_of_an_app_goes_back_to_where_it_was_opened_from(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.root(|v, cx| v.go(Page::Updates, cx));
+    h.root(|v, cx| v.on_open_detail(&id("patient-partridge"), cx));
+    assert_eq!(h.root(|v, _| v.back_to.clone()), Page::Updates);
+    // Going from one app to another keeps the first place.
+    h.root(|v, cx| v.on_open_detail(&id("nimble-newt"), cx));
+    assert_eq!(h.root(|v, _| v.back_to.clone()), Page::Updates);
+    h.draw();
+    h.root(|v, cx| v.go(Page::Home, cx));
+    h.root(|v, cx| v.on_open_detail(&id("nimble-newt"), cx));
+    assert_eq!(h.root(|v, _| v.back_to.clone()), Page::Home);
+    h.draw();
+}
+
+#[gpui::test]
+fn the_page_of_an_app_shows_what_is_new_when_the_catalog_has_news_about_it(
+    cx: &mut TestAppContext,
+) {
+    let mut h = Harness::new(cx, Locale::Nb);
+    let mut s = state();
+    let mut item = news("pp", "Patient Partridge", None);
+    item.app_id = Some(id("patient-partridge"));
+    s.news = vec![item];
+    h.push(Event::State(s));
+    h.root(|v, cx| v.on_open_detail(&id("patient-partridge"), cx));
+    h.draw();
+    h.root(|v, cx| v.on_open_detail(&id("nimble-newt"), cx));
+    h.draw();
+}

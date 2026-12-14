@@ -245,12 +245,17 @@ impl RootView {
         let th = self.theme;
         let locale = self.locale;
         let segment = |id: &'static str, label: &'static str, path: &'static str, on: bool| {
-            let ring = th.brand;
+            // On the brand fill of the selected segment the ring is the colour of its icon.
+            let ring = th.focus_ring(on);
             div()
                 .id(id)
                 .role(Role::Button)
                 .aria_label(label)
-                .aria_selected(on)
+                .aria_toggled(if on {
+                    gpui::Toggled::True
+                } else {
+                    gpui::Toggled::False
+                })
                 .focusable()
                 .tab_stop(true)
                 .w(px(34.0))
@@ -262,7 +267,7 @@ impl RootView {
                 .border_1()
                 .border_color(gpui::rgba(0x00000000))
                 .cursor_pointer()
-                .focus_visible(move |s| s.border_color(ring))
+                .focus_visible(move |s| s.border_2().border_color(ring))
                 .when(on, |d| d.bg(th.brand))
                 .when(!on, |d| d.hover(|s| s.bg(th.line)))
                 .child(icon(
@@ -308,7 +313,7 @@ impl RootView {
     }
 
     /// What a page says while the backend has not said anything, or before the catalog is in.
-    fn loading_state(&self) -> impl IntoElement {
+    fn loading_state(&self, failed: bool) -> impl IntoElement {
         let th = self.theme;
         div()
             .flex()
@@ -318,8 +323,16 @@ impl RootView {
             .justify_center()
             .gap(px(12.0))
             .text_color(th.text_secondary)
-            .child(icon("icons/refresh.svg", 24.0, th.text_secondary))
-            .child(t(self.locale, "loading.title"))
+            .child(if failed {
+                icon("icons/alert.svg", 24.0, th.warn)
+            } else {
+                icon("icons/refresh.svg", 24.0, th.text_secondary)
+            })
+            .child(if failed {
+                t(self.locale, "sidebar.missing")
+            } else {
+                t(self.locale, "loading.title")
+            })
     }
 
     fn empty_message(&self, text: &'static str) -> impl IntoElement {
@@ -354,7 +367,9 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if self.model.read(cx).state.is_none() {
-            return self.loading_state().into_any_element();
+            return self
+                .loading_state(self.model.read(cx).startup_error.is_some())
+                .into_any_element();
         }
         let locale = self.locale;
         let hour = jiff::Timestamp::now()
@@ -452,7 +467,9 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if self.model.read(cx).state.is_none() {
-            return self.loading_state().into_any_element();
+            return self
+                .loading_state(self.model.read(cx).startup_error.is_some())
+                .into_any_element();
         }
         let locale = self.locale;
         let ids = self.visible_apps(cx);
