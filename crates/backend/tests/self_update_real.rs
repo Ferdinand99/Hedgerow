@@ -23,7 +23,7 @@ mod real {
     use std::process::{Child, Command as Process};
     use std::time::{Duration, Instant};
 
-    use hedgerow_backend::{Command, SelfUpdateState, LAUNCHER_BUNDLE_ID};
+    use hedgerow_backend::{Command, SelfUpdateState};
 
     use crate::self_world::*;
     use crate::support::*;
@@ -40,9 +40,25 @@ mod real {
         path.to_string_lossy().replace('\\', "/")
     }
 
+    /// The bash of Git on Windows: `bash` alone can be the one of WSL, which is not installed on the
+    /// runners and is not what the script is written for.
+    fn bash() -> PathBuf {
+        #[cfg(windows)]
+        {
+            let roots = [std::env::var_os("ProgramFiles"), Some("C:\\Program Files".into())];
+            for root in roots.into_iter().flatten() {
+                let candidate = Path::new(&root).join("Git").join("bin").join("bash.exe");
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+        PathBuf::from("bash")
+    }
+
     /// Runs the packaging script and gives the path it prints.
     fn package(args: &[String]) -> PathBuf {
-        let output = Process::new("bash")
+        let output = Process::new(bash())
             .env("ZIP_LEVEL", "1")
             .arg(sh(&script()))
             .args(args)
@@ -195,12 +211,13 @@ mod real {
 
     #[cfg(target_os = "macos")]
     fn plist(version: &str) -> String {
+        let id = hedgerow_backend::LAUNCHER_BUNDLE_ID;
         format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleIdentifier</key><string>{LAUNCHER_BUNDLE_ID}</string>
+  <key>CFBundleIdentifier</key><string>{id}</string>
   <key>CFBundleName</key><string>Hedgerow</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>{version}</string>
