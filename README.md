@@ -4,7 +4,7 @@ Hedgerow is the official desktop launcher for the Hedgerow apps. It shows a sign
 
 It runs on Windows (x64) and macOS (universal, macOS 11 or newer) and is written in Rust with [gpui](https://www.gpui.rs).
 
-> **Status: early development.** This repository currently holds the project skeleton: a window that opens and draws, packaging, and CI. The catalog, installing and updating arrive in later versions.
+> **Status: early development.** The window shows the signed catalog, and it installs, updates, opens and removes the official apps. Expect rough edges.
 
 ## Download
 
@@ -12,16 +12,23 @@ Releases are published on the [GitHub Releases](https://github.com/Ferdinand99/H
 
 Move Hedgerow to the Applications folder before you start it for the first time, so that it can update itself there.
 
-### The first start
+### The first start: SmartScreen and Gatekeeper
 
-- **macOS:** the app is signed with a Developer ID certificate and notarized by Apple, so it opens without a warning.
+- **macOS:** the app is signed with a Developer ID certificate and notarized by Apple, so Gatekeeper opens it without a warning.
 - **Windows:** the installer is not code-signed yet, so SmartScreen shows "Windows protected your PC" the first time. Choose **More info**, then **Run anyway**.
 
 How the signing works, and what is checked, is in [docs/signing.md](docs/signing.md); how the launcher updates itself is in [docs/updates.md](docs/updates.md).
 
 ## Privacy
 
-Hedgerow has no telemetry and no account. It makes network requests only to `hedgerow.tools` (the catalog, icons and screenshots) and to GitHub (the app releases), over HTTPS.
+Hedgerow has no telemetry and no account. It makes network requests only to `hedgerow.tools` (the catalog and its signature, icons, screenshots and drawings) and to GitHub (the releases of the apps and of Hedgerow itself), over HTTPS.
+
+## Documentation
+
+- [Security model](docs/security.md): what Hedgerow trusts, how it checks it, and what it does not protect against.
+- [The catalog](docs/catalog.md): the format, the tool, the keys and what to do when a key is lost.
+- [Development guide](docs/development.md): the workspace, where tests run, demo scenarios and upgrading gpui.
+- [Design system](docs/design-system.md): tokens, components and rules for the window.
 
 ## Building
 
