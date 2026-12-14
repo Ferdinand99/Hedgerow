@@ -46,7 +46,8 @@
           "path": "tools/hedgerow-tool/Cargo.toml",
           "jsonpath": "$.package.version"
         }
-      ]
+      ],
+      "release-as": "0.1.0"
     }
   }
 }
