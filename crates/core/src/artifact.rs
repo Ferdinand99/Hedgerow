@@ -1,8 +1,8 @@
 //! The check of a downloaded file.
 //!
-//! [`verify_artifact`] is the only way to make a [`VerifiedArtifact`], and the installation and
-//! the self-update take nothing else, so a file that was not checked can not be installed: the
-//! compiler refuses it.
+//! App installation and launcher self-update both require a [`VerifiedArtifact`]. The shared
+//! verifier [`verify_artifact_with_reserve`] creates it only after all checks pass. Apps use
+//! [`verify_artifact`], the single-key wrapper.
 //!
 //! A file is accepted when all of this holds:
 //!

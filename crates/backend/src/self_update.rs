@@ -11,9 +11,9 @@
 //!    the start and every 6 hours, and when the user asks (`Command::CheckSelfUpdate`). A check
 //!    the user did not ask for is silent when the network fails, and only says so when the
 //!    signature in `latest.json` is not a signature at all.
-//! 2. `Command::InstallSelfUpdate` downloads the file for this system, checks it with
-//!    [`hedgerow_core::verify_artifact`] and puts it in place. Nothing is touched before the file
-//!    is verified.
+//! 2. `Command::InstallSelfUpdate` downloads the file for this system and verifies it with
+//!    [`hedgerow_core::artifact::verify_artifact_with_reserve`] before replacing the launcher.
+//!    The reserve key is currently disabled, so only the embedded primary key is trusted.
 //!    - Windows: `Hedgerow_<version>_windows_x86_64.zip` holds `hedgerow.exe`, `LICENSE` and
 //!      `THIRD-PARTY-NOTICES`, and nothing else is accepted. The files are unpacked into a folder
 //!      next to the program (`.hedgerow-update-<random>`), and [`windows_swap`] renames the running program
