@@ -1,7 +1,7 @@
 /* Design tokens of Hedgerow.
 
-   Taken from the token block of Vigilant Vole (MIT, same author), which Nimble Newt shares
-   too, and cut down to what the launcher draws. The names follow the Rust palette in
+   Taken from the token block of Vigilant Vole (AGPL-3.0, written by the same author, who holds
+   the rights), which Nimble Newt shares too, and cut down to what the launcher draws. The names follow the Rust palette in
    crates/ui-model/src/theme.rs; the test crates/ui-model/tests/theme.rs keeps the two equal,
    so a change here without a change there fails CI.
 
@@ -19,9 +19,18 @@
   --text: light-dark(#1d1d1f, #f5f5f7);
   --text-2: light-dark(#6e6e73, #a1a1a6);
 
-  /* Brand: links, focus, selection and the main button. Used sparingly. */
-  --brand: light-dark(#6656e8, #8b7dff);
+  /* Brand (hedge green, the launcher only: the other Hedgerow apps keep their own colour): the
+     main button, links, focus and selection. Used sparingly. */
+  --brand: light-dark(#3f7d45, #8cc084);
   --on-brand: light-dark(#ffffff, #0b0b0d);
+  --link: light-dark(#2f5f35, #a9d3a2);
+  --link-hover: light-dark(#1f4a25, #c6e3c0);
+  --brand-soft: light-dark(rgba(63, 125, 69, 0.12), rgba(140, 192, 132, 0.13));
+
+  /* The side menu and the cards sit one step off the window. */
+  --sidebar: light-dark(#ececf0, #111113);
+  --card: light-dark(#ffffff, #141416);
+  --text-muted: light-dark(#636366, #8e8e93);
 
   /* Status colours: for meaning only. */
   --ok: light-dark(#34c759, #30d158);

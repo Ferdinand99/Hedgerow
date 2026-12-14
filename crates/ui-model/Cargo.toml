@@ -1,10 +1,19 @@
 [package]
 name = "hedgerow-ui-model"
-version = "0.0.0"
+version = "0.1.1"
 edition = "2021"
 license = "PolyForm-Strict-1.0.0"
 publish = false
 description = "Texts, design tokens and view models of the Hedgerow launcher, without any UI framework"
 
 [dependencies]
+# What the window is told (the state, the progress events, the errors) and what it shows from the
+# catalog. The view models are made from these types, so this crate has no UI framework in it
+# and its tests run anywhere.
+hedgerow-backend = { path = "../backend" }
+hedgerow-catalog = { path = "../catalog" }
+hedgerow-core = { path = "../core" }
+jiff = "1"
+semver = "1"
 serde_json = "1"
+url = "2"

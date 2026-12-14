@@ -17,7 +17,7 @@ use minisign_verify::{PublicKey, Signature};
 use serde::{Deserialize, Serialize};
 
 use crate::freshness::{freshness, Freshness};
-use crate::validate::parse_and_validate;
+use crate::validate::parse_and_validate_for_launcher;
 use crate::{Catalog, CatalogError, KeyId, MAX_CATALOG_BYTES};
 
 /// The longest signature text (base64) that is looked at. A signature is about 400 characters.
@@ -337,7 +337,7 @@ pub fn load_verified(
     }
     let (key_id, key_may_revoke) =
         verify_signature_with_role(bytes, sig_b64, keys, &seen.revoked_key_ids)?;
-    let catalog = parse_and_validate(bytes)?;
+    let catalog = parse_and_validate_for_launcher(bytes)?;
     if let Some(highest) = seen.highest_seq {
         if catalog.seq < highest {
             return Err(CatalogError::Rollback {

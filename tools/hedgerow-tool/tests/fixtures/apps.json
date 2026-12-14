@@ -24,7 +24,33 @@
         "darwin_universal": { "bundle_id": "com.example.nimblenewt", "app_name": "Nimble Newt.app" }
       },
       "license": "free",
-      "features": []
+      "features": [],
+      "illustration": {
+        "light": "https://hedgerow.tools/assets/apps/nimble-newt-illustration-light.png",
+        "dark": "https://hedgerow.tools/assets/apps/nimble-newt-illustration-dark.png"
+      }
+    }
+  ],
+  "news": [
+    {
+      "id": "nn-new",
+      "app_name": "Nimble Newt",
+      "app_id": "nimble-newt",
+      "title": { "en": "Something new", "nb": "Noe nytt" },
+      "text": { "en": "A short line about it.", "nb": "En kort linje om det." },
+      "published_at": "2026-12-10T12:00:00Z",
+      "illustration": {
+        "light": "https://hedgerow.tools/assets/apps/nimble-newt-illustration-light.png",
+        "dark": "https://hedgerow.tools/assets/apps/nimble-newt-illustration-dark.png"
+      }
+    },
+    {
+      "id": "vv-news",
+      "app_name": "Vigilant Vole",
+      "title": { "en": "A server app", "nb": "En serverapp" },
+      "text": { "en": "News about an app the launcher does not install.", "nb": "Nytt om en app som startprogrammet ikke installerer." },
+      "published_at": "2026-12-11T09:30:00Z",
+      "link": "https://hedgerow.tools/Vigilant-Vole/"
     }
   ]
 }

@@ -15,7 +15,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use hedgerow_catalog::{parse_and_validate, AppEntry, Catalog, MAX_LIFETIME, SCHEMA_VERSION};
+use hedgerow_catalog::{
+    parse_and_validate, AppEntry, Catalog, NewsItem, MAX_LIFETIME, SCHEMA_VERSION,
+};
 use hedgerow_core::{
     parse_latest, select_asset_for_arch, ArtifactKind, NetError, PlatformAsset, Target,
 };
@@ -25,6 +27,7 @@ use serde::Deserialize;
 use url::Url;
 
 use crate::fetch::Fetcher;
+use crate::news;
 use crate::source::{parse_source, SourceApp};
 
 pub struct BuildOptions {
@@ -35,10 +38,13 @@ pub struct BuildOptions {
     pub artifacts: bool,
 }
 
-/// What is read of the previous catalog: only the sequence number.
+/// What is read of the previous catalog: the sequence number and the news items (which are not
+/// trusted any further than being checked again before they are used).
 #[derive(Deserialize)]
 struct Previous {
     seq: u64,
+    #[serde(default)]
+    news: Vec<serde_json::Value>,
 }
 
 pub async fn build(options: BuildOptions) -> Result<(), String> {
@@ -60,11 +66,22 @@ pub async fn build(options: BuildOptions) -> Result<(), String> {
     let source = parse_source(&source_bytes)?;
 
     let fetcher = Fetcher::new()?;
-    let previous_seq = match &options.previous {
+    let previous = match &options.previous {
         Some(location) => read_previous(&fetcher, location).await?,
         None => None,
     };
-    let seq = previous_seq.map_or(now_unix, |p| now_unix.max(p.saturating_add(1)));
+    let seq = previous
+        .as_ref()
+        .map_or(now_unix, |p| now_unix.max(p.seq.saturating_add(1)));
+    // The news items of the previous catalog that can be read; the others are not used.
+    let previous_news: Vec<NewsItem> = previous
+        .map(|p| {
+            p.news
+                .into_iter()
+                .filter_map(|v| serde_json::from_value(v).ok())
+                .collect()
+        })
+        .unwrap_or_default();
 
     let mut apps = Vec::new();
     for app in source.apps {
@@ -76,6 +93,20 @@ pub async fn build(options: BuildOptions) -> Result<(), String> {
         apps.push(entry);
     }
 
+    // The news: what is written by hand and what the news sources make of the releases.
+    let app_ids: std::collections::HashSet<&str> = apps.iter().map(|a| a.id.as_str()).collect();
+    let manual_news = source.news.into_iter().map(Into::into).collect();
+    let news = news::build_news(
+        &fetcher,
+        &source.news_sources,
+        &source.news_overrides,
+        manual_news,
+        &previous_news,
+        now,
+        &app_ids,
+    )
+    .await?;
+
     let catalog = Catalog {
         schema: SCHEMA_VERSION,
         seq,
@@ -83,6 +114,7 @@ pub async fn build(options: BuildOptions) -> Result<(), String> {
         expires_at,
         revoked_key_ids: source.revoked_key_ids,
         apps,
+        news,
     };
     let mut bytes = serde_json::to_vec_pretty(&catalog).map_err(|e| e.to_string())?;
     bytes.push(b'\n');
@@ -99,9 +131,9 @@ pub async fn build(options: BuildOptions) -> Result<(), String> {
     Ok(())
 }
 
-/// The sequence number of the previous catalog: from a file, or from an address (the published
+/// The sequence number and the news of the previous catalog: from a file, or from an address (the published
 /// catalog). An address that answers "not found" means that nothing has been published yet.
-async fn read_previous(fetcher: &Fetcher, location: &str) -> Result<Option<u64>, String> {
+async fn read_previous(fetcher: &Fetcher, location: &str) -> Result<Option<Previous>, String> {
     let bytes = if location.contains("://") {
         let url = Url::parse(location).map_err(|e| format!("--previous {location:?}: {e}"))?;
         match fetcher.published_catalog(&url).await {
@@ -117,7 +149,7 @@ async fn read_previous(fetcher: &Fetcher, location: &str) -> Result<Option<u64>,
     };
     let previous: Previous = serde_json::from_slice(&bytes)
         .map_err(|e| format!("the previous catalog {location} has no sequence number: {e}"))?;
-    Ok(Some(previous.seq))
+    Ok(Some(previous))
 }
 
 async fn build_app(

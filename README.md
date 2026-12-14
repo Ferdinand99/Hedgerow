@@ -2,30 +2,43 @@
 
 Hedgerow is the official desktop launcher for the Hedgerow apps. It shows a signed catalog of the official apps and installs, opens, updates and uninstalls them, using only files that are verified against the Hedgerow keys. It also updates itself the same way.
 
-It runs on Windows (x64) and macOS (universal, macOS 11 or newer) and is written in Rust with [gpui](https://www.gpui.rs).
+It runs on Windows and macOS and is written in Rust with [gpui](https://www.gpui.rs).
 
-> **Status: early development.** This repository currently holds the project skeleton: a window that opens and draws, packaging, and CI. The catalog, installing and updating arrive in later versions.
+![The main window of Hedgerow in the dark theme: the side menu with Home, All apps and Updates, and the library as a list with Open and Update buttons. The apps shown are demo data.](docs/images/main-window-dark.png)
+
+_The main window (dark theme, with demo data)._
+
+> **Status: early development.** The window shows the signed catalog, and it installs, updates, opens and removes the official apps. Expect rough edges.
 
 ## Download
 
-Releases are published on the [GitHub Releases](https://github.com/Ferdinand99/Hedgerow/releases) page: an installer for Windows and a disk image for macOS.
+Download the latest version from the [Releases page](https://github.com/Ferdinand99/Hedgerow/releases/latest): an installer for Windows and a disk image for macOS. Hedgerow then updates itself.
+
+### System requirements
+
+- **Windows:** Windows 10 or Windows 11, 64-bit (x64).
+- **macOS:** macOS 11 (Big Sur) or newer, on Apple silicon and Intel Macs (one universal app).
+- An internet connection: the catalog and the apps are downloaded over HTTPS.
 
 Move Hedgerow to the Applications folder before you start it for the first time, so that it can update itself there.
 
-### Installing an unsigned build
+### The first start: SmartScreen and Gatekeeper
 
-The first versions are not code-signed. Your system will warn you once.
+- **Windows:** the installer is not code-signed yet, so SmartScreen shows "Windows protected your PC" the first time. Choose **More info**, then **Run anyway**.
+- **macOS:** the app is signed with a Developer ID certificate and notarized by Apple, so Gatekeeper opens it without a warning.
 
-- **Windows:** SmartScreen shows "Windows protected your PC". Choose **More info**, then **Run anyway**.
-- **macOS:** Open the disk image, drag Hedgerow to Applications, then right-click Hedgerow and choose **Open**. Or open **System Settings → Privacy & Security** and choose **Open Anyway**. If macOS says the app is "damaged", remove the quarantine flag and try again:
-
-  ```sh
-  xattr -dr com.apple.quarantine "/Applications/Hedgerow.app"
-  ```
+How the signing works, and what is checked, is in [docs/signing.md](docs/signing.md); how the launcher updates itself is in [docs/updates.md](docs/updates.md).
 
 ## Privacy
 
-Hedgerow has no telemetry and no account. It makes network requests only to `hedgerow.tools` (the catalog, icons and screenshots) and to GitHub (the app releases), over HTTPS.
+Hedgerow has no telemetry and no account. It makes network requests only to `hedgerow.tools` (the catalog and its signature, icons, screenshots and drawings) and to GitHub (the releases of the apps and of Hedgerow itself), over HTTPS.
+
+## Documentation
+
+- [Security model](docs/security.md): what Hedgerow trusts, how it checks it, and what it does not protect against.
+- [The catalog](docs/catalog.md): the format, the tool, the keys and what to do when a key is lost.
+- [Development guide](docs/development.md): the workspace, where tests run, demo scenarios and upgrading gpui.
+- [Design system](docs/design-system.md): tokens, components and rules for the window.
 
 ## Building
 

@@ -28,7 +28,8 @@ use hedgerow_core::{
 };
 use hedgerow_platform::running::processes_under;
 use hedgerow_platform::windows::{
-    downloads_dir, exe_path, set_display_version, Hive, RegistrySource, WindowsPlatform,
+    downloads_dir, exe_path, set_display_version, set_display_version_at, Hive, RegistrySource,
+    WindowsPlatform,
 };
 use hedgerow_platform::windows_registry::RealRegistry;
 use hedgerow_platform::{InstallKind, Managed, Platform, PlatformError};
@@ -291,6 +292,20 @@ fn display_version_of_a_key_is_written() {
     key.set_string("DisplayVersion", "0.1.0").unwrap();
     set_display_version(&name, &"0.2.0".parse().unwrap()).unwrap();
     assert_eq!(key.get_string("DisplayVersion").unwrap(), "0.2.0");
+    // Only for the entry of the same folder (the installer writes it in quotes).
+    key.set_string("InstallLocation", r#""C:\HedgerowTest\here""#)
+        .unwrap();
+    let v3 = "0.3.0".parse().unwrap();
+    assert_eq!(
+        set_display_version_at(&name, &v3, Path::new(r"C:\HedgerowTest\elsewhere")),
+        Ok(false)
+    );
+    assert_eq!(key.get_string("DisplayVersion").unwrap(), "0.2.0");
+    assert_eq!(
+        set_display_version_at(&name, &v3, Path::new(r"c:\hedgerowtest\HERE")),
+        Ok(true)
+    );
+    assert_eq!(key.get_string("DisplayVersion").unwrap(), "0.3.0");
     drop(key);
     // A key that is not there is not made.
     assert!(set_display_version(&format!("{name}-missing"), &"0.2.0".parse().unwrap()).is_err());

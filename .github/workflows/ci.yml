@@ -52,7 +52,7 @@ jobs:
   # Windows, certificate and socket handling everywhere. The tests of hedgerow-core also run on
   # the two systems the launcher is built for, and so do those of hedgerow-backend (the lock of the
   # instance, links and junctions in the data folder, downloads that are deleted while nothing
-  # holds them open). (Linux is in the job above.)
+  # holds them open, the swap of a program for its update). (Linux is in the job above.)
   core-platforms:
     name: Core network code (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
@@ -80,6 +80,49 @@ jobs:
       - run: cargo test --locked -p hedgerow-core --features test-support
       - run: cargo clippy --locked -p hedgerow-backend --all-targets -- -D warnings
       - run: cargo test --locked -p hedgerow-backend
+
+  # The self-update of the launcher against real files, on the two systems it is made for: a program
+  # that is running is replaced by an update that was packed by scripts/package-launcher.sh (the script
+  # of the release), signed with a test key, downloaded from a local HTTPS server and verified; then
+  # the new program is started with --relaunched (on a Mac with `open`) and cleans up after the
+  # update. Windows: the running program is renamed, not overwritten, and the .old file is gone at
+  # the next start. macOS: the bundle is replaced as a whole and started again. The tests are ignored
+  # in a normal run (they start programs).
+  self-update-windows:
+    name: Self-update (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: self-update-windows
+      - run: cargo test --locked -p hedgerow-backend --test self_update_real -- --ignored --test-threads 1 --nocapture
+
+  self-update-macos:
+    name: Self-update (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: self-update-macos
+      - run: cargo test --locked -p hedgerow-backend --test self_update_real -- --ignored --test-threads 1 --nocapture
 
   # The install logic is tested on Linux in the job above, and the unpacking of app archives also on
   # Windows and macOS (core-platforms). Here, on the Mac, is the part that needs one: the Trash and
@@ -308,3 +351,66 @@ jobs:
             out/*.dmg
           if-no-files-found: error
           retention-days: 7
+
+  # The window as the user sees it, in every state that matters, on both systems and in both
+  # themes. The program is built with the `demo` feature (a fake backend with scenarios, debug
+  # builds only) and photographs itself in each scenario (scripts/demo-screenshots.sh). The
+  # pictures are uploaded as an artifact; this job fails when a picture can not be made.
+  demo-screenshots:
+    name: Demo screenshots (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows
+            os: windows-latest
+          - name: macos
+            os: macos-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: demo-${{ matrix.name }}
+      - name: Build the window with the demo
+        run: cargo build --locked -p hedgerow --features smoke,demo
+      - name: Photograph the scenarios
+        timeout-minutes: 25
+        run: scripts/demo-screenshots.sh "${{ github.workspace }}/demo-screenshots"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ !cancelled() }}
+        with:
+          name: demo-screenshots-${{ matrix.name }}
+          path: demo-screenshots/*
+          if-no-files-found: error
+          retention-days: 14
+
+  # The documentation: the README tells how to get past the first-run warnings, the links in docs/
+  # resolve, and no tracked file has an internal name in it. The list of forbidden words is a
+  # secret (it is not in the repository, so it can not leak by being there); a run without the
+  # secret, such as a pull request from a fork, skips that one check.
+  docs:
+    name: Documentation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+      - name: Check the documentation
+        env:
+          HEDGEROW_FORBIDDEN_WORDS: ${{ secrets.HEDGEROW_FORBIDDEN_WORDS }}
+        run: |
+          node scripts/check-docs.mjs
+          node --test scripts/check-docs.test.mjs

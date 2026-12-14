@@ -422,6 +422,29 @@ impl Ctx {
         .map_err(OpError::from)
     }
 
+    /// Opens an address that the catalog names (a news link or the page of an app) in the
+    /// browser. Anything else is refused: the window can not make the launcher open an address of
+    /// its own choosing.
+    pub(crate) async fn open_link(self: &Arc<Self>, url: &Url) -> Result<(), OpError> {
+        let named = {
+            let shared = self.lock_shared();
+            shared.catalog.as_ref().is_some_and(|verified| {
+                let catalog = verified.catalog();
+                catalog.news.iter().any(|n| n.link.as_ref() == Some(url))
+                    || catalog.apps.iter().any(|a| &a.homepage == url)
+            })
+        };
+        if !named || !is_homepage_url(url) {
+            return Err(OpError::new(
+                OpErrorKind::HostNotAllowed,
+                "only pages of the catalog on hedgerow.tools are opened",
+            ));
+        }
+        let url = url.clone();
+        self.blocking(OPEN_TIMEOUT, move || open_in_browser(&url))
+            .await?
+    }
+
     /// Opens the page of the app on `hedgerow.tools` in the browser.
     pub(crate) async fn open_homepage(self: &Arc<Self>, id: &AppId) -> Result<(), OpError> {
         let (app, _) = self.app_entry(id)?;

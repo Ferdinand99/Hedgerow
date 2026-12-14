@@ -1,0 +1,1255 @@
+//! Tests of the views with gpui's test platform: a fake backend that collects the commands, and
+//! events pushed into the model as the real backend would send them.
+
+use std::path::PathBuf;
+
+use async_channel::{Receiver, Sender};
+use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+use hedgerow_backend::{
+    AppCard, CatalogInfo, CatalogSource, Command, Event, LauncherState, OpError, OpErrorKind,
+    OpEvent, SelfUpdateState,
+};
+use hedgerow_catalog::{AppEntry, AppId, Freshness, NewsItem};
+use hedgerow_core::{app_view, InstallKind, Installation, Managed, Offer, Target};
+use hedgerow_ui_model::{BannerKind, Locale, SelfAction, SelfTone};
+use semver::Version;
+use serde_json::json;
+
+use super::root::{Page, RootView, ViewMode};
+use crate::actions;
+use crate::model::{LauncherModel, Sheet};
+
+fn id(text: &str) -> AppId {
+    AppId::new(text).unwrap()
+}
+
+fn ver(text: &str) -> Version {
+    text.parse().unwrap()
+}
+
+fn entry(id: &str, name: &str) -> AppEntry {
+    serde_json::from_value(json!({
+        "id": id,
+        "name": name,
+        "summary": {"en": format!("{name} summary"), "nb": format!("{name} kort")},
+        "description": {"en": format!("{name} description"), "nb": format!("{name} beskrivelse")},
+        "icon_url": format!("https://hedgerow.tools/catalog/v1/icons/{id}.png"),
+        "screenshots": [
+            {"url": format!("https://hedgerow.tools/catalog/v1/shots/{id}.png"),
+             "alt": {"en": "Window", "nb": "Vindu"}, "theme": "light"}
+        ],
+        "homepage": format!("https://hedgerow.tools/{id}/"),
+        "latest_json_url": "https://github.com/Ferdinand99/Nimble-Newt/releases/latest/download/latest.json",
+        "update_pubkey": "key",
+        "latest_version": "1.0.0",
+        "min_version": "0.1.0",
+        "min_launcher_version": "0.1.0",
+        "platforms": {
+            "windows_x86_64": {"display_name": name, "exe_name": "x.exe"},
+            "darwin_universal": {"bundle_id": "net.example.x", "app_name": "X.app"}
+        },
+        "license": "free"
+    }))
+    .unwrap()
+}
+
+fn card(id: &str, name: &str, installed: Option<&str>, latest: &str) -> AppCard {
+    let entry = entry(id, name);
+    let inst = installed.map(|v| Installation {
+        kind: InstallKind::NsisUser,
+        managed: Managed::ByLauncher,
+        version: Some(ver(v)),
+        location: PathBuf::from("C:/Apps"),
+    });
+    let offer = Some(Ok(Offer::Available(ver(latest))));
+    let view = app_view(
+        &entry,
+        Some(Target::WindowsX64),
+        inst.as_ref(),
+        offer.as_ref(),
+        Freshness::Fresh,
+        &ver("1.0.0"),
+    );
+    AppCard {
+        entry,
+        view,
+        icon: None,
+    }
+}
+
+fn news(id: &str, app: &str, link: Option<&str>) -> NewsItem {
+    let mut item = json!({
+        "id": id,
+        "app_name": app,
+        "title": {"en": format!("{app} news"), "nb": format!("{app} nytt")},
+        "text": {"en": "Text", "nb": "Tekst"},
+        "published_at": "2026-12-12T00:00:00Z",
+    });
+    if let Some(link) = link {
+        item["link"] = json!(link);
+    }
+    serde_json::from_value(item).unwrap()
+}
+
+fn catalog_info(freshness: Freshness, source: CatalogSource) -> CatalogInfo {
+    CatalogInfo {
+        seq: 3,
+        generated_at: "2026-12-13T00:00:00Z".parse().unwrap(),
+        expires_at: "2027-01-12T00:00:00Z".parse().unwrap(),
+        freshness,
+        source,
+        last_error: None,
+    }
+}
+
+/// A state with Nimble Newt not installed, Patient Partridge installed with an update, and a
+/// few news items.
+fn state() -> LauncherState {
+    LauncherState {
+        catalog: Some(catalog_info(Freshness::Fresh, CatalogSource::Network)),
+        apps: vec![
+            card("nimble-newt", "Nimble Newt", None, "0.5.0"),
+            card(
+                "patient-partridge",
+                "Patient Partridge",
+                Some("0.3.0"),
+                "0.4.0",
+            ),
+        ],
+        target: Some(Target::WindowsX64),
+        launcher_version: ver("1.0.0"),
+        news: vec![
+            news("a", "Patient Partridge", None),
+            news("b", "Vigilant Vole", Some("https://hedgerow.tools/vv/")),
+            news("c", "Faithful Ferret", None),
+        ],
+    }
+}
+
+struct Harness {
+    model: Entity<LauncherModel>,
+    root: Entity<RootView>,
+    commands: Receiver<Command>,
+    events: Sender<Event>,
+    cx: &'static mut VisualTestContext,
+}
+
+impl Harness {
+    fn new(cx: &mut TestAppContext, locale: Locale) -> Harness {
+        cx.update(actions::bind_keys);
+        let (command_tx, commands) = async_channel::unbounded();
+        let (events, event_rx) = async_channel::unbounded();
+        let model = cx.new(|_| LauncherModel::new(locale));
+        cx.update(|cx| LauncherModel::pump(&model, event_rx, cx));
+        let (root, vcx) = {
+            let model = model.clone();
+            cx.add_window_view(move |window, cx| {
+                RootView::new(locale, model, command_tx, window, cx)
+            })
+        };
+        // The test context lives as long as the test.
+        let vcx: &'static mut VisualTestContext = unsafe { std::mem::transmute(vcx) };
+        Harness {
+            model,
+            root,
+            commands,
+            events,
+            cx: vcx,
+        }
+    }
+
+    fn push(&mut self, event: Event) {
+        self.events.try_send(event).unwrap();
+        self.cx.run_until_parked();
+    }
+
+    /// The commands that were sent since the last call.
+    fn sent(&mut self) -> Vec<Command> {
+        let mut sent = Vec::new();
+        while let Ok(command) = self.commands.try_recv() {
+            sent.push(command);
+        }
+        sent
+    }
+
+    fn root<R>(&mut self, f: impl FnOnce(&mut RootView, &mut gpui::Context<RootView>) -> R) -> R {
+        let root = self.root.clone();
+        self.cx.update(|_, cx| root.update(cx, f))
+    }
+
+    fn draw(&mut self) {
+        self.cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+    }
+}
+
+#[gpui::test]
+fn primary_button_sends_install(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.root(|v, cx| v.on_primary(&id("nimble-newt"), cx));
+    assert_eq!(h.sent(), [Command::Install(id("nimble-newt"))]);
+    // The card shows at once that something has begun.
+    h.model.read_with(h.cx, |m, _| {
+        assert!(m.progress.contains_key(&id("nimble-newt")))
+    });
+}
+
+#[gpui::test]
+fn the_button_of_an_update_installs_and_the_button_of_an_installed_app_opens(
+    cx: &mut TestAppContext,
+) {
+    let mut h = Harness::new(cx, Locale::En);
+    let mut s = state();
+    s.apps.push(card(
+        "vigilant-vole",
+        "Vigilant Vole",
+        Some("1.0.0"),
+        "1.0.0",
+    ));
+    h.push(Event::State(s));
+    h.root(|v, cx| v.on_primary(&id("patient-partridge"), cx));
+    h.root(|v, cx| v.on_primary(&id("vigilant-vole"), cx));
+    assert_eq!(
+        h.sent(),
+        [
+            Command::Install(id("patient-partridge")),
+            Command::Open(id("vigilant-vole"))
+        ]
+    );
+}
+
+#[gpui::test]
+fn progress_events_update_the_card(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.push(Event::Progress {
+        id: id("nimble-newt"),
+        ev: OpEvent::Downloading {
+            received: 50,
+            total: Some(100),
+        },
+    });
+    h.model.read_with(h.cx, |m, _| {
+        assert_eq!(m.progress_fraction("nimble-newt"), Some(0.5));
+        assert_eq!(m.active_download().unwrap().0, &id("nimble-newt"));
+    });
+    h.draw();
+}
+
+#[gpui::test]
+fn done_clears_the_progress(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.push(Event::Progress {
+        id: id("nimble-newt"),
+        ev: OpEvent::Installing,
+    });
+    h.push(Event::Done {
+        id: id("nimble-newt"),
+    });
+    h.model
+        .read_with(h.cx, |m, _| assert!(m.progress.is_empty()));
+}
+
+#[gpui::test]
+fn running_app_shows_close_sheet(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.root(|v, cx| v.on_primary(&id("patient-partridge"), cx));
+    h.sent();
+    h.push(Event::Failed {
+        id: Some(id("patient-partridge")),
+        err: OpError::new(OpErrorKind::AppRunning, "running"),
+    });
+    h.model.read_with(h.cx, |m, _| {
+        assert!(
+            matches!(&m.sheet, Some(Sheet::CloseApp { name, .. }) if name == "Patient Partridge")
+        );
+        // No message besides the sheet, and the card is no longer busy.
+        assert!(m.toasts.is_empty());
+        assert!(m.progress.is_empty());
+    });
+    h.draw();
+    // "Try again" sends what was asked before.
+    let retry = h.model.read_with(h.cx, |m, _| match &m.sheet {
+        Some(Sheet::CloseApp { retry, .. }) => retry.clone(),
+        _ => None,
+    });
+    assert_eq!(retry, Some(Command::Install(id("patient-partridge"))));
+    h.root(|v, cx| v.on_retry_after_close(retry.clone(), cx));
+    assert_eq!(h.sent(), [Command::Install(id("patient-partridge"))]);
+    h.model.read_with(h.cx, |m, _| assert!(m.sheet.is_none()));
+}
+
+#[gpui::test]
+fn uninstall_needs_confirmation(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.root(|v, cx| v.on_uninstall_requested(&id("patient-partridge"), cx));
+    // The first click only asks.
+    assert_eq!(h.sent(), []);
+    h.model.read_with(h.cx, |m, _| {
+        assert!(matches!(&m.sheet, Some(Sheet::ConfirmUninstall { id: i, .. }) if i == &id("patient-partridge")))
+    });
+    h.draw();
+    h.root(|v, cx| v.on_uninstall_confirmed(&id("patient-partridge"), cx));
+    assert_eq!(h.sent(), [Command::Uninstall(id("patient-partridge"))]);
+    h.model.read_with(h.cx, |m, _| {
+        assert!(m.sheet.is_none());
+        assert!(m.uninstalling.contains(&id("patient-partridge")));
+    });
+    // The state that comes after the uninstall ends the wait.
+    h.push(Event::Done {
+        id: id("patient-partridge"),
+    });
+    h.model
+        .read_with(h.cx, |m, _| assert!(m.uninstalling.is_empty()));
+}
+
+#[gpui::test]
+fn escape_closes_sheet(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.root(|v, cx| v.on_uninstall_requested(&id("patient-partridge"), cx));
+    h.draw();
+    h.cx.simulate_keystrokes("escape");
+    h.model.read_with(h.cx, |m, _| assert!(m.sheet.is_none()));
+    assert_eq!(h.sent(), []);
+}
+
+#[gpui::test]
+fn escape_closes_the_menu_first(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.root(|v, cx| {
+        v.menu = Some(super::root::OpenMenu {
+            id: id("patient-partridge"),
+            at: gpui::point(gpui::px(300.0), gpui::px(300.0)),
+        });
+        cx.notify();
+    });
+    h.draw();
+    h.cx.simulate_keystrokes("escape");
+    h.root(|v, _| assert!(v.menu.is_none()));
+}
+
+#[gpui::test]
+fn failure_shows_toast_and_clears_progress(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.root(|v, cx| v.on_primary(&id("nimble-newt"), cx));
+    h.push(Event::Failed {
+        id: Some(id("nimble-newt")),
+        err: OpError::new(OpErrorKind::SignatureInvalid, "bad"),
+    });
+    h.model.read_with(h.cx, |m, _| {
+        assert!(m.toasts.last().unwrap().text.contains("signature"));
+        assert!(m.toasts.last().unwrap().text.contains("Nimble Newt"));
+        assert!(m.progress.is_empty());
+    });
+    h.draw();
+}
+
+#[gpui::test]
+fn a_cancelled_download_says_nothing(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.root(|v, cx| v.on_primary(&id("nimble-newt"), cx));
+    h.push(Event::Failed {
+        id: Some(id("nimble-newt")),
+        err: OpError::new(OpErrorKind::Cancelled, "stopped"),
+    });
+    h.model.read_with(h.cx, |m, _| {
+        assert!(m.toasts.is_empty());
+        assert!(m.progress.is_empty());
+    });
+}
+
+#[gpui::test]
+fn the_cancel_button_sends_cancel(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.root(|v, cx| v.on_cancel_download(&id("nimble-newt"), cx));
+    assert_eq!(h.sent(), [Command::Cancel(id("nimble-newt"))]);
+}
+
+#[gpui::test]
+fn outdated_banner_renders(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    let mut s = state();
+    s.catalog = Some(catalog_info(Freshness::Expired, CatalogSource::Cache));
+    h.push(Event::State(s));
+    let banner = h.root(|v, cx| v.banner(cx));
+    let banner = banner.unwrap();
+    assert_eq!(banner.kind, BannerKind::Outdated);
+    assert!(banner.text.contains("clock"));
+    h.draw();
+}
+
+#[gpui::test]
+fn there_is_no_banner_before_the_backend_has_spoken_and_none_for_a_fresh_catalog(
+    cx: &mut TestAppContext,
+) {
+    let mut h = Harness::new(cx, Locale::En);
+    assert!(h.root(|v, cx| v.banner(cx)).is_none());
+    h.draw();
+    h.push(Event::State(state()));
+    assert!(h.root(|v, cx| v.banner(cx)).is_none());
+}
+
+#[gpui::test]
+fn the_retry_button_asks_for_the_catalog_again(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    let mut s = state();
+    s.catalog = None;
+    s.apps.clear();
+    s.news.clear();
+    h.push(Event::State(s));
+    assert_eq!(
+        h.root(|v, cx| v.banner(cx)).unwrap().kind,
+        BannerKind::NoCatalog
+    );
+    h.root(|v, cx| v.on_retry(cx));
+    assert_eq!(h.sent(), [Command::Refresh]);
+    h.draw();
+}
+
+#[gpui::test]
+fn every_page_draws(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::Nb);
+    h.draw();
+    h.push(Event::State(state()));
+    h.push(Event::Progress {
+        id: id("nimble-newt"),
+        ev: OpEvent::Downloading {
+            received: 3,
+            total: Some(10),
+        },
+    });
+    for page in [
+        Page::Home,
+        Page::AllApps,
+        Page::Updates,
+        Page::Settings,
+        Page::App(id("patient-partridge")),
+        Page::App(id("not-in-the-catalog")),
+    ] {
+        h.root(|v, cx| v.go(page, cx));
+        h.draw();
+    }
+    h.root(|v, cx| {
+        v.view_mode = ViewMode::List;
+        v.go(Page::Home, cx);
+    });
+    h.draw();
+    h.root(|v, cx| v.go(Page::Home, cx));
+}
+
+#[gpui::test]
+fn the_menu_of_a_card_opens_and_is_drawn(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.root(|v, cx| {
+        v.menu = Some(super::root::OpenMenu {
+            id: id("patient-partridge"),
+            at: gpui::point(gpui::px(500.0), gpui::px(400.0)),
+        });
+        cx.notify();
+    });
+    h.draw();
+}
+
+#[gpui::test]
+fn the_carousel_goes_on_by_itself_until_the_user_steps(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    assert_eq!(h.root(|v, _| v.carousel.index), 0);
+    h.cx.executor()
+        .advance_clock(std::time::Duration::from_secs(8));
+    h.cx.run_until_parked();
+    assert_eq!(h.root(|v, _| v.carousel.index), 1);
+    h.root(|v, cx| v.on_carousel_step(1, cx));
+    assert_eq!(h.root(|v, _| v.carousel.index), 2);
+    h.cx.executor()
+        .advance_clock(std::time::Duration::from_secs(20));
+    h.cx.run_until_parked();
+    // Stays where the user put it, and wraps round with the buttons.
+    assert_eq!(h.root(|v, _| v.carousel.index), 2);
+    h.root(|v, cx| v.on_carousel_step(1, cx));
+    assert_eq!(h.root(|v, _| v.carousel.index), 0);
+    h.root(|v, cx| v.on_carousel_step(-1, cx));
+    assert_eq!(h.root(|v, _| v.carousel.index), 2);
+    h.draw();
+}
+
+#[gpui::test]
+fn the_carousel_stands_still_when_the_system_asks_for_less_movement(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.cx.update(|_, cx| cx.set_reduce_motion(true));
+    h.cx.executor()
+        .advance_clock(std::time::Duration::from_secs(30));
+    h.cx.run_until_parked();
+    assert_eq!(h.root(|v, _| v.carousel.index), 0);
+}
+
+#[gpui::test]
+fn a_news_item_with_a_link_sends_open_link(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    let url = url::Url::parse("https://hedgerow.tools/vv/").unwrap();
+    h.root(|v, cx| v.send(Command::OpenLink(url.clone()), cx));
+    assert_eq!(h.sent(), [Command::OpenLink(url)]);
+}
+
+#[gpui::test]
+fn the_banner_shows_a_welcome_when_there_is_no_news(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::Nb);
+    let mut s = state();
+    s.news.clear();
+    h.push(Event::State(s));
+    h.draw();
+    assert_eq!(h.root(|v, cx| v.slide_count(cx)), 0);
+}
+
+#[gpui::test]
+fn typing_filters_the_apps(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.root(|v, cx| v.go(Page::AllApps, cx));
+    h.draw();
+    h.root(|v, _| v.query.clear());
+    let key = |text: &'static str| gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke::parse(text).unwrap(),
+        is_held: false,
+        prefer_character_input: false,
+    };
+    h.root(|v, cx| {
+        let mut ev = key("n");
+        ev.keystroke.key_char = Some("n".into());
+        v.on_search_key(&ev, cx);
+        let mut ev = key("o");
+        ev.keystroke.key_char = Some("o".into());
+        v.on_search_key(&ev, cx);
+    });
+    assert_eq!(h.root(|v, _| v.query.clone()), "no");
+    h.draw();
+    h.root(|v, cx| v.on_search_key(&key("backspace"), cx));
+    assert_eq!(h.root(|v, _| v.query.clone()), "n");
+}
+
+#[gpui::test]
+fn a_detection_that_failed_is_drawn(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    let mut s = state();
+    s.apps[0].view.status = hedgerow_core::AppStatus::DetectionFailed;
+    s.apps[0].view.actions = hedgerow_core::Actions::NONE;
+    h.push(Event::State(s));
+    h.root(|v, cx| v.go(Page::AllApps, cx));
+    h.draw();
+    h.root(|v, cx| v.go(Page::App(id("nimble-newt")), cx));
+    h.draw();
+}
+
+#[gpui::test]
+fn the_news_banner_without_pictures_draws_in_both_languages(cx: &mut TestAppContext) {
+    for locale in [Locale::En, Locale::Nb] {
+        let mut h = Harness::new(cx, locale);
+        h.push(Event::State(state()));
+        h.draw();
+    }
+}
+
+fn focused_overlay_button(h: &mut Harness) -> Option<usize> {
+    let root = h.root.clone();
+    h.cx.update(|window, cx| {
+        root.read(cx).overlay.as_ref().and_then(|o| {
+            o.handles
+                .iter()
+                .position(|handle| handle.is_focused(window))
+        })
+    })
+}
+
+#[gpui::test]
+fn a_sheet_takes_the_keyboard_and_tab_goes_round_its_buttons(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.root(|v, cx| v.on_uninstall_requested(&id("patient-partridge"), cx));
+    h.draw();
+    h.cx.run_until_parked();
+    // The safe button, Cancel, has the focus.
+    assert_eq!(focused_overlay_button(&mut h), Some(0));
+    h.cx.simulate_keystrokes("tab");
+    assert_eq!(focused_overlay_button(&mut h), Some(1));
+    // Round again, and backwards, without ever leaving the sheet.
+    h.cx.simulate_keystrokes("tab");
+    assert_eq!(focused_overlay_button(&mut h), Some(0));
+    h.cx.simulate_keystrokes("shift-tab");
+    assert_eq!(focused_overlay_button(&mut h), Some(1));
+    // Escape closes it and gives the keyboard back.
+    h.cx.simulate_keystrokes("escape");
+    h.draw();
+    h.cx.run_until_parked();
+    h.model.read_with(h.cx, |m, _| assert!(m.sheet.is_none()));
+    assert!(h.root(|v, _| v.overlay.is_none()));
+    let root_has_focus = {
+        let root = h.root.clone();
+        h.cx.update(|window, cx| root.read(cx).focus.contains_focused(window, cx))
+    };
+    assert!(root_has_focus);
+}
+
+#[gpui::test]
+fn a_menu_takes_the_keyboard_on_its_first_entry(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.root(|v, cx| {
+        v.menu = Some(super::root::OpenMenu {
+            id: id("patient-partridge"),
+            at: gpui::point(gpui::px(500.0), gpui::px(400.0)),
+        });
+        cx.notify();
+    });
+    h.draw();
+    h.cx.run_until_parked();
+    assert_eq!(focused_overlay_button(&mut h), Some(0));
+    let count = h.root(|v, _| v.overlay.as_ref().map_or(0, |o| o.handles.len()));
+    assert!(count >= 2);
+    h.cx.simulate_keystrokes("shift-tab");
+    assert_eq!(focused_overlay_button(&mut h), Some(count - 1));
+}
+
+#[gpui::test]
+fn a_backend_that_could_not_start_shows_a_banner_that_stays_and_try_again_starts_it(
+    cx: &mut TestAppContext,
+) {
+    use std::sync::Mutex;
+    static STARTED: Mutex<Option<Receiver<Command>>> = Mutex::new(None);
+    fn restart() -> Result<hedgerow_backend::BackendHandle, OpError> {
+        let (commands, command_rx) = async_channel::unbounded();
+        let (_event_tx, events) = async_channel::unbounded();
+        *STARTED.lock().unwrap() = Some(command_rx);
+        Ok(hedgerow_backend::BackendHandle { commands, events })
+    }
+
+    let mut h = Harness::new(cx, Locale::En);
+    h.model.update(h.cx, |m, _| {
+        m.startup_error = Some(OpError::new(OpErrorKind::PermissionDenied, "x"))
+    });
+    h.root(|v, _| v.set_restart(restart));
+    let banner = h.root(|v, cx| v.banner(cx)).unwrap();
+    assert_eq!(banner.kind, BannerKind::StartFailed);
+    assert!(banner.text.contains("could not start"));
+    assert!(banner.retry);
+    // No state will come, and still the banner stays; every page draws.
+    for page in [Page::Home, Page::AllApps, Page::Settings] {
+        h.root(|v, cx| v.go(page, cx));
+        h.draw();
+    }
+    h.root(|v, cx| v.on_retry(cx));
+    h.model
+        .read_with(h.cx, |m, _| assert!(m.startup_error.is_none()));
+    // Commands now go to the backend that was started.
+    h.root(|v, cx| v.send(Command::Refresh, cx));
+    let received = STARTED.lock().unwrap().take().unwrap().try_recv();
+    assert_eq!(received, Ok(Command::Refresh));
+}
+
+#[gpui::test]
+fn a_restart_that_fails_keeps_the_banner(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::Nb);
+    h.model.update(h.cx, |m, _| {
+        m.startup_error = Some(OpError::new(OpErrorKind::PermissionDenied, "x"))
+    });
+    h.root(|v, _| v.set_restart(|| Err(OpError::new(OpErrorKind::NotWritable, "still"))));
+    h.root(|v, cx| v.on_retry(cx));
+    let banner = h.root(|v, cx| v.banner(cx)).unwrap();
+    assert!(banner.text.starts_with("Hedgerow kunne ikke starte."));
+    assert!(
+        banner.text.contains("skrive til sin egen mappe"),
+        "{}",
+        banner.text
+    );
+}
+
+#[gpui::test]
+fn a_catalog_that_fails_its_signature_is_not_reported_as_an_app(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.push(Event::Failed {
+        id: None,
+        err: OpError::new(OpErrorKind::SignatureInvalid, "bad"),
+    });
+    h.model.read_with(h.cx, |m, _| {
+        let text = &m.toasts.last().unwrap().text;
+        assert!(text.contains("catalog"), "{text}");
+        assert!(!text.to_lowercase().contains("the app"), "{text}");
+    });
+}
+
+#[gpui::test]
+fn the_carousel_waits_while_the_pointer_or_the_keyboard_is_in_it_and_on_other_pages(
+    cx: &mut TestAppContext,
+) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    let tick = |h: &mut Harness| {
+        h.cx.executor()
+            .advance_clock(std::time::Duration::from_secs(8));
+        h.cx.run_until_parked();
+        h.root(|v, _| v.carousel.index)
+    };
+    h.root(|v, _| v.carousel.hover = true);
+    assert_eq!(tick(&mut h), 0);
+    h.root(|v, _| v.carousel.hover = false);
+    h.root(|v, _| v.carousel.focus_within = true);
+    assert_eq!(tick(&mut h), 0);
+    h.root(|v, _| v.carousel.focus_within = false);
+    h.root(|v, cx| v.go(Page::Settings, cx));
+    assert_eq!(tick(&mut h), 0);
+    h.root(|v, cx| v.go(Page::Home, cx));
+    assert_eq!(tick(&mut h), 1);
+}
+
+#[gpui::test]
+fn the_page_of_an_app_goes_back_to_where_it_was_opened_from(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.root(|v, cx| v.go(Page::Updates, cx));
+    h.root(|v, cx| v.on_open_detail(&id("patient-partridge"), cx));
+    assert_eq!(h.root(|v, _| v.back_to.clone()), Page::Updates);
+    // Going from one app to another keeps the first place.
+    h.root(|v, cx| v.on_open_detail(&id("nimble-newt"), cx));
+    assert_eq!(h.root(|v, _| v.back_to.clone()), Page::Updates);
+    h.draw();
+    h.root(|v, cx| v.go(Page::Home, cx));
+    h.root(|v, cx| v.on_open_detail(&id("nimble-newt"), cx));
+    assert_eq!(h.root(|v, _| v.back_to.clone()), Page::Home);
+    h.draw();
+}
+
+#[gpui::test]
+fn the_page_of_an_app_shows_what_is_new_when_the_catalog_has_news_about_it(
+    cx: &mut TestAppContext,
+) {
+    let mut h = Harness::new(cx, Locale::Nb);
+    let mut s = state();
+    let mut item = news("pp", "Patient Partridge", None);
+    item.app_id = Some(id("patient-partridge"));
+    s.news = vec![item];
+    h.push(Event::State(s));
+    h.root(|v, cx| v.on_open_detail(&id("patient-partridge"), cx));
+    h.draw();
+    h.root(|v, cx| v.on_open_detail(&id("nimble-newt"), cx));
+    h.draw();
+}
+
+#[gpui::test]
+fn the_hover_of_the_banner_is_forgotten_when_home_is_left(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.root(|v, _| v.carousel.hover = true);
+    h.root(|v, cx| v.on_open_detail(&id("nimble-newt"), cx));
+    assert!(!h.root(|v, _| v.carousel.hover));
+}
+
+#[gpui::test]
+fn escape_closes_a_sheet_before_the_menu_that_is_hidden_under_it(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.root(|v, cx| {
+        v.menu = Some(super::root::OpenMenu {
+            id: id("patient-partridge"),
+            at: gpui::point(gpui::px(500.0), gpui::px(400.0)),
+        });
+        cx.notify();
+    });
+    h.push(Event::Failed {
+        id: Some(id("patient-partridge")),
+        err: OpError::new(OpErrorKind::AppRunning, "running"),
+    });
+    h.draw();
+    h.cx.simulate_keystrokes("escape");
+    h.model.read_with(h.cx, |m, _| assert!(m.sheet.is_none()));
+    // The menu is still there for the next Escape.
+    assert!(h.root(|v, _| v.menu.is_some()));
+}
+
+#[gpui::test]
+fn a_restart_that_finds_another_hedgerow_says_so(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.model.update(h.cx, |m, _| {
+        m.startup_error = Some(OpError::new(OpErrorKind::PermissionDenied, "x"))
+    });
+    h.root(|v, _| {
+        v.set_restart(|| {
+            Err(OpError::new(
+                OpErrorKind::Busy,
+                "another Hedgerow is running",
+            ))
+        })
+    });
+    h.root(|v, cx| v.on_retry(cx));
+    let banner = h.root(|v, cx| v.banner(cx)).unwrap();
+    assert!(banner.text.contains("already open"), "{}", banner.text);
+}
+
+// ---- the update of Hedgerow itself -----------------------------------------------------------
+
+fn offered(version: &str, notes: &str) -> Event {
+    Event::SelfUpdate(SelfUpdateState::Available {
+        version: ver(version),
+        notes: notes.to_string(),
+    })
+}
+
+fn self_update(state: SelfUpdateState) -> Event {
+    Event::SelfUpdate(state)
+}
+
+#[gpui::test]
+fn self_update_pill_appears_when_available(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    // Nothing is said while there is nothing to say.
+    assert!(h.root(|v, cx| v.self_update_view(cx)).is_none());
+    h.draw();
+    h.push(offered("1.2.0", "Fixes and a new side menu."));
+    let view = h.root(|v, cx| v.self_update_view(cx)).unwrap();
+    assert_eq!(view.tone, SelfTone::Offer);
+    assert_eq!(view.text, "New version of Hedgerow – 1.2.0");
+    let button = view.button.unwrap();
+    assert_eq!(button.action, SelfAction::Install);
+    assert_eq!(button.label, "Update and restart");
+    assert!(view.notes);
+    h.draw();
+    // Nothing was sent and nothing is a message at the bottom: the pill is quiet.
+    assert!(h.sent().is_empty());
+    h.model.read_with(h.cx, |m, _| assert!(m.toasts.is_empty()));
+}
+
+#[gpui::test]
+fn the_pill_speaks_norwegian_when_the_window_does(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::Nb);
+    h.push(Event::State(state()));
+    h.push(offered("1.2.0", ""));
+    let view = h.root(|v, cx| v.self_update_view(cx)).unwrap();
+    assert_eq!(view.text, "Ny versjon av Hedgerow – 1.2.0");
+    assert_eq!(view.button.unwrap().label, "Oppdater og start på nytt");
+    // No notes, no link to them.
+    assert!(!view.notes);
+    h.draw();
+}
+
+#[gpui::test]
+fn the_update_button_asks_the_backend_and_the_pill_shows_it_at_once(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.push(offered("1.2.0", "Notes"));
+    h.root(|v, cx| v.on_self_install(cx));
+    assert_eq!(h.sent(), [Command::InstallSelfUpdate]);
+    let view = h.root(|v, cx| v.self_update_view(cx)).unwrap();
+    assert_eq!(view.tone, SelfTone::Busy);
+    assert!(view.button.is_none());
+    h.draw();
+}
+
+#[gpui::test]
+fn the_update_is_not_asked_for_when_there_is_none(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.root(|v, cx| v.on_self_install(cx));
+    h.root(|v, cx| v.on_self_restart(cx));
+    assert!(h.sent().is_empty());
+}
+
+#[gpui::test]
+fn a_download_fills_the_line_and_ends_in_a_restart_that_is_started_by_itself(
+    cx: &mut TestAppContext,
+) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.push(offered("1.2.0", ""));
+    h.root(|v, cx| v.on_self_install(cx));
+    h.push(self_update(SelfUpdateState::Downloading {
+        received: 50,
+        total: Some(100),
+    }));
+    let view = h.root(|v, cx| v.self_update_view(cx)).unwrap();
+    assert_eq!(view.text, "Downloading the update\u{a0}· 50\u{a0}%");
+    h.draw();
+    h.push(self_update(SelfUpdateState::Installing));
+    h.draw();
+    h.sent();
+    // The user asked for "Update and restart": the new version is started when it is in place.
+    h.push(self_update(SelfUpdateState::Ready));
+    assert_eq!(h.sent(), [Command::Relaunch]);
+    h.push(self_update(SelfUpdateState::Relaunching));
+    assert!(h.root(|v, _| v.quit_sent));
+    h.model.read_with(h.cx, |m, _| assert!(m.quit_requested));
+}
+
+#[gpui::test]
+fn an_update_that_is_ready_waits_for_the_install_of_an_app_and_then_restarts(
+    cx: &mut TestAppContext,
+) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.push(offered("1.2.0", ""));
+    h.root(|v, cx| v.on_primary(&id("nimble-newt"), cx));
+    h.root(|v, cx| v.on_self_install(cx));
+    h.sent();
+    h.push(self_update(SelfUpdateState::Ready));
+    // The install of the app is not cut short: the restart is held back, in the pill too.
+    assert!(h.sent().is_empty());
+    let view = h.root(|v, cx| v.self_update_view(cx)).unwrap();
+    assert_eq!(view.tone, SelfTone::Ready);
+    let button = view.button.unwrap();
+    assert_eq!(button.action, SelfAction::Restart);
+    assert!(!button.enabled);
+    assert_eq!(
+        view.hint.as_deref(),
+        Some("Wait until the install is done.")
+    );
+    h.draw();
+    // Pressing it does nothing while the app is being installed.
+    h.root(|v, cx| v.on_self_restart(cx));
+    assert!(h.sent().is_empty());
+    assert!(!h.root(|v, _| v.quit_sent));
+    // When the install ends the restart that was asked for is made.
+    h.push(Event::Done {
+        id: id("nimble-newt"),
+    });
+    assert_eq!(h.sent(), [Command::Relaunch]);
+}
+
+#[gpui::test]
+fn an_install_that_fails_also_lets_the_waiting_restart_go(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.push(offered("1.2.0", ""));
+    h.root(|v, cx| v.on_primary(&id("nimble-newt"), cx));
+    h.root(|v, cx| v.on_self_install(cx));
+    h.push(self_update(SelfUpdateState::Ready));
+    h.sent();
+    h.push(Event::Failed {
+        id: Some(id("nimble-newt")),
+        err: OpError::new(OpErrorKind::Offline, "x"),
+    });
+    assert_eq!(h.sent(), [Command::Relaunch]);
+}
+
+#[gpui::test]
+fn the_restart_button_works_when_no_app_is_busy_and_the_restart_was_not_asked_for_by_itself(
+    cx: &mut TestAppContext,
+) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    // Ready without the user having asked in this window (a failed start, then dismissed).
+    h.push(self_update(SelfUpdateState::Ready));
+    assert!(h.sent().is_empty());
+    let view = h.root(|v, cx| v.self_update_view(cx)).unwrap();
+    assert!(view.button.unwrap().enabled);
+    h.root(|v, cx| v.on_self_restart(cx));
+    assert_eq!(h.sent(), [Command::Relaunch]);
+}
+
+#[gpui::test]
+fn a_download_that_is_only_a_guess_is_taken_back_when_the_backend_says_nothing(
+    cx: &mut TestAppContext,
+) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.push(offered("1.2.0", ""));
+    h.root(|v, cx| v.on_self_install(cx));
+    assert_eq!(
+        h.root(|v, cx| v.self_update_view(cx)).unwrap().tone,
+        SelfTone::Busy
+    );
+    h.cx.executor()
+        .advance_clock(std::time::Duration::from_secs(400));
+    h.cx.run_until_parked();
+    let view = h.root(|v, cx| v.self_update_view(cx)).unwrap();
+    assert_eq!(view.tone, SelfTone::Offer);
+    assert!(view.button.unwrap().enabled);
+    // And the check for updates is not stuck either.
+    h.sent();
+    h.root(|v, cx| v.on_check_for_updates(cx));
+    assert_eq!(h.sent(), [Command::CheckSelfUpdate { manual: true }]);
+}
+
+#[gpui::test]
+fn a_download_that_waits_in_line_behind_a_check_is_still_believed_after_two_minutes(
+    cx: &mut TestAppContext,
+) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.push(offered("1.2.0", ""));
+    h.root(|v, cx| v.on_self_install(cx));
+    h.cx.executor()
+        .advance_clock(std::time::Duration::from_secs(150));
+    h.cx.run_until_parked();
+    assert_eq!(
+        h.root(|v, cx| v.self_update_view(cx)).unwrap().tone,
+        SelfTone::Busy
+    );
+}
+
+#[gpui::test]
+fn a_download_that_the_backend_answers_is_not_taken_back(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.push(offered("1.2.0", ""));
+    h.root(|v, cx| v.on_self_install(cx));
+    h.push(self_update(SelfUpdateState::Installing));
+    h.cx.executor()
+        .advance_clock(std::time::Duration::from_secs(400));
+    h.cx.run_until_parked();
+    assert_eq!(
+        h.root(|v, cx| v.self_update_view(cx)).unwrap().text,
+        "Installing the update…"
+    );
+}
+
+#[gpui::test]
+fn the_window_closes_when_the_new_program_has_started(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    assert!(!h.root(|v, _| v.quit_sent));
+    h.push(self_update(SelfUpdateState::Relaunching));
+    assert!(h.root(|v, _| v.quit_sent));
+    h.draw();
+}
+
+#[gpui::test]
+fn a_failed_update_is_in_the_pill_not_in_a_message_and_can_be_tried_again(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.push(offered("1.2.0", "Notes"));
+    h.root(|v, cx| v.on_self_install(cx));
+    h.sent();
+    h.push(self_update(SelfUpdateState::Failed(OpErrorKind::Offline)));
+    let view = h.root(|v, cx| v.self_update_view(cx)).unwrap();
+    assert_eq!(view.tone, SelfTone::Problem);
+    assert!(view.text.contains("internet"), "{}", view.text);
+    assert!(view.can_dismiss);
+    h.draw();
+    h.model.read_with(h.cx, |m, _| assert!(m.toasts.is_empty()));
+    // Try again asks for the same thing.
+    h.root(|v, cx| v.on_self_install(cx));
+    assert_eq!(h.sent(), [Command::InstallSelfUpdate]);
+    h.push(self_update(SelfUpdateState::Failed(OpErrorKind::Offline)));
+    // Closing it brings the offer back.
+    h.root(|v, cx| v.on_self_dismiss(cx));
+    let view = h.root(|v, cx| v.self_update_view(cx)).unwrap();
+    assert_eq!(view.tone, SelfTone::Offer);
+}
+
+#[gpui::test]
+fn a_bad_signature_is_always_shown(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.push(self_update(SelfUpdateState::Failed(
+        OpErrorKind::SignatureInvalid,
+    )));
+    let view = h.root(|v, cx| v.self_update_view(cx)).unwrap();
+    assert!(view.text.contains("signature"), "{}", view.text);
+    h.draw();
+}
+
+#[gpui::test]
+fn a_program_that_cannot_replace_itself_is_told_where_to_move(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::Nb);
+    h.push(Event::State(state()));
+    h.push(offered("1.2.0", ""));
+    h.root(|v, cx| v.on_self_install(cx));
+    h.push(self_update(SelfUpdateState::Failed(
+        OpErrorKind::NotWritable,
+    )));
+    let view = h.root(|v, cx| v.self_update_view(cx)).unwrap();
+    if cfg!(target_os = "macos") {
+        assert_eq!(view.text, "Flytt Hedgerow til Programmer og start på nytt.");
+    }
+    // Trying again would fail the same way.
+    assert!(view.button.is_none());
+    h.draw();
+}
+
+#[gpui::test]
+fn a_check_the_user_asked_for_is_answered_for_a_while(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.root(|v, cx| v.on_check_for_updates(cx));
+    assert_eq!(h.sent(), [Command::CheckSelfUpdate { manual: true }]);
+    h.push(self_update(SelfUpdateState::Checking));
+    assert_eq!(
+        h.root(|v, cx| v.self_update_view(cx)).unwrap().text,
+        "Checking for updates…"
+    );
+    // A second check is not asked for while one is running.
+    h.root(|v, cx| v.on_check_for_updates(cx));
+    assert!(h.sent().is_empty());
+    h.push(self_update(SelfUpdateState::UpToDate));
+    let view = h.root(|v, cx| v.self_update_view(cx)).unwrap();
+    assert_eq!(view.tone, SelfTone::Quiet);
+    assert_eq!(view.text, "Hedgerow is up to date.");
+    h.draw();
+    h.cx.executor()
+        .advance_clock(std::time::Duration::from_secs(5));
+    h.cx.run_until_parked();
+    assert!(h.root(|v, cx| v.self_update_view(cx)).is_some());
+    h.cx.executor()
+        .advance_clock(std::time::Duration::from_secs(10));
+    h.cx.run_until_parked();
+    assert!(h.root(|v, cx| v.self_update_view(cx)).is_none());
+}
+
+#[gpui::test]
+fn a_build_without_an_update_key_says_so_for_a_moment(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::Nb);
+    h.push(Event::State(state()));
+    h.push(self_update(SelfUpdateState::NotConfigured));
+    let view = h.root(|v, cx| v.self_update_view(cx)).unwrap();
+    assert_eq!(
+        view.text,
+        "Denne versjonen av Hedgerow ser ikke etter oppdateringer."
+    );
+    h.cx.executor()
+        .advance_clock(std::time::Duration::from_secs(20));
+    h.cx.run_until_parked();
+    assert!(h.root(|v, cx| v.self_update_view(cx)).is_none());
+}
+
+#[gpui::test]
+fn the_release_notes_open_in_a_sheet_and_the_button_there_updates(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    // No offer, no notes.
+    h.root(|v, cx| v.on_show_self_notes(cx));
+    h.model.read_with(h.cx, |m, _| assert!(m.sheet.is_none()));
+    h.push(offered("1.2.0", "- One\n\n<b>Two</b>"));
+    h.root(|v, cx| v.on_show_self_notes(cx));
+    h.model.read_with(h.cx, |m, _| {
+        assert_eq!(
+            m.sheet,
+            Some(Sheet::SelfUpdateNotes {
+                version: "1.2.0".to_string(),
+                notes: "- One\n\n<b>Two</b>".to_string(),
+            })
+        )
+    });
+    h.draw();
+    h.cx.run_until_parked();
+    // Close and Update and restart: the keyboard goes round the two.
+    assert_eq!(focused_overlay_button(&mut h), Some(0));
+    h.cx.simulate_keystrokes("tab");
+    assert_eq!(focused_overlay_button(&mut h), Some(1));
+    // The notes themselves are the third stop, so that they can be scrolled with the keys.
+    h.cx.simulate_keystrokes("tab");
+    assert_eq!(focused_overlay_button(&mut h), Some(2));
+    h.cx.simulate_keystrokes("tab");
+    assert_eq!(focused_overlay_button(&mut h), Some(0));
+    h.cx.simulate_keystrokes("shift-tab");
+    h.cx.simulate_keystrokes("shift-tab");
+    assert_eq!(focused_overlay_button(&mut h), Some(1));
+    // The button of the sheet closes it and asks for the update.
+    h.root(|v, cx| v.on_self_install(cx));
+    h.model.read_with(h.cx, |m, _| assert!(m.sheet.is_none()));
+    assert_eq!(h.sent(), [Command::InstallSelfUpdate]);
+    h.draw();
+}
+
+#[gpui::test]
+fn release_notes_with_headings_and_long_items_draw_and_scroll(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    let item = "launcher: a long line that has to wrap more than once in the sheet ".repeat(6);
+    let notes = format!("Bug Fixes\n\n- {item}\n  - nested\n- two\n\nFeatures\n\n- three");
+    h.push(offered("1.2.0", &notes));
+    h.root(|v, cx| v.on_show_self_notes(cx));
+    h.draw();
+    h.cx.run_until_parked();
+    h.draw();
+    // The sheet is up and the keyboard still scrolls what is now drawn as rows.
+    h.model.read_with(h.cx, |m, _| {
+        assert!(matches!(m.sheet, Some(Sheet::SelfUpdateNotes { .. })))
+    });
+    h.cx.simulate_keystrokes("tab tab");
+    h.cx.simulate_keystrokes("down");
+    h.draw();
+    assert!(h.root(|v, _| v.notes_scroll.offset().y) < gpui::px(0.0));
+}
+
+#[gpui::test]
+fn escape_closes_the_release_notes(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::Nb);
+    h.push(Event::State(state()));
+    h.push(offered("1.2.0", "Noe nytt"));
+    h.root(|v, cx| v.on_show_self_notes(cx));
+    h.draw();
+    h.cx.simulate_keystrokes("escape");
+    h.model.read_with(h.cx, |m, _| assert!(m.sheet.is_none()));
+}
+
+#[gpui::test]
+fn the_settings_page_draws_every_state_of_the_update_in_both_languages(cx: &mut TestAppContext) {
+    for locale in [Locale::En, Locale::Nb] {
+        let mut h = Harness::new(cx, locale);
+        h.push(Event::State(state()));
+        h.root(|v, cx| v.go(Page::Settings, cx));
+        let states = [
+            SelfUpdateState::Idle,
+            SelfUpdateState::Checking,
+            SelfUpdateState::UpToDate,
+            SelfUpdateState::NotConfigured,
+            SelfUpdateState::Available {
+                version: ver("1.2.0"),
+                notes: "A".repeat(3000),
+            },
+            SelfUpdateState::Downloading {
+                received: 1,
+                total: None,
+            },
+            SelfUpdateState::Installing,
+            SelfUpdateState::Ready,
+            SelfUpdateState::Failed(OpErrorKind::DiskFull),
+        ];
+        for state in states {
+            h.push(self_update(state));
+            h.draw();
+        }
+        // The notes of the last offer are long and must not break the sheet.
+        h.root(|v, cx| v.on_show_self_notes(cx));
+        h.draw();
+    }
+}
+
+#[gpui::test]
+fn long_release_notes_scroll_with_the_keyboard(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    let long: String = (0..60)
+        .map(|n| format!("- Change number {n} of this release\n"))
+        .collect();
+    h.push(offered("1.2.0", &long));
+    h.root(|v, cx| v.on_show_self_notes(cx));
+    h.draw();
+    h.cx.run_until_parked();
+    h.draw();
+    h.cx.simulate_keystrokes("tab tab");
+    assert_eq!(focused_overlay_button(&mut h), Some(2));
+    assert_eq!(h.root(|v, _| v.notes_scroll.offset().y), gpui::px(0.0));
+    h.cx.simulate_keystrokes("down");
+    h.draw();
+    let after_down = h.root(|v, _| v.notes_scroll.offset().y);
+    assert!(after_down < gpui::px(0.0), "{after_down:?}");
+    h.cx.simulate_keystrokes("end");
+    let at_end = h.root(|v, _| v.notes_scroll.offset().y);
+    assert!(at_end < after_down, "{at_end:?}");
+    h.cx.simulate_keystrokes("home");
+    assert_eq!(h.root(|v, _| v.notes_scroll.offset().y), gpui::px(0.0));
+}

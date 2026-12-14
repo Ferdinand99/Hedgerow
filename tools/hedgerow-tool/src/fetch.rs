@@ -21,6 +21,9 @@ use std::path::Path;
 use hedgerow_core::{Net, NetError, NetPolicy, MAX_ARTIFACT_BYTES, MAX_LATEST_BYTES};
 use url::Url;
 
+/// The most that the list of the releases of one repository may be.
+const RELEASES_LIST_MAX_BYTES: usize = 4 << 20;
+
 /// The only host that gets the token.
 const TOKEN_HOST: &str = "api.github.com";
 
@@ -146,6 +149,38 @@ impl Fetcher {
         self.releases_for(url)
             .get_small(&target, MAX_LATEST_BYTES)
             .await
+    }
+
+    /// The newest releases of a repository, as the GitHub API lists them (for the news). `repo`
+    /// must already be one of the account of the apps (see `source::is_news_source_repo`).
+    pub async fn releases_list(&self, repo: &str) -> Result<Vec<u8>, String> {
+        // The source file was checked when it was read; the address is never made from anything
+        // else.
+        if !crate::source::is_news_source_repo(repo) {
+            return Err(format!(
+                "{repo:?} is not a repository of the account of the apps"
+            ));
+        }
+        let url = Url::parse(&format!(
+            "https://{TOKEN_HOST}/repos/{repo}/releases?per_page=30"
+        ))
+        .map_err(|e| e.to_string())?;
+        let result = async {
+            let target = self.target(&url, &NetPolicy::releases())?;
+            // Thirty releases with their file lists are well over 100 KB; the limit is far above
+            // that and far below anything that could hurt.
+            // A list of releases is a JSON document: the API refuses the media type that a file is
+            // asked for with (status 415).
+            self.releases_for(&url)
+                .get_small_accepting(
+                    &target,
+                    RELEASES_LIST_MAX_BYTES,
+                    "application/vnd.github+json",
+                )
+                .await
+        }
+        .await;
+        result.map_err(|e| self.explain(&url, &e))
     }
 
     /// The published catalog (`--previous`).

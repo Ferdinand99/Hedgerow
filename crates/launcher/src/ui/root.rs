@@ -1,144 +1,534 @@
-//! The window's root view. For now: the title, and the empty state while the catalog loads.
+//! The window's root view: the side menu, the page that is open, the banner and the bar of
+//! downloads, and what lies on top of them (the menu of a card, the sheet, the messages).
+//!
+//! The pages themselves are in the other files of this folder (`impl RootView` blocks); this file
+//! has the state of the navigation and what the buttons do. Everything that changes anything goes
+//! to the backend as a [`Command`]; nothing here touches the system.
 
-use gpui::{div, prelude::*, px, svg, Context, FontWeight, Subscription, Window};
-use hedgerow_ui_model::{t, tf, Locale, METRICS};
+use std::time::Duration;
 
+use gpui::{
+    div, point, prelude::*, px, Context, Entity, FocusHandle, FontWeight, KeyDownEvent, Pixels,
+    Point, ScrollHandle, Subscription, Window,
+};
+use hedgerow_backend::{BackendHandle, Command, OpError};
+use hedgerow_catalog::AppId;
+use hedgerow_ui_model::{banner_model, card_model, library, startup_banner, Locale, PrimaryAction};
+
+use crate::actions::{
+    About, CheckForUpdates, CloseOverlay, FocusNext, FocusPrev, FocusSearch, Quit, RefreshCatalog,
+    ROOT_CONTEXT,
+};
 use crate::assets::FONT_FAMILY;
+use crate::model::{LauncherModel, Sheet};
+use crate::motion;
 use crate::theme::Theme;
 
-/// Room for the traffic lights at the left of the header on macOS.
-const HEADER_LEFT_MAC: f32 = 84.0;
+/// The page of the window that is open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Page {
+    Home,
+    AllApps,
+    Updates,
+    Settings,
+    /// The page of one app.
+    App(AppId),
+}
+
+/// How the apps are laid out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewMode {
+    Grid,
+    List,
+}
+
+/// The menu of a card that is open, and where it hangs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenMenu {
+    pub id: AppId,
+    pub at: Point<Pixels>,
+}
+
+/// How the news banner stands.
+pub struct Carousel {
+    pub index: usize,
+    /// Goes on by itself until the user has used a button of the banner.
+    pub auto: bool,
+    /// The pointer is over the banner: it stands still.
+    pub hover: bool,
+    /// The keyboard is in the banner: it stands still (a slide that changes under the focus
+    /// changes what a press of Enter does).
+    pub focus_within: bool,
+}
+
+/// What lies over the page and has taken the keyboard: the menu of a card or a sheet. While it is
+/// open Tab goes round its own buttons, and when it closes the focus goes back to where it was.
+pub struct Overlay {
+    pub kind: OverlayKind,
+    /// The buttons of the overlay, in order; the first one has the focus when it opens.
+    pub handles: Vec<FocusHandle>,
+    pub(crate) restore: Option<FocusHandle>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OverlayKind {
+    Menu(AppId),
+    Sheet,
+}
+
+/// Starts the backend again after it could not be started (see [`RootView::set_restart`]).
+pub type RestartBackend = fn() -> Result<BackendHandle, OpError>;
+
+/// How long a news slide stays before the next comes.
+const CAROUSEL_EVERY: Duration = Duration::from_secs(7);
 
 pub struct RootView {
-    locale: Locale,
-    theme: Theme,
-    _appearance: Subscription,
+    pub(crate) locale: Locale,
+    pub(crate) theme: Theme,
+    pub(crate) model: Entity<LauncherModel>,
+    commands: async_channel::Sender<Command>,
+    restart: Option<RestartBackend>,
+    pub(crate) page: Page,
+    /// Where the page of an app goes back to.
+    pub(crate) back_to: Page,
+    pub(crate) view_mode: ViewMode,
+    pub(crate) query: String,
+    pub(crate) menu: Option<OpenMenu>,
+    pub(crate) carousel: Carousel,
+    pub(crate) focus: FocusHandle,
+    pub(crate) search_focus: FocusHandle,
+    pub(crate) news_focus: FocusHandle,
+    pub(crate) overlay: Option<Overlay>,
+    /// The program has been told to end, because the new version has been started.
+    pub(crate) quit_sent: bool,
+    /// The release notes, which scroll (also with the keyboard).
+    pub(crate) notes_scroll: ScrollHandle,
+    /// Whether the menu bar shows the check for updates as dimmed (a check or an update is going on).
+    menu_busy: bool,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl RootView {
-    pub fn new(locale: Locale, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        locale: Locale,
+        model: Entity<LauncherModel>,
+        commands: async_channel::Sender<Command>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         // The theme follows the system's light or dark appearance, also while the program runs.
         let appearance = cx.observe_window_appearance(window, |this, window, cx| {
             this.theme = Theme::resolve(window.appearance());
             cx.notify();
         });
-        RootView {
+        let observed = cx.observe(&model, |this, model, cx| {
+            // What the model has found out that only the window can act on: the restart that the
+            // user asked for is due, or the new program is running and this one ends.
+            let (restart, quit) = model.update(cx, |model, _| {
+                (model.take_restart_due(), model.quit_requested)
+            });
+            if restart {
+                this.send(Command::Relaunch, cx);
+            }
+            if quit && !this.quit_sent {
+                this.quit_sent = true;
+                cx.quit();
+            }
+            let busy = model.read(cx).self_update.is_busy();
+            if busy != this.menu_busy {
+                this.menu_busy = busy;
+                #[cfg(target_os = "macos")]
+                cx.set_menus(crate::actions::app_menus(this.locale, !busy));
+            }
+            cx.notify();
+        });
+        // The system can change the wish for less movement while the program runs; gpui is told
+        // again whenever the window is activated.
+        let activation = cx.observe_window_activation(window, |_, _, cx| {
+            cx.set_reduce_motion(motion::os_reduces_motion());
+        });
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        let search_focus = cx.focus_handle().tab_stop(true);
+        let news_focus = cx.focus_handle();
+        let view = RootView {
             locale,
             theme: Theme::resolve(window.appearance()),
-            _appearance: appearance,
-        }
-    }
-
-    /// The text of the empty state.
-    pub fn status_text(&self) -> &'static str {
-        t(self.locale, "catalog.loading")
+            model,
+            commands,
+            restart: None,
+            page: Page::Home,
+            back_to: Page::AllApps,
+            view_mode: ViewMode::Grid,
+            query: String::new(),
+            menu: None,
+            carousel: Carousel {
+                index: 0,
+                auto: true,
+                hover: false,
+                focus_within: false,
+            },
+            focus,
+            search_focus,
+            news_focus,
+            overlay: None,
+            quit_sent: false,
+            notes_scroll: ScrollHandle::new(),
+            menu_busy: false,
+            _subscriptions: vec![appearance, observed, activation],
+        };
+        view.start_carousel(cx);
+        view
     }
 
     /// The colours the view is drawn with (read by the tests and by the smoke mode).
-    #[cfg(any(test, feature = "smoke"))]
+    #[cfg(feature = "smoke")]
     pub fn theme(&self) -> &Theme {
         &self.theme
+    }
+
+    /// Tells the window how to start the backend again, for the "Try again" of a backend that
+    /// could not start.
+    pub fn set_restart(&mut self, restart: RestartBackend) {
+        self.restart = Some(restart);
+    }
+
+    /// The banner for the state of the catalog, if there is one (read by the tests).
+    pub fn banner(&self, cx: &gpui::App) -> Option<hedgerow_ui_model::BannerModel> {
+        let model = self.model.read(cx);
+        if let Some(err) = &model.startup_error {
+            return Some(startup_banner(err, self.locale));
+        }
+        let info = model.state.as_ref().and_then(|s| s.catalog.as_ref());
+        // Before the first word of the backend there is nothing to say yet.
+        model.state.as_ref()?;
+        banner_model(info, self.locale)
+    }
+
+    // ---- what the buttons do ------------------------------------------------------------
+
+    /// Sends a command to the backend, and tells the model so that the window shows what it
+    /// will cause (an install that has begun) at once.
+    pub fn send(&mut self, command: Command, cx: &mut Context<Self>) {
+        self.model.update(cx, |model, cx| model.sent(&command, cx));
+        // The channel has no limit; it only fails when the backend is gone.
+        let _ = self.commands.try_send(command);
+    }
+
+    /// The main button of an app: install, update or open.
+    pub fn on_primary(&mut self, id: &AppId, cx: &mut Context<Self>) {
+        let action = {
+            let model = self.model.read(cx);
+            let Some(card) = model.card(id) else { return };
+            let target = model.state.as_ref().and_then(|s| s.target);
+            let activity = model.progress.get(id);
+            card_model(card, target, self.locale, activity)
+                .primary
+                .filter(|p| p.enabled)
+                .map(|p| p.action)
+        };
+        match action {
+            Some(PrimaryAction::Install | PrimaryAction::Update) => {
+                self.send(Command::Install(id.clone()), cx)
+            }
+            Some(PrimaryAction::Open) => self.send(Command::Open(id.clone()), cx),
+            None => {}
+        }
+    }
+
+    /// Opens the page of an app.
+    pub fn on_open_detail(&mut self, id: &AppId, cx: &mut Context<Self>) {
+        self.go(Page::App(id.clone()), cx);
+    }
+
+    pub fn on_open_website(&mut self, id: &AppId, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.send(Command::OpenHomepage(id.clone()), cx);
+    }
+
+    pub fn go(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.menu = None;
+        // The page of an app goes back to the page it was opened from.
+        if matches!(page, Page::App(_)) && !matches!(self.page, Page::App(_)) {
+            self.back_to = self.page.clone();
+        }
+        self.page = page;
+        // The banner is gone from the screen, and with it the hover that it would have ended.
+        if self.page != Page::Home {
+            self.carousel.hover = false;
+        }
+        cx.notify();
+    }
+
+    /// Asks before an app is removed.
+    pub fn on_uninstall_requested(&mut self, id: &AppId, cx: &mut Context<Self>) {
+        self.menu = None;
+        let name = self
+            .model
+            .read(cx)
+            .card(id)
+            .map(|c| c.entry.name.clone())
+            .unwrap_or_else(|| id.to_string());
+        let id = id.clone();
+        self.model.update(cx, |m, cx| {
+            m.sheet = Some(Sheet::ConfirmUninstall { id, name });
+            cx.notify();
+        });
+    }
+
+    pub fn on_uninstall_confirmed(&mut self, id: &AppId, cx: &mut Context<Self>) {
+        self.close_sheet(cx);
+        self.send(Command::Uninstall(id.clone()), cx);
+    }
+
+    /// Fetches the catalog again. When the backend could not be started it is started again
+    /// first.
+    pub fn on_retry(&mut self, cx: &mut Context<Self>) {
+        if self.model.read(cx).startup_error.is_some() {
+            self.restart_backend(cx);
+        } else {
+            self.send(Command::Refresh, cx);
+        }
+    }
+
+    fn restart_backend(&mut self, cx: &mut Context<Self>) {
+        let Some(restart) = self.restart else { return };
+        match restart() {
+            Ok(handle) => {
+                self.commands = handle.commands;
+                self.model.update(cx, |model, cx| {
+                    model.startup_error = None;
+                    model.refreshing = true;
+                    cx.notify();
+                });
+                LauncherModel::pump(&self.model, handle.events, cx);
+            }
+            Err(err) => {
+                self.model.update(cx, |model, cx| {
+                    model.startup_error = Some(err);
+                    cx.notify();
+                });
+            }
+        }
+    }
+
+    pub fn on_cancel_download(&mut self, id: &AppId, cx: &mut Context<Self>) {
+        self.send(Command::Cancel(id.clone()), cx);
+    }
+
+    /// Sends again what was asked before the app turned out to be running.
+    pub fn on_retry_after_close(&mut self, retry: Option<Command>, cx: &mut Context<Self>) {
+        self.close_sheet(cx);
+        if let Some(command) = retry {
+            self.send(command, cx);
+        }
+    }
+
+    pub fn close_sheet(&mut self, cx: &mut Context<Self>) {
+        self.model.update(cx, |m, cx| {
+            m.sheet = None;
+            cx.notify();
+        });
+    }
+
+    fn on_close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A sheet is on top of a menu (which is hidden under it): it goes first.
+        if self.model.read(cx).sheet.is_some() {
+            self.close_sheet(cx);
+        } else if self.menu.take().is_some() {
+            cx.notify();
+        } else if !self.query.is_empty() {
+            self.query.clear();
+            cx.notify();
+        } else {
+            window.focus(&self.focus, cx);
+        }
+    }
+
+    /// Tab and Shift+Tab. While a menu or a sheet is open they go round its buttons only.
+    fn cycle_focus(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(overlay) = &self.overlay {
+            let count = overlay.handles.len();
+            if count > 0 {
+                let now = overlay.handles.iter().position(|h| h.is_focused(window));
+                let next = match now {
+                    Some(i) if forward => (i + 1) % count,
+                    Some(i) => (i + count - 1) % count,
+                    None => 0,
+                };
+                window.focus(&overlay.handles[next], cx);
+                return;
+            }
+        }
+        if forward {
+            window.focus_next(cx);
+        } else {
+            window.focus_prev(cx);
+        }
+    }
+
+    fn on_focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.page, Page::Home | Page::AllApps) {
+            self.page = Page::Home;
+        }
+        window.focus(&self.search_focus, cx);
+        cx.notify();
+    }
+
+    // ---- the search field ---------------------------------------------------------------
+
+    /// Typing into the search field. gpui has no text field, so this takes the keys itself:
+    /// letters are added, Backspace takes one away. (No input method; version 1.)
+    pub(crate) fn on_search_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let key = &event.keystroke;
+        if key.modifiers.control || key.modifiers.platform || key.modifiers.alt {
+            return;
+        }
+        match key.key.as_str() {
+            "backspace" => {
+                self.query.pop();
+            }
+            _ => match &key.key_char {
+                Some(text) if !text.chars().any(char::is_control) => self.query.push_str(text),
+                _ => return,
+            },
+        }
+        cx.notify();
+    }
+
+    // ---- the news carousel --------------------------------------------------------------
+
+    fn start_carousel(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(CAROUSEL_EVERY).await;
+            let alive = this.update(cx, |this, cx| this.on_carousel_tick(cx));
+            if alive.is_err() {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    fn on_carousel_tick(&mut self, cx: &mut Context<Self>) {
+        // Nothing moves by itself once the user has used the buttons, while the pointer or the
+        // keyboard is in the banner, while another page is open, or when the system asks for less
+        // movement.
+        if !self.carousel.auto
+            || self.carousel.hover
+            || self.carousel.focus_within
+            || self.page != Page::Home
+            || cx.reduce_motion()
+        {
+            return;
+        }
+        let count = self.slide_count(cx);
+        if count > 1 {
+            self.carousel.index = (self.carousel.index + 1) % count;
+            cx.notify();
+        }
+    }
+
+    /// A step of the user: the banner stops going on by itself.
+    pub fn on_carousel_step(&mut self, delta: isize, cx: &mut Context<Self>) {
+        self.carousel.auto = false;
+        let count = self.slide_count(cx).max(1) as isize;
+        self.carousel.index = (self.carousel.index as isize + delta).rem_euclid(count) as usize;
+        cx.notify();
+    }
+
+    pub fn on_carousel_goto(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.carousel.auto = false;
+        self.carousel.index = index;
+        cx.notify();
+    }
+
+    pub(crate) fn slide_count(&self, cx: &gpui::App) -> usize {
+        let model = self.model.read(cx);
+        model.state.as_ref().map_or(0, |s| s.news.len())
+    }
+
+    /// The apps of the library, for the side menu and the home page.
+    pub(crate) fn library_ids(&self, cx: &gpui::App) -> Vec<AppId> {
+        let model = self.model.read(cx);
+        let Some(state) = model.state.as_ref() else {
+            return Vec::new();
+        };
+        library(state, &model.busy_apps())
+            .into_iter()
+            .map(|c| c.entry.id.clone())
+            .collect()
     }
 }
 
 impl Render for RootView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let th = self.theme;
-        let [_, _, sp3, sp4, ..] = METRICS.space;
-        let header_left = if cfg!(target_os = "macos") {
-            HEADER_LEFT_MAC
-        } else {
-            sp4
-        };
-
-        let header = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .h(px(48.0))
-            .pl(px(header_left))
-            .pr(px(sp4))
-            .border_b_1()
-            .border_color(th.line)
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_size(px(15.0))
-            .child(t(self.locale, "app.name"));
-
-        let empty_state = div()
-            .flex()
-            .flex_1()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(sp3))
-            .child(
-                svg()
-                    .path("icons/refresh.svg")
-                    .size(px(24.0))
-                    .flex_none()
-                    .text_color(th.text_secondary),
-            )
-            .child(
-                div()
-                    .text_color(th.text_secondary)
-                    .child(self.status_text()),
-            );
-
-        let footer = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .h(px(32.0))
-            .px(px(sp4))
-            .text_size(px(12.0))
-            .text_color(th.text_secondary)
-            .child(tf(
-                self.locale,
-                "about.version",
-                &[("version", env!("CARGO_PKG_VERSION"))],
-            ));
+        self.carousel.focus_within = self.news_focus.contains_focused(window, cx);
+        let sidebar = self.render_sidebar(window, cx);
+        let content = self.render_content(window, cx);
+        let overlays = self.render_overlays(window, cx);
 
         div()
             .id("root")
+            .key_context(ROOT_CONTEXT)
+            .track_focus(&self.focus)
+            .on_action(
+                cx.listener(|this, _: &CloseOverlay, window, cx| this.on_close_overlay(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &FocusSearch, window, cx| this.on_focus_search(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &RefreshCatalog, _, cx| this.on_retry(cx)))
+            .on_action(
+                cx.listener(|this, _: &CheckForUpdates, _, cx| this.on_check_for_updates(cx)),
+            )
+            .on_action(cx.listener(|this, _: &About, _, cx| this.go(Page::Settings, cx)))
+            .on_action(
+                cx.listener(|this, _: &FocusNext, window, cx| this.cycle_focus(true, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &FocusPrev, window, cx| this.cycle_focus(false, window, cx)),
+            )
+            .on_action(cx.listener(|_, _: &Quit, _, cx| cx.quit()))
+            .relative()
             .size_full()
             .flex()
-            .flex_col()
+            .flex_row()
             .bg(th.bg)
             .text_color(th.text)
             .font_family(FONT_FAMILY)
+            .font_weight(FontWeight::NORMAL)
             .text_size(px(14.0))
-            .child(header)
-            .child(empty_state)
-            .child(footer)
+            .child(sidebar)
+            .child(content)
+            .children(overlays)
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use gpui::TestAppContext;
-    use hedgerow_ui_model::Locale;
-
-    use super::*;
-    use crate::theme::Mode;
-
-    #[gpui::test]
-    fn root_shows_loading_text(cx: &mut TestAppContext) {
-        let (view, cx) = cx.add_window_view(|w, cx| RootView::new(Locale::En, w, cx));
-        view.read_with(cx, |v, _| {
-            assert_eq!(v.status_text(), "Loading the catalog…")
-        });
+impl RootView {
+    /// The area to the right of the side menu: the banner, the page, the bar of downloads.
+    fn render_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let banner = self.render_banner(cx);
+        let page = match self.page.clone() {
+            Page::Home => self.render_home(window, cx).into_any_element(),
+            Page::AllApps => self.render_all_apps(window, cx).into_any_element(),
+            Page::Updates => self.render_updates(window, cx).into_any_element(),
+            Page::Settings => self.render_settings(cx).into_any_element(),
+            Page::App(id) => self.render_app_page(&id, window, cx).into_any_element(),
+        };
+        let downloads = self.render_download_bar(cx);
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .children(banner)
+            .child(page)
+            .children(downloads)
     }
 
-    #[gpui::test]
-    fn root_shows_norwegian_text(cx: &mut TestAppContext) {
-        let (view, cx) = cx.add_window_view(|w, cx| RootView::new(Locale::Nb, w, cx));
-        view.read_with(cx, |v, _| assert_eq!(v.status_text(), "Henter katalog …"));
-    }
-
-    #[gpui::test]
-    fn root_follows_the_window_appearance(cx: &mut TestAppContext) {
-        let (view, cx) = cx.add_window_view(|w, cx| RootView::new(Locale::En, w, cx));
-        // The test platform's windows are light.
-        view.read_with(cx, |v, _| assert_eq!(v.theme().mode, Mode::Light));
+    pub(crate) fn mouse_position_for_menu(at: Point<Pixels>) -> Point<Pixels> {
+        point(at.x + px(10.0), at.y + px(8.0))
     }
 }

@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use hedgerow_catalog::{freshness, AppEntry, AppId, Freshness, VerifiedCatalog};
+use hedgerow_catalog::{freshness, AppEntry, AppId, Freshness, NewsItem, VerifiedCatalog};
 use hedgerow_core::{
     app_view, check_offer, select_asset, ArtifactError, Installation, LatestManifest, Offer, Target,
 };
@@ -57,6 +57,8 @@ pub struct LauncherState {
     pub apps: Vec<AppCard>,
     pub target: Option<Target>,
     pub launcher_version: Version,
+    /// The news of the catalog for the carousel, newest first (empty without a catalog).
+    pub news: Vec<NewsItem>,
 }
 
 /// What `latest.json` says for one app, judged against what is installed. `None` when it has not
@@ -103,6 +105,7 @@ pub(crate) fn build_state(i: &Inputs<'_>) -> LauncherState {
             apps: Vec::new(),
             target: i.target,
             launcher_version: i.launcher_version.clone(),
+            news: Vec::new(),
         };
     };
     let catalog = verified.catalog();
@@ -170,5 +173,6 @@ pub(crate) fn build_state(i: &Inputs<'_>) -> LauncherState {
         apps,
         target: i.target,
         launcher_version: i.launcher_version.clone(),
+        news: catalog.news.clone(),
     }
 }

@@ -29,8 +29,9 @@ use crate::errors::{OpError, OpErrorKind};
 use crate::fsutil::{clear_dir, ensure_private_dir};
 use crate::images::ImageCache;
 use crate::instance::InstanceLock;
+use crate::self_update::{SelfUpdate, SelfWork};
 use crate::state::{build_state, CatalogSource, Inputs, LauncherState};
-use crate::{Command, Event};
+use crate::{Command, Event, HEDGEROW_ILLUSTRATION_URL};
 
 /// How often the catalog is fetched again while the program runs.
 const REFRESH_EVERY: Duration = Duration::from_secs(6 * 3600);
@@ -40,6 +41,14 @@ const PARALLEL_FETCHES: usize = 4;
 const DETECT_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long the check of the process list may take.
 const RUNNING_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Removes the addresses that are there twice, keeping the order.
+fn dedup(urls: Vec<Url>) -> Vec<Url> {
+    let mut seen = HashSet::new();
+    urls.into_iter()
+        .filter(|u| seen.insert(u.clone()))
+        .collect()
+}
 
 /// What is known, behind one lock that is never held across an `await`.
 pub(crate) struct Shared {
@@ -85,6 +94,8 @@ pub(crate) struct Ctx {
     pub busy: Mutex<Busy>,
     /// Set when the backend stops: running downloads end.
     pub shutdown: watch::Sender<bool>,
+    /// The update of the launcher itself.
+    pub self_update: SelfUpdate,
     /// Held for as long as the backend runs.
     _instance_lock: InstanceLock,
     #[cfg(feature = "test-support")]
@@ -155,6 +166,7 @@ impl Ctx {
             }),
             busy: Mutex::new(Busy::default()),
             shutdown: watch::channel(false).0,
+            self_update: SelfUpdate::new(deps.self_update),
             _instance_lock: deps.instance_lock,
             #[cfg(feature = "test-support")]
             url_map: deps.url_map,
@@ -526,23 +538,42 @@ impl Ctx {
         }
     }
 
-    /// The icons first, then the screenshots, from the cache or the network.
+    /// The icons first, then the drawings of the news, then the screenshots and the drawings of
+    /// the apps, from the cache or the network. Drawings are fetched in their light variant only
+    /// (the launcher draws them on paper in both themes).
     async fn load_images(self: &Arc<Self>) {
-        let (icons, shots): (Vec<Url>, Vec<Url>) = {
+        let (icons, news, shots): (Vec<Url>, Vec<Url>, Vec<Url>) = {
             let shared = self.lock_shared();
             let Some(verified) = shared.catalog.as_ref() else {
                 return;
             };
-            let apps = &verified.catalog().apps;
+            let catalog = verified.catalog();
+            let apps = &catalog.apps;
+            let mut news: Vec<Url> = vec![Url::parse(HEDGEROW_ILLUSTRATION_URL)
+                .expect("the address of the Hedgerow drawing is valid")];
+            news.extend(
+                catalog
+                    .news
+                    .iter()
+                    .filter_map(|n| n.illustration.as_ref().map(|i| i.light.clone())),
+            );
+            let mut shots: Vec<Url> = apps
+                .iter()
+                .flat_map(|a| a.screenshots.iter().map(|s| s.url.clone()))
+                .collect();
+            shots.extend(
+                apps.iter()
+                    .filter_map(|a| a.illustration.as_ref().map(|i| i.light.clone())),
+            );
             (
                 apps.iter().map(|a| a.icon_url.clone()).collect(),
-                apps.iter()
-                    .flat_map(|a| a.screenshots.iter().map(|s| s.url.clone()))
-                    .collect(),
+                dedup(news),
+                dedup(shots),
             )
         };
         self.fetch_images(icons).await;
         self.emit_state();
+        self.fetch_images(news).await;
         self.fetch_images(shots).await;
     }
 
@@ -581,6 +612,19 @@ impl Ctx {
             Command::Uninstall(id) => Self::run_op(ctx, id, Op::Uninstall),
             Command::Open(id) => Self::run_op(ctx, id, Op::Open),
             Command::OpenHomepage(id) => Self::run_op(ctx, id, Op::OpenHomepage),
+            Command::OpenLink(url) => {
+                tokio::spawn(async move {
+                    if let Err(err) = ctx.open_link(&url).await {
+                        ctx.send(Event::Failed { id: None, err });
+                    }
+                });
+            }
+            // In line, in the order they came: see `Ctx::self_update_worker`.
+            Command::CheckSelfUpdate { manual } => {
+                ctx.queue_self_work(SelfWork::Check { manual });
+            }
+            Command::InstallSelfUpdate => ctx.queue_self_work(SelfWork::Install),
+            Command::Relaunch => ctx.queue_self_work(SelfWork::Relaunch),
             Command::Cancel(id) => {
                 if let Some(cancel) = self.lock_busy().cancels.get(&id) {
                     let _ = cancel.send(true);
@@ -649,6 +693,14 @@ pub(crate) async fn run(deps: AppDeps, commands: Receiver<Command>, events: Send
     {
         let ctx = ctx.clone();
         tokio::spawn(async move { ctx.refresh().await });
+    }
+    {
+        let ctx = ctx.clone();
+        tokio::spawn(async move { ctx.self_update_worker().await });
+    }
+    {
+        let ctx = ctx.clone();
+        tokio::spawn(async move { ctx.self_update_loop().await });
     }
     loop {
         tokio::select! {

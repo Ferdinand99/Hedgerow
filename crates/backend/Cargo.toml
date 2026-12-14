@@ -1,6 +1,6 @@
 [package]
 name = "hedgerow-backend"
-version = "0.0.0"
+version = "0.1.1"
 edition = "2021"
 license = "PolyForm-Strict-1.0.0"
 publish = false
@@ -26,13 +26,32 @@ sha2 = "0.11"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"] }
 url = "2"
+# Reads the Windows zip of a launcher release (self-update). Reading only, stored and deflate.
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 [dev-dependencies]
+# The tests pack small app archives (.app.tar.gz) with synthetic keys.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 # The tests sign with synthetic keys, and use the test-only parts of this crate and of the core.
 hedgerow-backend = { path = ".", features = ["test-support"] }
 hedgerow-catalog = { path = "../catalog", features = ["sign"] }
 # The local HTTPS server of the tests (crates/core/tests/support/tls_server.rs is included).
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tar = { version = "0.4", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+
+# Two stand-ins for the launcher, which tests/self_update_real.rs puts where a launcher would be,
+# replaces by the update and starts again. Built only for the tests.
+[[bin]]
+name = "self-update-probe-old"
+path = "probe/old.rs"
+required-features = ["test-support"]
+test = false
+
+[[bin]]
+name = "self-update-probe-new"
+path = "probe/new.rs"
+required-features = ["test-support"]
+test = false

@@ -4,7 +4,9 @@ mod support;
 
 use std::time::{Duration, SystemTime};
 
-use hedgerow_backend::{acquire_instance_lock, ImageCache, OpErrorKind, MAX_IMAGE_BYTES};
+use hedgerow_backend::{
+    acquire_instance_lock, ImageCache, OpErrorKind, MAX_IMAGE_BYTES, MAX_IMAGE_SIDE,
+};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use support::tls_server::Reply;
@@ -62,10 +64,11 @@ async fn non_image_bytes_are_refused() {
 }
 
 #[tokio::test]
-async fn a_png_and_an_svg_are_kept_under_the_hash_of_their_address() {
+async fn a_png_is_kept_under_the_hash_of_its_address() {
     let routes = Routes::default();
     routes.set("/a.png", Reply::Ok(PNG.to_vec()));
-    routes.set("/b/icon", Reply::Ok(SVG.to_vec()));
+    // The kind is told by the bytes, not by the name or by what the server says.
+    routes.set("/b/icon", Reply::Ok(PNG.to_vec()));
     let server = server(&routes).await;
     let net = net_for(&server, 0);
     let dir = tempfile::tempdir().unwrap();
@@ -81,21 +84,49 @@ async fn a_png_and_an_svg_are_kept_under_the_hash_of_their_address() {
     );
     assert_eq!(std::fs::read(&png).unwrap(), PNG);
 
-    // The kind is told by the bytes, not by the name or by what the server says.
-    let svg_url = server.url("/b/icon");
-    let svg = cache.get(&net, &svg_url).await.unwrap();
+    let other_url = server.url("/b/icon");
+    let other = cache.get(&net, &other_url).await.unwrap();
     assert_eq!(
-        svg,
+        other,
         dir.path()
             .join("images")
-            .join(format!("{}.svg", hash(&svg_url)))
+            .join(format!("{}.png", hash(&other_url)))
     );
-    assert_eq!(std::fs::read(&svg).unwrap(), SVG);
 
     // A second time it comes from the disk.
     let hits = server.hits();
     assert_eq!(cache.get(&net, &png_url).await.unwrap(), png);
     assert_eq!(server.hits(), hits);
+}
+
+#[tokio::test]
+async fn an_svg_is_refused_and_so_is_a_png_with_too_many_pixels() {
+    let routes = Routes::default();
+    routes.set("/icon.svg", Reply::Ok(SVG.to_vec()));
+    let png_of = |w: u32, h: u32| {
+        let mut bytes = PNG.to_vec();
+        bytes[16..20].copy_from_slice(&w.to_be_bytes());
+        bytes[20..24].copy_from_slice(&h.to_be_bytes());
+        bytes
+    };
+    routes.set("/wide.png", Reply::Ok(png_of(MAX_IMAGE_SIDE + 1, 10)));
+    routes.set("/huge.png", Reply::Ok(png_of(60000, 60000)));
+    routes.set("/empty.png", Reply::Ok(png_of(0, 0)));
+    routes.set(
+        "/edge.png",
+        Reply::Ok(png_of(MAX_IMAGE_SIDE, MAX_IMAGE_SIDE)),
+    );
+    let server = server(&routes).await;
+    let net = net_for(&server, 0);
+    let dir = tempfile::tempdir().unwrap();
+    let cache = ImageCache::new(dir.path().join("images"));
+    for path in ["/icon.svg", "/wide.png", "/huge.png", "/empty.png"] {
+        let err = cache.get(&net, &server.url(path)).await.unwrap_err();
+        assert_eq!(err.kind, OpErrorKind::Other, "{path}: {err}");
+    }
+    // The largest that is allowed is kept; nothing else was written.
+    assert!(cache.get(&net, &server.url("/edge.png")).await.is_ok());
+    assert_eq!(names(&dir.path().join("images")).len(), 1);
 }
 
 #[tokio::test]
