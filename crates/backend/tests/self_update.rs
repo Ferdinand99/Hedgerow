@@ -4,7 +4,7 @@
 
 mod support;
 
-use std::io::Cursor;
+use std::io::{Cursor, Write};
 use std::path::Path;
 use std::time::Duration;
 
@@ -149,16 +149,68 @@ fn cleanup_removes_unfinished_update_folders_and_nothing_else() {
     let dir = tempfile::tempdir().unwrap();
     let cur = dir.path().join("hedgerow.exe");
     std::fs::write(&cur, NEW).unwrap();
-    std::fs::create_dir_all(dir.path().join(".update-abc")).unwrap();
-    std::fs::write(dir.path().join(".update-abc/hedgerow.exe"), NEW).unwrap();
-    std::fs::create_dir_all(dir.path().join("keep")).unwrap();
+    // What this code leaves: a staging folder and the file of a text that was being copied.
+    std::fs::create_dir_all(dir.path().join(".hedgerow-update-aB3x9Z")).unwrap();
+    std::fs::write(dir.path().join(".hedgerow-update-aB3x9Z/hedgerow.exe"), NEW).unwrap();
+    std::fs::write(dir.path().join(".hedgerow-text-q1W2e3"), b"half").unwrap();
+    // What belongs to somebody else, or only looks like it, stays: another program's folder with
+    // the old prefix, names that are not of the form of this code, a file where a folder is
+    // expected, and a folder where a file is expected.
+    for folder in [
+        ".update-foo",
+        ".update-aB3x9Z",
+        ".hedgerow-update-x",
+        ".hedgerow-update-toolong1",
+        ".hedgerow-update-ab_3xZ",
+        ".hedgerow-text-q1W2e3-more",
+        "keep",
+    ] {
+        std::fs::create_dir_all(dir.path().join(folder)).unwrap();
+        std::fs::write(dir.path().join(folder).join("inside"), b"x").unwrap();
+    }
+    std::fs::write(dir.path().join(".hedgerow-update-fi1e00"), b"x").unwrap();
+    std::fs::create_dir_all(dir.path().join(".hedgerow-text-dir000")).unwrap();
     std::fs::write(dir.path().join("LICENSE"), LICENSE).unwrap();
     cleanup_old(&cur);
-    assert!(!dir.path().join(".update-abc").exists());
-    assert!(dir.path().join("keep").is_dir());
-    assert!(dir.path().join("LICENSE").is_file());
+    assert_eq!(
+        names(dir.path()),
+        [
+            ".hedgerow-text-dir000",
+            ".hedgerow-text-q1W2e3-more",
+            ".hedgerow-update-ab_3xZ",
+            ".hedgerow-update-fi1e00",
+            ".hedgerow-update-toolong1",
+            ".hedgerow-update-x",
+            ".update-aB3x9Z",
+            ".update-foo",
+            "LICENSE",
+            "hedgerow.exe",
+            "keep",
+        ]
+    );
     // Nothing to clean up is not an error.
     cleanup_old(&cur);
+}
+
+#[test]
+fn the_program_updates_itself_only_in_a_release_build_of_a_release() {
+    use semver::Version;
+    assert!(!hedgerow_backend::self_update_enabled_for(
+        true,
+        &Version::new(1, 0, 0)
+    ));
+    assert!(!hedgerow_backend::self_update_enabled_for(
+        false,
+        &Version::new(0, 0, 0)
+    ));
+    assert!(hedgerow_backend::self_update_enabled_for(
+        false,
+        &Version::new(0, 1, 0)
+    ));
+    // The tests are a debug build: the program as it is made for them looks for nothing.
+    let deps = hedgerow_backend::SelfUpdateDeps::production();
+    assert!(deps.key.is_none());
+    assert!(deps.schedule.is_none());
 }
 
 #[test]
@@ -255,6 +307,22 @@ fn a_zip_with_other_names_is_refused_and_leaves_nothing() {
             ],
         ),
         (
+            "a stream name",
+            vec![
+                ("hedgerow.exe", NEW),
+                ("LICENSE", LICENSE),
+                ("hedgerow.exe:evil", b"x"),
+            ],
+        ),
+        (
+            "a name with a trailing dot",
+            vec![
+                ("hedgerow.exe", NEW),
+                ("LICENSE", LICENSE),
+                ("LICENSE.", LICENSE),
+            ],
+        ),
+        (
             "a name in another case",
             vec![
                 ("hedgerow.exe", NEW),
@@ -290,6 +358,88 @@ fn a_zip_with_other_names_is_refused_and_leaves_nothing() {
         assert_eq!(names(&dest), Vec::<String>::new(), "{what} left files");
         assert_eq!(names(dir.path()), ["dest"], "{what} wrote outside");
     }
+}
+
+/// A zip whose three entries are stored under the names `names`, with the bytes of `patches`
+/// (from, to; same length) put in place afterwards, in the local headers and in the directory.
+fn patched_zip(names: [&str; 3], patches: &[(&str, &str)]) -> Vec<u8> {
+    let mut bytes = zip_of(&[(names[0], NEW), (names[1], LICENSE), (names[2], NOTICES)]);
+    for (from, to) in patches {
+        assert_eq!(from.len(), to.len());
+        let mut at = 0;
+        while let Some(i) = bytes[at..]
+            .windows(from.len())
+            .position(|w| w == from.as_bytes())
+        {
+            bytes[at + i..at + i + from.len()].copy_from_slice(to.as_bytes());
+            at += i + from.len();
+        }
+    }
+    bytes
+}
+
+fn refused(bytes: Vec<u8>) -> OpErrorKind {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("dest");
+    std::fs::create_dir(&dest).unwrap();
+    let err = hedgerow_backend::extract_launcher_zip(&mut Cursor::new(bytes), &dest)
+        .expect_err("the zip is refused");
+    assert_eq!(names(&dest), Vec::<String>::new(), "files were left");
+    err.kind
+}
+
+#[test]
+fn a_zip_with_a_file_twice_is_refused() {
+    // The writer does not make two entries of one name, so one is renamed in the bytes.
+    let twice = patched_zip(
+        ["hedgerow.exe", "hedgerow.exa", "THIRD-PARTY-NOTICES"],
+        &[("hedgerow.exa", "hedgerow.exe")],
+    );
+    assert_eq!(refused(twice), OpErrorKind::Other);
+}
+
+#[test]
+fn a_zip_with_a_link_in_place_of_a_file_is_refused() {
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    writer
+        .add_symlink("hedgerow.exe", "/etc/passwd", options)
+        .unwrap();
+    writer.start_file("LICENSE", options).unwrap();
+    writer.write_all(LICENSE).unwrap();
+    writer.start_file("THIRD-PARTY-NOTICES", options).unwrap();
+    writer.write_all(NOTICES).unwrap();
+    assert_eq!(
+        refused(writer.finish().unwrap().into_inner()),
+        OpErrorKind::Other
+    );
+}
+
+#[test]
+fn a_zip_with_a_file_over_its_limit_is_refused() {
+    // The licence may be 4 MiB; this is one byte more (it compresses to almost nothing).
+    let big = vec![b'x'; 4 * 1024 * 1024 + 1];
+    let bytes = zip_of(&[
+        ("hedgerow.exe", NEW),
+        ("LICENSE", &big),
+        ("THIRD-PARTY-NOTICES", NOTICES),
+    ]);
+    assert_eq!(refused(bytes), OpErrorKind::Other);
+}
+
+#[test]
+fn a_zip_with_an_encrypted_file_is_refused() {
+    // The first entry is marked as encrypted (bit 0 of the flags) in its local header and in the
+    // directory.
+    let mut bytes = release_zip(NEW);
+    assert_eq!(&bytes[..4], b"PK\x03\x04");
+    bytes[6] |= 1;
+    let central = bytes
+        .windows(4)
+        .position(|w| w == b"PK\x01\x02")
+        .expect("a directory");
+    bytes[central + 8] |= 1;
+    assert_eq!(refused(bytes), OpErrorKind::Other);
 }
 
 #[test]
@@ -686,5 +836,31 @@ async fn nothing_of_self_update_comes_as_a_failure_about_the_catalog() {
             .iter()
             .any(|e| matches!(e, Event::Failed { id: None, .. })),
         "{seen:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_renamed_bundle_is_told_before_anything_is_downloaded() {
+    let mut options = SelfOptions::mac();
+    options.exe_rel = "apps/Hedgerow 2.app/Contents/MacOS/hedgerow";
+    let w = SelfWorld::start(options, Some(Release::mac("1.1.0"))).await;
+    w.send(Command::InstallSelfUpdate);
+    let states = w.states_until(|_| true).await;
+    assert_eq!(states, [SelfUpdateState::Failed(OpErrorKind::NotWritable)]);
+    assert_eq!(w.hits().1, 0);
+    assert_eq!(read(&w.exe), OLD);
+}
+
+#[tokio::test]
+async fn relaunch_twice_without_an_update_in_place_says_so_once() {
+    let w = SelfWorld::start(SelfOptions::windows(), Some(Release::windows("1.1.0"))).await;
+    w.send(Command::Relaunch);
+    let first = w.states_until(|_| true).await;
+    assert_eq!(first, [SelfUpdateState::Failed(OpErrorKind::NotAvailable)]);
+    w.send(Command::Relaunch);
+    let events = w.quiet_events(Duration::from_millis(500)).await;
+    assert_eq!(
+        SelfWorld::self_events(&events),
+        Vec::<SelfUpdateState>::new()
     );
 }

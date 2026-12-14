@@ -16,13 +16,16 @@
 //!    is verified.
 //!    - Windows: `Hedgerow_<version>_windows_x86_64.zip` holds `hedgerow.exe`, `LICENSE` and
 //!      `THIRD-PARTY-NOTICES`, and nothing else is accepted. The files are unpacked into a folder
-//!      next to the program (`.update-<random>`), and [`windows_swap`] renames the running program
+//!      next to the program (`.hedgerow-update-<random>`), and [`windows_swap`] renames the running program
 //!      to `hedgerow.exe.old` and the new one to `hedgerow.exe` (Windows lets a running program be
 //!      renamed, but not overwritten). The old file is deleted at the next start
-//!      ([`cleanup_old`]).
+//!      ([`cleanup_old`]). Between the two renames there is a tiny window: a crash in it leaves
+//!      `hedgerow.exe.old` and no `hedgerow.exe`, and renaming the file back (or installing again)
+//!      restores the program.
 //!    - macOS: `Hedgerow.app.tar.gz` is unpacked and put in place by the same code that installs
 //!      the apps (`hedgerow_platform::macos::install_bundle`): into a staging folder next to the
-//!      bundle, then one rename, and the old bundle comes back if that fails.
+//!      bundle (two renames: the old bundle is moved aside, the new one moved in; the old one comes
+//!      back if the second fails).
 //!
 //!    A program that can not replace itself where it is (a bundle in App Translocation or on a
 //!    disk image, a folder the user may not write to) is told so before anything is downloaded
@@ -48,7 +51,7 @@ use hedgerow_core::{
     ArtifactKind, Offer, PlatformAsset, Target, VerifiedArtifact, MAX_LATEST_BYTES,
 };
 use hedgerow_platform::macos::install_bundle;
-use hedgerow_platform::windows::set_display_version;
+use hedgerow_platform::windows::set_display_version_at;
 use semver::Version;
 use url::Url;
 
@@ -92,7 +95,6 @@ const MAX_SELF_BYTES: u64 = 300 * 1024 * 1024;
 /// The longest the download may take in all.
 const DOWNLOAD_DEADLINE: Duration = Duration::from_secs(45 * 60);
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(10 * 60);
-const APPLY_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const RELAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 /// The longest release notes that are passed on. They are plain text from `latest.json`.
@@ -308,26 +310,60 @@ pub(crate) fn swap_with(current: &Path, new_exe: &Path, rename: Rename<'_>) -> R
     Ok(())
 }
 
-/// Removes what an update left next to the program: `<program>.old`, and the `.update-*` folders
-/// of an update that did not finish. Call it at the start of the program, after the instance
-/// lock is taken. Nothing is reported: a file that is still in use is tried again at the next
-/// start.
+/// The start of the name of the folder an update is unpacked into, next to the program.
+const STAGE_PREFIX: &str = ".hedgerow-update-";
+/// The start of the name of the file a text (licence, notices) is copied to before it is renamed.
+const TEXT_PREFIX: &str = ".hedgerow-text-";
+
+/// Whether `name` is made by this code: the prefix and the six letters or digits that `tempfile`
+/// adds. Nothing else is ever deleted by [`cleanup_old`].
+fn is_ours(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .is_some_and(|rest| rest.len() == 6 && rest.chars().all(|c| c.is_ascii_alphanumeric()))
+}
+
+/// How often the old program is tried to be deleted at the start (the program that ended just
+/// before may not have let go of its file yet), and how long it waits in between.
+const OLD_TRIES: u32 = 3;
+const OLD_WAIT: Duration = Duration::from_millis(200);
+
+/// Removes what an update left next to the program: `<program>.old`, the `.hedgerow-update-*`
+/// folders of an update that did not finish and the `.hedgerow-text-*` files of a copy that did not
+/// finish (only names of exactly the form this code makes, folders that are not links, files that
+/// are plain). Call it at the start of the program, after the instance lock is taken. Nothing is
+/// reported: a file that is still in use is tried again at the next start.
 pub fn cleanup_old(current: &Path) {
-    let _ = fs::remove_file(old_path(current));
+    let old = old_path(current);
+    for attempt in 0..OLD_TRIES {
+        match fs::remove_file(&old) {
+            Ok(()) => break,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(_) if attempt + 1 < OLD_TRIES => std::thread::sleep(OLD_WAIT),
+            Err(_) => {}
+        }
+    }
     let Some(dir) = current.parent() else { return };
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        if !name.to_string_lossy().starts_with(".update-") {
+        let name = name.to_string_lossy();
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
             continue;
-        }
-        // A real folder only: never follow a link.
-        if fs::symlink_metadata(entry.path()).is_ok_and(|m| m.is_dir()) {
+        };
+        // A real folder or file only: never follow a link.
+        if is_ours(&name, STAGE_PREFIX) && meta.is_dir() {
             let _ = fs::remove_dir_all(entry.path());
+        } else if is_ours(&name, TEXT_PREFIX) && meta.is_file() {
+            let _ = fs::remove_file(entry.path());
         }
     }
+}
+
+/// Whether a program updates itself: not a debug build, and not the version 0.0.0.
+pub fn enabled_for(debug_build: bool, version: &Version) -> bool {
+    !debug_build && *version != Version::new(0, 0, 0)
 }
 
 /// What the backend needs to update the launcher: the key, the program file, and when to check.
@@ -345,12 +381,19 @@ pub struct SelfUpdateDeps {
 
 impl SelfUpdateDeps {
     /// As the program is shipped: the embedded key, this program, the first check after 4 seconds
-    /// and then every 6 hours.
+    /// and then every 6 hours. A debug build, and a program that has the version 0.0.0 (a build
+    /// from the repository that is not a release), has no key and makes no checks: it would call
+    /// GitHub at every start and could replace itself in `target/`. A check that is asked for then
+    /// answers `NotConfigured`. There is no way to turn it on from outside.
     pub fn production() -> SelfUpdateDeps {
+        let version = env!("CARGO_PKG_VERSION")
+            .parse()
+            .unwrap_or(Version::new(0, 0, 0));
+        let on = enabled_for(cfg!(debug_assertions), &version);
         SelfUpdateDeps {
-            key: launcher_update_key().map(str::to_string),
+            key: launcher_update_key().filter(|_| on).map(str::to_string),
             exe: std::env::current_exe().ok(),
-            schedule: Some((FIRST_CHECK_AFTER, CHECK_EVERY)),
+            schedule: on.then_some((FIRST_CHECK_AFTER, CHECK_EVERY)),
         }
     }
 
@@ -372,6 +415,8 @@ pub(crate) struct SelfUpdate {
     running: AtomicBool,
     /// What `Command::Relaunch` starts: the program or the bundle that was put in place.
     applied: Mutex<Option<PathBuf>>,
+    /// The new program has been started: `Command::Relaunch` does nothing any more.
+    relaunched: AtomicBool,
 }
 
 impl SelfUpdate {
@@ -381,6 +426,7 @@ impl SelfUpdate {
             state: Mutex::new(SelfUpdateState::Idle),
             running: AtomicBool::new(false),
             applied: Mutex::new(None),
+            relaunched: AtomicBool::new(false),
         }
     }
 }
@@ -602,12 +648,27 @@ impl Ctx {
                     ))
                 }
             };
+        // A bundle that has been renamed can not be replaced by the archive, which holds
+        // `Hedgerow.app`: told before the download, and checked again when it is put in place.
+        if target == Target::MacUniversal
+            && place.file_name().and_then(|n| n.to_str()) != Some(LAUNCHER_APP_NAME)
+        {
+            return Err(OpError::new(
+                OpErrorKind::NotWritable,
+                format!(
+                    "the program has been renamed: it must be called {LAUNCHER_APP_NAME} to \
+                     update itself"
+                ),
+            ));
+        }
         if !self.lock_shared().storage_ok {
             return Err(OpError::new(
                 OpErrorKind::NotWritable,
                 "the folder of the program can not be used; start the program again",
             ));
         }
+        // Not a reservation: an app install can start during the update. The two touch different
+        // files, so that does no harm; this only keeps the update from starting in the middle of one.
         if self.lock_busy().installing.is_some() {
             return Err(OpError::new(
                 OpErrorKind::Busy,
@@ -658,8 +719,10 @@ impl Ctx {
 
         let version = offer.version.clone();
         {
+            // No time limit: this is work on the local disk, and the run guard of the caller is held
+            // until it is over, so a second install can not start beside one that is still going.
             let place = place.clone();
-            self.blocking(APPLY_TIMEOUT, move || {
+            tokio::task::spawn_blocking(move || {
                 // Removed after the verified file is closed (the artifact is consumed).
                 let _cleanup = cleanup;
                 match target {
@@ -667,7 +730,8 @@ impl Ctx {
                     Target::MacUniversal => apply_macos(verified, &place),
                 }
             })
-            .await??;
+            .await
+            .map_err(|e| OpError::other(format!("a task of the program failed: {e}")))??;
         }
         *self
             .self_update
@@ -716,6 +780,14 @@ impl Ctx {
 
     /// `Command::Relaunch`.
     pub(crate) async fn relaunch_self(self: &Arc<Self>) {
+        // One at a time, and once: a second command, or one that comes while the first is starting
+        // the program, starts nothing.
+        let Some(_run) = self.begin_self_work() else {
+            return;
+        };
+        if self.self_update.relaunched.load(Ordering::SeqCst) {
+            return;
+        }
         let applied = self
             .self_update
             .applied
@@ -731,7 +803,10 @@ impl Ctx {
             .await
             .and_then(|r| r)
         {
-            Ok(()) => self.set_self_state(SelfUpdateState::Relaunching),
+            Ok(()) => {
+                self.self_update.relaunched.store(true, Ordering::SeqCst);
+                self.set_self_state(SelfUpdateState::Relaunching);
+            }
             Err(e) => self.set_self_state(SelfUpdateState::Failed(e.kind)),
         }
     }
@@ -771,7 +846,7 @@ fn apply_windows(
         .ok_or_else(|| OpError::other("the program has no folder"))?;
     // On the same volume as the program, so the swap is a rename; removed when it is dropped.
     let stage = tempfile::Builder::new()
-        .prefix(".update-")
+        .prefix(STAGE_PREFIX)
         .tempdir_in(dir)
         .map_err(|e| rename_error("the update can not be unpacked next to the program", e))?;
     extract_launcher_zip(artifact.reader()?, stage.path())?;
@@ -782,9 +857,10 @@ fn apply_windows(
     for name in ["LICENSE", "THIRD-PARTY-NOTICES"] {
         let _ = place_text(&stage.path().join(name), &dir.join(name));
     }
-    // The entry of the list of programs is the installer's: a launcher that was not installed
-    // has none, and that is fine.
-    let _ = set_display_version(LAUNCHER_DISPLAY_KEY, version);
+    // The entry of the list of programs is the installer's, and is written only when it is the
+    // entry of this copy: a launcher that was not installed has none, and a copy that is started
+    // from another folder must not change the version that another install shows.
+    let _ = set_display_version_at(LAUNCHER_DISPLAY_KEY, version, dir);
     Ok(())
 }
 
@@ -794,7 +870,7 @@ fn place_text(from: &Path, to: &Path) -> io::Result<()> {
         .parent()
         .ok_or_else(|| io::Error::other("the file has no folder"))?;
     let mut temp = tempfile::Builder::new()
-        .prefix(".hedgerow-text-")
+        .prefix(TEXT_PREFIX)
         .tempfile_in(dir)?;
     let mut source = OpenOptions::new().read(true).open(from)?;
     io::copy(&mut source.by_ref().take(8 * 1024 * 1024), &mut temp)?;

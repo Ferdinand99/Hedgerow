@@ -32,20 +32,28 @@ that makes the files is `.github/workflows/release-please.yml`.
 4. **Put in place.**
    - **Windows.** `Hedgerow_<version>_windows_x86_64.zip` holds exactly `hedgerow.exe`, `LICENSE` and
      `THIRD-PARTY-NOTICES`; a zip with any other name or entry (a folder, `..`, an absolute path, a
-     backslash, a fourth file) is refused. The files are unpacked into `.update-<random>` next to the
+     backslash, a fourth file) is refused. The files are unpacked into `.hedgerow-update-<random>` next to the
      program, then the running `hedgerow.exe` is **renamed** to `hedgerow.exe.old` and the new one to
      `hedgerow.exe`. (Windows lets a running program be renamed but not overwritten.) If the second
-     rename fails the first is undone. The list of installed programs (`DisplayVersion` of the launcher's
-     own key) shows the new version. The `.old` file and any `.update-*` folder are deleted at the next
-     start.
+     rename fails the first is undone. (A crash exactly between the two renames leaves
+     `hedgerow.exe.old` and no `hedgerow.exe`; renaming the file back, or installing again, restores
+     the program.) The list of installed programs (`DisplayVersion` of the launcher's own key) shows the
+     new version, but only when that entry is the one of the folder the program runs from, so a copy that
+     is started from elsewhere does not change what another install shows. At the next start the `.old`
+     file, and the `.hedgerow-update-*` folders and `.hedgerow-text-*` files that an update that did
+     not finish left, are deleted (only names of exactly the form this code makes).
    - **macOS.** `Hedgerow.app.tar.gz` is unpacked into a staging folder next to the bundle with the same
      code that installs the apps (strict paths, no links out, no setuid), checked to be the launcher
-     (bundle id `net.opland.hedgerow.desktop`, the signed version), and swapped in with one rename; the
-     old bundle comes back if that fails.
+     (bundle id `net.opland.hedgerow.desktop`, the signed version), and swapped in with two
+     renames (the old bundle is moved aside, the new one is moved in); the old bundle comes back if the
+     second fails. A crash between the two leaves no `Hedgerow.app`; installing again restores it.
 5. **Restart.** The update is in place but the old program keeps running until the user chooses
    *Restart*. The launcher then starts the new one with `--relaunched` (Windows: the new `hedgerow.exe`;
    macOS: `open -n Hedgerow.app --args --relaunched`) and closes. The new program waits for the instance
    lock of the old one for a few seconds.
+
+A debug build, and a program with the version `0.0.0` (a build from the repository), has no key and makes no
+checks; a check that is asked for answers "not set up in this build". There is no switch to turn it on.
 
 ### Where the launcher can not update itself
 
@@ -81,10 +89,10 @@ job publishes the draft.
 
 | Job | What it does |
 |---|---|
-| `preflight` | Fails, and builds nothing, when `HEDGEROW_UPDATE_KEY` or its password is missing, when one of the Apple secrets is missing (macOS is signed and notarized, see [signing.md](signing.md)), when `crates/launcher/keys/update.pub` or `crates/catalog/keys/*.pub` is still a placeholder, or when the tag and `crates/launcher/Cargo.toml` disagree on the version. |
-| `build` (Windows, macOS) | Builds, packs the installers (NSIS per user, dmg) with `cargo-packager` and attaches them to the draft. Makes the update files with `scripts/package-launcher.sh`: `Hedgerow_<version>_windows_x86_64.zip` and `Hedgerow.app.tar.gz` (the macOS app after it is signed, notarized and stapled). The update files go on to the next job as artifacts. |
-| `sign` | The only job that has the update key. Signs the two update files with `hedgerow-tool sign-file` (the signed comment names the file and the version), checks the signatures against the key that is built into the launcher, writes `latest.json` with `scripts/make-latest.mjs` (the changelog of the release becomes `notes`, `scripts/update-notes.mjs`) and attaches the files, the `.sig` files and `latest.json`. |
-| `publish` | Downloads what is on the draft, and checks it: both installers are there, `scripts/check-latest.mjs` (the four systems, the right addresses, the signed comment of every signature names its file and the version, every signature is the one of its `.sig` file, every file and `.sig` is an asset), and `hedgerow-tool verify-file --launcher-embedded` on both update files. Only then is the draft published. |
+| `preflight` | Builds `hedgerow-tool` (no secret in the environment, no build cache) and fails, and builds nothing else, when `HEDGEROW_UPDATE_KEY` or its password is missing, when one of the Apple secrets is missing (macOS is signed and notarized, see [signing.md](signing.md)), when `crates/launcher/keys/update.pub` or `crates/catalog/keys/*.pub` is still a placeholder, or when the tag and any crate that release-please bumps disagree on the version. Then it signs a file of random bytes as the version `0.0.0-keycheck` (below every release, so no launcher could accept it) and checks it against the public key in the launcher, so a key that does not belong to `update.pub` stops the release before anything is built; the file is deleted and never uploaded. The tool is handed on as an artifact, and the jobs that use it check its hash. |
+| `build` (Windows, macOS) | Builds, packs the installers (NSIS per user, dmg) with `cargo-packager` and attaches them to the draft. Makes the update files with `scripts/package-launcher.sh`: `Hedgerow_<version>_windows_x86_64.zip` and `Hedgerow.app.tar.gz` (the macOS app after it is signed, notarized and stapled). The disk image is named `Hedgerow_<version>_universal.dmg`. The update files go on to the next job as artifacts, with a file of their hashes. Compiling happens in steps with no secret; the Apple secrets are only in the step that signs and notarizes. |
+| `sign` | Compiles nothing and has no build cache. Checks the hash of the tool and of the update files that were handed over, then (the only job with the update key besides `preflight`) Signs the two update files with `hedgerow-tool sign-file` (the signed comment names the file and the version), checks the signatures against the key that is built into the launcher, writes `latest.json` with `scripts/make-latest.mjs` (the changelog of the release becomes `notes`, `scripts/update-notes.mjs`) and attaches the files, the `.sig` files, `latest.json` and `SHA256SUMS` (the hashes of what is attached). |
+| `publish` | Downloads what is on the draft, and checks it: the hashes in `SHA256SUMS`, both installers are there, `scripts/check-latest.mjs` (the four systems, the right addresses, the signed comment of every signature names its file and the version, every signature is the one of its `.sig` file, every file and `.sig` is an asset), and `hedgerow-tool verify-file --launcher-embedded` on both update files. Only then is the draft published. |
 
 `latest.json` has the format of the apps (and of the Tauri updater):
 
@@ -103,7 +111,7 @@ job publishes the draft.
 ```
 
 The macOS app is one universal build, so the three macOS entries point to the same file. The installers
-(`Hedgerow_<version>_x64-setup.exe`, the dmg) are for the first install; they are not part of
+(`Hedgerow_<version>_x64-setup.exe`, `Hedgerow_<version>_universal.dmg`) are for the first install; they are not part of
 `latest.json` and are not signed with the update key (the NSIS installer is not code-signed, the app on
 the dmg is, see [signing.md](signing.md)).
 
@@ -111,6 +119,13 @@ release-please can not edit `Cargo.lock`, so the `lockfile` job runs `cargo upda
 release PR branch and pushes `chore: refresh Cargo.lock for the release` when the versions changed.
 Commits pushed with the default `GITHUB_TOKEN` do not start CI: if status checks are required on the
 release PR, close and reopen it (or push an empty change) to run them.
+
+### Dry run
+
+*Run workflow* on `main` (Actions, Release) does everything above on the code of `main` with the
+version `0.0.0-dryrun`: the key check, both builds (including signing and notarizing the macOS app), the
+signing of the update files, `latest.json` and its checks. It uploads nothing: no draft, no tag, no
+release, and release-please does not run. It only runs on `main`, because it uses the signing secrets.
 
 ## One-time setup: the update key
 
@@ -176,6 +191,6 @@ version is out. Publish a newer version; a launcher never goes back to an older 
 |---|---|---|
 | "Updates are not set up in this build" | The key file in the build was a placeholder. | Put the public key in `crates/launcher/keys/update.pub` and release again. |
 | "The update's signature is not valid" | The release was signed with another key than the one in the program, or the file or the signature is not what was published, or the signature names another version or file. | Check the key (`hedgerow-tool verify-file --launcher-embedded`) and `scripts/check-latest.mjs`. If the key changed, see *Losing or replacing the key*. |
-| "Move Hedgerow to the Applications folder" | The program can not replace itself where it is. | Move it, start it again. |
+| "Move Hedgerow to the Applications folder" | The program can not replace itself where it is (or, on a Mac, the bundle is not called `Hedgerow.app`). | Move it, start it again. |
 | "You are up to date" | Nothing newer is published. | None. |
 | (nothing) | An automatic check could not reach GitHub. | It tries again in six hours; *Check for updates* tells why. |

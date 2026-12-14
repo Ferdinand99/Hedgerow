@@ -179,7 +179,7 @@ mod real {
         assert_eq!(read(&folder.join("LICENSE")), LICENSE);
         assert_eq!(read(&folder.join("THIRD-PARTY-NOTICES")), NOTICES);
         assert!(
-            w.program_dir().iter().all(|n| !n.starts_with(".update-")),
+            w.program_dir().iter().all(|n| !n.starts_with(".hedgerow-update-")),
             "{:?}",
             w.program_dir()
         );
@@ -193,6 +193,13 @@ mod real {
             })
             .await;
         assert_eq!(states, [SelfUpdateState::Relaunching]);
+        // A second command starts nothing and says nothing.
+        w.send(Command::Relaunch);
+        let events = w.quiet_events(std::time::Duration::from_millis(500)).await;
+        assert_eq!(
+            SelfWorld::self_events(&events),
+            Vec::<SelfUpdateState>::new()
+        );
         let note = folder.join("started-by-new.txt");
         wait_for(&note, "the new program");
         assert_eq!(
@@ -273,6 +280,13 @@ mod real {
             })
             .await;
         assert_eq!(states, [SelfUpdateState::Relaunching]);
+        // A second command starts nothing and says nothing.
+        w.send(Command::Relaunch);
+        let events = w.quiet_events(std::time::Duration::from_millis(500)).await;
+        assert_eq!(
+            SelfWorld::self_events(&events),
+            Vec::<SelfUpdateState>::new()
+        );
         let note = w.dir.path().join("apps/started-by-new.txt");
         wait_for(&note, "the new program");
         assert_eq!(

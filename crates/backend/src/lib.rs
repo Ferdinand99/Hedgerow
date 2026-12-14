@@ -42,6 +42,8 @@ pub use errors::{OpError, OpErrorKind};
 pub use images::{ImageCache, MAX_IMAGE_BYTES};
 pub use instance::{acquire_instance_lock, acquire_instance_lock_waiting, InstanceLock};
 pub use ops::is_homepage_url;
+#[doc(hidden)]
+pub use self_update::enabled_for as self_update_enabled_for;
 pub use self_update::{
     classify_location, cleanup_old, extract_launcher_zip, launcher_update_key,
     launcher_update_key_from, windows_swap, InstallLocation, SelfUpdateDeps, SelfUpdateState,

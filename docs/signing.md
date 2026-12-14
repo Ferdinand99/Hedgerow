@@ -11,7 +11,8 @@ warnings a user sees. The minisign check of the update files holds whether or no
   notarization ticket is stapled to the app. It opens without a warning from Gatekeeper, also offline.
   The release workflow checks this (`codesign`, `spctl`, `stapler validate`) before the app is packed,
   and again on the copy that is unpacked from the `.app.tar.gz` the launcher updates itself with. The
-  disk image is not signed itself; the app inside it is. A release without the Apple secrets is not
+  disk image (`Hedgerow_<version>_universal.dmg`) is code-signed by cargo-packager but not notarized; the
+  app inside it is signed, notarized and stapled, and that is what Gatekeeper checks when it is copied out. A release without the Apple secrets is not
   built unsigned: the `preflight` job stops it.
 - **Windows: not signed (yet).** Code signing for Windows is not set up. On the first start, SmartScreen
   shows "Windows protected your PC": choose **More info**, then **Run anyway**. The installer is per
@@ -31,7 +32,7 @@ All six are repository secrets; the workflows only use their names, never their 
 | `APPLE_API_KEY` | the id of the API key |
 | `APPLE_API_KEY_CONTENT` | the whole text of the downloaded `AuthKey_XXXX.p8` |
 
-How they are used (the same steps as in Nimble Newt, adapted to `cargo-packager`):
+How they are used (the same steps as in Nimble Newt, adapted to `cargo-packager`). Compiling (the build of the program, `cargo install cargo-packager`) happens in steps that have none of these secrets; they are in the one step that signs and notarizes, and the key file is deleted when that step ends:
 
 - `cargo-packager` reads the certificate and its password from `APPLE_CERTIFICATE` and
   `APPLE_CERTIFICATE_PASSWORD`, imports it into a keychain of its own for the run and deletes the

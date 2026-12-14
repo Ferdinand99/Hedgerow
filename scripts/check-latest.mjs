@@ -110,7 +110,7 @@ export function check(latest, { version, repo = DEFAULT_REPO, assets, sigs } = {
       }
     }
   }
-  if (assets && !assets.includes("latest.json") && !assets.includes("latest.json.new")) {
+  if (assets && !assets.includes("latest.json")) {
     problems.push("the release has no latest.json asset");
   }
   return problems;
