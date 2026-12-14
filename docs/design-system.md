@@ -128,6 +128,11 @@ component library). They are in `crates/launcher/src/ui/components.rs` and the f
   state (install, update, open). The same data is shown as a grid or as a list.
 - **Sheet.** A question or a notice that must be answered before anything else (close the app that
   runs, confirm an uninstall). It covers the window with a scrim and has one main button.
+- **Update box.** A quiet box in the side menu, above the status of the catalog, when a newer
+  Hedgerow is on offer or something about the update needs to be said (the answer to "Check for
+  updates", the progress, a failure). It has a short text, at most one button and a link to the
+  release notes (a sheet with plain text). Failures of the update are shown here and never as a
+  toast, which is for apps. The same line is on the settings page.
 - **Toast.** A short message after something failed, at the bottom right, with a close button.
 - **Dot.** A round dot in a status colour next to a label.
 - **News slide.** Eyebrow, title, text and, when there is somewhere to go, a link, on the paper with

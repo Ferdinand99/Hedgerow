@@ -124,8 +124,9 @@ Three more workflows:
   changes and once a week.
 - `release-please.yml` keeps the release pull request open and, when it is merged, builds, signs and
   checks the release and publishes it. See [how releases are made](updates.md#releasing).
-- `macos-signing.yml` builds, signs and notarizes the macOS app with the Apple secrets and verifies
-  the result without publishing anything. See [code signing](signing.md).
+- `macos-signing.yml` does the macOS signing of the release without publishing anything: one job
+  builds the app unsigned, a second one has the Apple secrets, signs and notarizes the app and the
+  disk image and verifies the result. See [code signing](signing.md).
 
 All actions in the workflows are pinned to a commit SHA with the version in a comment. Dependabot
 groups the weekly updates. It ignores `gpui` and `gpui_platform`, which are upgraded by hand.
@@ -191,6 +192,8 @@ apps. `HEDGEROW_DEMO=<scenario>` picks one:
 | `uninstall` | The question before an app is removed |
 | `error` | A message after a failed install |
 | `startfail` | The backend could not be started (the banner with "Try again") |
+| `update` | A new version of Hedgerow is on offer (the box in the side menu) |
+| `update-notes`, `update-downloading`, `update-ready`, `update-failed`, `update-move`, `update-uptodate` | The release notes open, the next steps of the update, a download that failed, a program that can not replace itself where it is, and the answer to "Check for updates" (best on the settings page) |
 
 `HEDGEROW_DEMO_PAGE` (`home`, `apps`, `updates`, `settings`, `app:<id>`), `HEDGEROW_DEMO_VIEW`
 (`grid` or `list`) and `HEDGEROW_DEMO_LANG` (`en` or `nb`) choose what is shown. Combined with smoke

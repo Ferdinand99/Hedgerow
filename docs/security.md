@@ -222,11 +222,14 @@ embedded launcher update key
 - **Debug builds and version 0.0.0 never update.** A debug build, and a program with the version
   `0.0.0` (a build from the repository), has no key and makes no checks, and there is no switch to
   turn it on. A key file that still holds its placeholder text has the same effect. A check that the
-  user asks for answers that updates are not set up in this build.
-- **No install without a command.** The backend checks on a schedule (4 seconds after the start,
-  then every 6 hours) and reports what it finds. It downloads and installs only when it gets the
-  command to install. A check that nobody asked for is quiet when the network fails, but it reports a
-  signature that is not a signature at all.
+  user asks for then answers "This version of Hedgerow does not check for updates."
+- **The user decides.** The backend checks on a schedule (4 seconds after the start, then every 6
+  hours) and when the user chooses *Check for updates* (the app menu on a Mac, the settings page).
+  The window offers the new version in a box in the side menu. Nothing is downloaded or installed
+  until the user chooses **Update and restart**. A check that nobody asked for is quiet when the
+  network fails, but the window always shows a signature that is not a signature at all, in the box
+  and not as a message for an app. The release notes in the box are plain text from `latest.json`
+  and are never shown as markup.
 - **A place that can not be replaced.** Before anything is downloaded the launcher checks that it can
   replace itself where it is. A macOS app that runs from App Translocation (started from the
   Downloads folder or from a disk image) and a folder that the user can not write to are told to
@@ -239,20 +242,26 @@ embedded launcher update key
   the program. The running `hedgerow.exe` is then renamed to `hedgerow.exe.old` and the new program to
   `hedgerow.exe` (Windows lets a running program be renamed but not overwritten). If the second
   rename fails, the first is undone. A crash exactly between the two renames leaves `hedgerow.exe.old`
-  and no `hedgerow.exe`, and renaming the file back, or installing again, restores the program. The
-  version in the list of installed programs is changed only when that entry is the one of the folder
-  the program runs from.
+  and no `hedgerow.exe`. Nothing puts the file back by itself: renaming it back, or installing
+  again, restores the program. The version in the list of installed programs is changed only when
+  that entry is the one of the folder the program runs from.
 - **macOS.** The archive is unpacked and put in place by the code that installs the apps
   (`install_bundle`): the same path and link rules, a staging folder next to the bundle, the bundle id
   `net.opland.hedgerow.desktop` and the signed version checked, and two renames with the old bundle
-  coming back if the second fails.
+  coming back if the second fails. A crash between the two renames leaves no `Hedgerow.app`, and
+  installing again restores it.
 - **Clean up.** `cleanup_old` removes only what an update leaves next to the program, and only names
   of exactly the form the update code makes: `<program>.old`, the `.hedgerow-update-<six letters or
   digits>` folders and the `.hedgerow-text-<six letters or digits>` files. A folder must be a real
-  folder and a file a plain file; links are never followed.
-- **Restart.** The update is in place but the old program keeps running until the new one is started
-  with `--relaunched` (on a Mac with `open -n`). The new program waits a few seconds for the instance
-  lock of the old one.
+  folder and a file a plain file; links are never followed. The program calls it on a thread of its
+  own at the start, after it has taken the instance lock.
+- **Restart.** The update is in place but the old program keeps running until the new one is
+  started with `--relaunched` (on a Mac with `open -n`), and then the window closes. *Update and
+  restart* does this by itself as soon as the update is in place, but not while an app is being
+  installed or removed: the button *Restart* is then dimmed ("Wait until the install is done.") and
+  the restart is made when the last install or removal ends. A program that was started with
+  `--relaunched` waits up to 15 seconds for the instance lock of the old one. Any other start ends at
+  once when another Hedgerow is open.
 
 What this does not do: it does not stop someone who controls the response from withholding updates
 (by serving an old genuine `latest.json` or none), and it does not help if the update key is stolen.
@@ -441,8 +450,9 @@ app updates itself.
 - **One install at a time and one operation per app.** The slot is freed however the operation
   ends.
 - **One launcher at a time.** The first launcher holds a lock on `instance.lock` in the data
-  folder. A second one finds the lock taken and ends. The backend can not be started without the
-  lock, because it cleans up downloads and unfinished installs.
+  folder. A second one finds the lock taken and ends (a program that an update has started waits up
+  to 15 seconds for it). The backend can not be started without the lock, because it cleans up
+  downloads and unfinished installs.
 - **The data folder** is `%LOCALAPPDATA%\net.opland.hedgerow.desktop` on Windows and
   `~/Library/Application Support/net.opland.hedgerow.desktop` on macOS. It must not be a link
   (a link in its place is refused), and on macOS it is made with mode 0700. Files in it are written
@@ -475,23 +485,35 @@ keys:
 ### The release workflow
 
 The files that users download are made by `.github/workflows/release-please.yml`
-([described here](updates.md#releasing)). It is built so that a secret is only where it is used:
+([described here](updates.md#releasing)). It is built so that a job that compiles has no secret, and
+a job that has a secret compiles nothing:
 
-- **Compiling has no secret.** Compiling (cargo, the build scripts of the dependencies) happens in
-  steps with no secret and no token. The workflow has no permissions by default, and each job asks
-  for the ones it needs.
-- **The update key is in two places only.** `preflight` uses it to check that it belongs to the public
-  key in the launcher (it signs a file of random bytes as the version `0.0.0-keycheck`, which no
-  launcher would accept, and deletes it), and `sign` uses it to sign the two update files. `sign`
-  compiles nothing and has no build cache. It uses the tool that `preflight` built, and checks the
-  hash of the tool and of the files that were handed over.
-- **The Apple secrets are in few places.** Only three steps get them: the check in `preflight` (it
-  tests that the six secrets are set and does not use them), the step that makes the signing
-  configuration of the macOS build (it gets the signing identity), and the step that signs and
-  notarizes the app. No compile step has them, and the key file for the notary service is deleted
-  when the signing step ends. A release without them does not go out unsigned: `preflight` stops
-  it.
-- **The token with write access** is only in the steps that call GitHub.
+- **No permissions by default.** The workflow starts with none, and each job asks for the ones it
+  needs.
+- **The jobs that compile have no secret and a read-only token.** These are `preflight`,
+  `build-windows` and `build-macos`: the program, its dependencies and their build scripts. A secret
+  that is given to one step is not safe from a build script that ran earlier in the same job, so no
+  step of these jobs has one. `preflight` is only told whether each secret is set (`true` or
+  `false`), never its value.
+- **The update key is in two jobs, and neither compiles.** `keycheck` uses it to check that it
+  belongs to the public key in the launcher (it signs a file of random bytes as the version
+  `0.0.0-keycheck`, which no launcher would accept, and deletes it), and `sign` uses it to sign the
+  two update files. Both have no build cache and run only the tool that `preflight` built, after
+  checking its hash. The crates that are linked into `hedgerow-tool` can see the key while they run,
+  which is why the dependencies of the tool should stay few.
+- **The Apple secrets are in one job, in one step.** Only `macos-sign` has them, and only the step
+  that runs `scripts/macos-sign.sh` (Apple's own tools). The job compiles nothing, has no Rust steps
+  and no build cache, and takes the unsigned app over as data. The key file for the notary service is
+  deleted when the script ends. A release without the secrets does not go out unsigned: `preflight`
+  stops it. (The workflow `macos-signing.yml`, which checks the signing with the same scripts, has
+  them in the same way.)
+- **Hashes come from outside the artifact.** What a job takes over from a job that compiled is checked
+  against a hash that is an output of the job that made it, not against a file inside the artifact
+  (a later step of the run could replace that). `scripts/check-hash.sh` refuses an expected hash that
+  is empty or is not 64 lower-case hexadecimal digits, and then compares.
+- **`sign` is the only way to the draft.** It is the one job that attaches files: the installers, the
+  update files, the signatures, `latest.json` and `SHA256SUMS`. The token that writes is in
+  `release-please`, `lockfile`, `sign` and `publish`, and in none of the jobs that compile.
 - **Nothing is public until it has been checked.** The release is a draft. The last job downloads what
   is on the draft and checks the hashes, that both installers are there, that `latest.json` names the
   right files and versions, and every update file with `hedgerow-tool verify-file
@@ -550,8 +572,7 @@ are outside the model.
   anyway"). The first install is trusted because of the place it was downloaded from, not because of
   a signature that the system checks. Updates of the launcher are checked with the embedded key. On
   macOS the app is signed with a Developer ID certificate, notarized and stapled, and Gatekeeper
-  checks it. The disk image is not notarized (cargo-packager signs it when it has the certificate,
-  and the release workflow does not check that). What Gatekeeper checks is the app inside it. See
+  checks it. The disk image is signed, notarized and stapled as well. See
   [code signing](signing.md).
 - **A denial of service.** A hostile network, or a host that does not answer, can stop the launcher
   from getting a catalog or a file. The limits above keep this from using up the disk or the
@@ -567,6 +588,9 @@ The rules above have tests in the repository. A few that show the main promises:
   the host list, redirects, size limits, partial files and hostile archives.
 - `crates/platform/tests/`: install and removal on both systems, who manages an install, links, and
   a failed replace that restores the old bundle.
+- `crates/ui-model/src/self_update.rs` and the view tests of the launcher: what the window says about
+  an update (the box, its buttons, the restart that waits for an app that is being installed, the
+  failures), without a window and with gpui's test platform.
 - `crates/backend/tests/`: operations, a running app, the catalog store and the picture cache, and
   the self-update (a bad signature, a zip with `../evil.dll`, a cut download, an older release, App
   Translocation, and a swap that fails and keeps the old program). The `self_update_real` tests

@@ -31,8 +31,10 @@ says about it is in `crates/ui-model/src/self_update.rs` (tested without a windo
   check; a program that can not replace itself where it is says "Move Hedgerow to the Applications
   folder and start it again." (on Windows, also for a per-machine install in `Program Files`:
   "Hedgerow can't replace itself in the folder it runs from (for example Program Files). Install it
-  again for your own user."), with no *Try again*, because it would fail the same way.
-  Other failures have a *Try again*, and a cross that brings the offer back.
+  again for your own user."), with no *Try again*, because it would fail the same way. A failure of
+  an install that can be tried again has a *Try again*; when the new version is already in place, the
+  button is *Restart* instead. A failed check has no button. The failure can be closed, and the box
+  then shows what stood behind it (the offer, the restart, or nothing).
 - **At the start.** The program deletes what an earlier update left behind (`cleanup_old`). A program
   that an update has started (`--relaunched`) waits up to 15 seconds for the instance lock of the old
   one, which is still closing; any other start gives up at once when another Hedgerow is open.
@@ -64,8 +66,8 @@ says about it is in `crates/ui-model/src/self_update.rs` (tested without a windo
      program, then the running `hedgerow.exe` is **renamed** to `hedgerow.exe.old` and the new one to
      `hedgerow.exe`. (Windows lets a running program be renamed but not overwritten.) If the second
      rename fails the first is undone. (A crash exactly between the two renames leaves
-     `hedgerow.exe.old` and no `hedgerow.exe`; renaming the file back, or installing again, restores
-     the program.) The list of installed programs (`DisplayVersion` of the launcher's own key) shows the
+     `hedgerow.exe.old` and no `hedgerow.exe`. Nothing puts the file back by itself: renaming it back,
+     or installing Hedgerow again by hand, restores the program.) The list of installed programs (`DisplayVersion` of the launcher's own key) shows the
      new version, but only when that entry is the one of the folder the program runs from, so a copy that
      is started from elsewhere does not change what another install shows. At the next start the `.old`
      file, and the `.hedgerow-update-*` folders and `.hedgerow-text-*` files that an update that did
@@ -74,7 +76,8 @@ says about it is in `crates/ui-model/src/self_update.rs` (tested without a windo
      code that installs the apps (strict paths, no links out, no setuid), checked to be the launcher
      (bundle id `net.opland.hedgerow.desktop`, the signed version), and swapped in with two
      renames (the old bundle is moved aside, the new one is moved in); the old bundle comes back if the
-     second fails. A crash between the two leaves no `Hedgerow.app`; installing again restores it.
+     second fails. A crash between the two leaves no `Hedgerow.app`; nothing puts it back by itself,
+     and installing Hedgerow again by hand restores it.
 5. **Restart.** The update is in place but the old program keeps running until it is restarted: by
    *Update and restart* as soon as the update is in place (when the last install or removal of an app has
    ended), or by *Restart*. The launcher then starts the new one with `--relaunched` (Windows: the new
@@ -160,8 +163,8 @@ why the dependencies of the tool should stay few (`scripts/check-dependencies.sh
 
 The macOS app is one universal build, so the three macOS entries point to the same file. The installers
 (`Hedgerow_<version>_x64-setup.exe`, `Hedgerow_<version>_universal.dmg`) are for the first install; they are not part of
-`latest.json` and are not signed with the update key (the NSIS installer is not code-signed, the app on
-the dmg is, see [signing.md](signing.md)).
+`latest.json` and are not signed with the update key (the NSIS installer is not code-signed; the dmg
+and the app on it are signed and notarized, see [signing.md](signing.md)).
 
 release-please can not edit `Cargo.lock`, so the `lockfile` job runs `cargo update --workspace` on the
 release PR branch and pushes `chore: refresh Cargo.lock for the release` when the versions changed.
@@ -172,8 +175,9 @@ release PR, close and reopen it (or push an empty change) to run them.
 
 *Run workflow* on `main` (Actions, Release) does everything above on the code of `main` with the
 version `0.0.0-dryrun`: the key check, both builds, the signing and notarizing of the macOS app, the
-signing of the update files, `latest.json` and its checks. It uploads nothing: no draft, no tag, no
-release, and release-please does not run. It only runs on `main`, because it uses the signing secrets.
+signing of the update files, `latest.json` and its checks. It publishes nothing: no draft, no tag, no
+release, and release-please does not run (the jobs still hand files to each other as workflow
+artifacts). It only runs on `main`, because it uses the signing secrets.
 A dry run has a concurrency group of its own (`release-dry-run`), so starting one never cancels a
 release run that is waiting; it still should not be started while a release is being made.
 
