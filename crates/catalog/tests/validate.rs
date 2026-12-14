@@ -928,3 +928,13 @@ fn a_news_item_has_an_app_id_or_a_link_not_both() {
     });
     invalid("news.link", |v| item(v, 1)["app_id"] = json!("nimble-newt"));
 }
+
+#[test]
+fn licence_identifier_is_optional_and_independent_of_access() {
+    assert!(parse(&fixture_bytes()).unwrap().apps[0]
+        .license_id
+        .is_none());
+    let c = parse(&with(|v| app(v)["license_id"] = json!("GPL-3.0-only"))).unwrap();
+    assert_eq!(c.apps[0].license_id.as_deref(), Some("GPL-3.0-only"));
+    assert_eq!(c.apps[0].license, License::Free);
+}

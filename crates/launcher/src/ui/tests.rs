@@ -74,6 +74,7 @@ fn card(id: &str, name: &str, installed: Option<&str>, latest: &str) -> AppCard 
         entry,
         view,
         icon: None,
+        install_location: inst.map(|x| x.location),
     }
 }
 
@@ -1252,4 +1253,31 @@ fn long_release_notes_scroll_with_the_keyboard(cx: &mut TestAppContext) {
     assert!(at_end < after_down, "{at_end:?}");
     h.cx.simulate_keystrokes("home");
     assert_eq!(h.root(|v, _| v.notes_scroll.offset().y), gpui::px(0.0));
+}
+
+#[gpui::test]
+fn detail_menu_skips_the_current_page_and_traps_focus(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::Nb);
+    h.push(Event::State(state()));
+    for (app, count) in [("nimble-newt", 1), ("patient-partridge", 3)] {
+        h.root(|v, cx| {
+            v.on_open_detail(&id(app), cx);
+            v.menu = Some(super::root::OpenMenu {
+                id: id(app),
+                at: gpui::point(gpui::px(500.0), gpui::px(200.0)),
+            });
+            cx.notify();
+        });
+        h.draw();
+        h.cx.run_until_parked();
+        assert_eq!(focused_overlay_button(&mut h), Some(0));
+        assert_eq!(
+            h.root(|v, _| v.overlay.as_ref().unwrap().handles.len()),
+            count
+        );
+        h.cx.simulate_keystrokes("shift-tab");
+        assert_eq!(focused_overlay_button(&mut h), Some(count - 1));
+        h.cx.simulate_keystrokes("escape");
+        h.root(|v, _| assert!(v.menu.is_none()));
+    }
 }

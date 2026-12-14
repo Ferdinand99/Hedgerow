@@ -31,6 +31,7 @@ async fn install_runs_platform_only_with_verified_artifact() {
     let state = w.ready().await;
     assert_eq!(state.apps[0].view.status, AppStatus::NotInstalled);
     assert!(state.apps[0].view.actions.install);
+    assert!(state.apps[0].install_location.is_none());
 
     w.send(Command::Install(id(NN)));
     let events = w.until_end(NN).await;
@@ -50,6 +51,10 @@ async fn install_runs_platform_only_with_verified_artifact() {
             _ => None,
         })
         .expect("a state before Done");
+    assert_eq!(
+        state.apps[0].install_location.as_deref(),
+        Some(std::path::Path::new("/apps/nimble-newt"))
+    );
     assert!(matches!(
         state.apps[0].view.status,
         AppStatus::Installed { .. }
@@ -370,6 +375,7 @@ async fn uninstall_removes_the_app_and_reports_it() {
             _ => None,
         })
         .expect("a state before Done");
+    assert!(state.apps[0].install_location.is_none());
     assert_eq!(state.apps[0].view.status, AppStatus::NotInstalled);
     assert!(state.apps[0].view.actions.install);
 }

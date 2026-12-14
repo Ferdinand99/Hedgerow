@@ -68,7 +68,12 @@ impl RootView {
         } else {
             model.progress.get(&open.id).map(Activity::Op)
         };
-        Some(card_model_for(source, target, self.locale, activity))
+        let mut card = card_model_for(source, target, self.locale, activity);
+        if matches!(&self.page, super::root::Page::App(id) if id == &open.id) {
+            card.menu
+                .retain(|item| item.action != hedgerow_ui_model::MenuAction::Details);
+        }
+        Some(card)
     }
 
     /// Gives the keyboard to the menu or the sheet that has just opened (its first button), keeps

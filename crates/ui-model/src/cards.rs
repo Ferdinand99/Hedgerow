@@ -393,16 +393,25 @@ pub fn detail_model_for(
     if let Some(key) = platforms {
         badges.push(t(locale, key).to_string());
     }
-    badges.push(
-        t(
-            locale,
-            match entry.license {
-                License::Free => "badge.free",
-                License::Required => "badge.license_required",
-            },
-        )
-        .to_string(),
+    let license = t(
+        locale,
+        match entry.license {
+            License::Free => "badge.free",
+            License::Required => "badge.license_required",
+        },
     );
+    // Ignore blank or malformed display metadata without changing the licence policy.
+    let identifier = entry.license_id.as_deref().map(str::trim).filter(|id| {
+        !id.is_empty()
+            && id.len() <= 64
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
+    });
+    badges.push(match identifier {
+        Some(id) => format!("{license} · {id}"),
+        None => license.to_string(),
+    });
 
     let mut info_rows = Vec::new();
     let version_value = match (&installed, &latest) {
@@ -421,6 +430,35 @@ pub fn detail_model_for(
     if let Some(value) = version_value {
         info_rows.push((t(locale, "detail.version").to_string(), value));
     }
+    if let Some(path) = &card.install_location {
+        let location = path.to_string_lossy();
+        if !location.trim().is_empty() {
+            info_rows.push((t(locale, "detail.location").into(), location.into_owned()));
+        }
+    }
+    let bytes = match activity {
+        Some(Activity::Op(OpEvent::Downloading { total: Some(n), .. })) => Some(*n),
+        _ if view.latest.as_ref() != Some(&entry.latest_version) => None,
+        _ => match target {
+            Some(Target::WindowsX64) => entry
+                .platforms
+                .windows_x86_64
+                .as_ref()
+                .and_then(|p| p.download_bytes),
+            Some(Target::MacUniversal) => entry
+                .platforms
+                .darwin_universal
+                .as_ref()
+                .and_then(|p| p.download_bytes),
+            None => None,
+        },
+    };
+    let size = match bytes {
+        Some(n) if n < 1024 => format!("{n} B"),
+        Some(n) => format::bytes_label(n, locale),
+        None => t(locale, "detail.unknown").to_string(),
+    };
+    info_rows.push((t(locale, "detail.download_size").into(), size));
     if let Some(managed) = managed.or(match &view.status {
         AppStatus::UpdateAvailable { .. } => Some(Managed::ByLauncher),
         _ => None,
