@@ -476,6 +476,38 @@ impl RootView {
             .flex_col()
             .overflow_y_scroll()
             .child(header)
+            .when_some(crate::favorites::contains(id, cx), |page, favorite| {
+                let id = id.clone();
+                page.child(
+                    div().px(px(PAD)).pt(px(12.0)).child(
+                        button(
+                            "detail-favorite",
+                            t(
+                                locale,
+                                if favorite {
+                                    "favorites.remove"
+                                } else {
+                                    "favorites.add"
+                                },
+                            ),
+                            ButtonKind::Plain,
+                            true,
+                            36.0,
+                            &th,
+                        )
+                        .debug_selector(|| "detail-favorite".into())
+                        .on_click(cx.listener(move |root, _, _, cx| {
+                            if let Err(error) = crate::favorites::toggle(&id, cx) {
+                                eprintln!("hedgerow: {error}");
+                                root.model.update(cx, |model, cx| {
+                                    model.push_toast(t(locale, "favorites.error").into(), cx);
+                                });
+                            }
+                            cx.notify();
+                        })),
+                    ),
+                )
+            })
             .child(
                 div()
                     .flex()

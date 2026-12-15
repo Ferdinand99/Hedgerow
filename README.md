@@ -58,6 +58,10 @@ Hedgerow can notify you once per app and version named by a confirmed catalog. S
 notification opens Updates in the running launcher. The local history used to avoid repeating
 notifications contains app IDs and versions.
 
+Settings shows the latest 100 update results, with version information and the local time.
+Recent results and favorite app IDs are stored on this device. Add favorites on an app's details
+page, then open installed favorites from the library or the system status menu.
+
 ## Privacy
 
 Hedgerow has no telemetry and no account. It makes network requests only to `hedgerow.tools` (the catalog and its signature, icons, screenshots and drawings) and to GitHub (the releases of the apps and of Hedgerow itself), over HTTPS.

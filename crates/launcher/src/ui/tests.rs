@@ -827,6 +827,27 @@ fn background_close_and_reopen_keep_the_same_live_queue(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn library_favorites_open_installed_apps_without_offering_install(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    let profile = tempfile::tempdir().unwrap();
+    let installed = id("patient-partridge");
+    let unavailable = id("nimble-newt");
+    h.push(Event::State(state()));
+    h.cx.update(|_, cx| {
+        crate::favorites::setup(profile.path(), cx);
+        crate::favorites::toggle(&installed, cx).unwrap();
+        crate::favorites::toggle(&unavailable, cx).unwrap();
+    });
+    h.draw();
+    for selector in ["favorite-nimble-newt", "favorite-patient-partridge"] {
+        let button = h.cx.debug_bounds(selector).unwrap();
+        h.cx.simulate_click(button.center(), gpui::Modifiers::default());
+        h.cx.run_until_parked();
+    }
+    assert_eq!(h.sent(), [Command::Open(installed)]);
+}
+
+#[gpui::test]
 fn active_updates_show_check_status_on_the_page_and_in_the_sidebar(cx: &mut TestAppContext) {
     use hedgerow_ui_model::UpdatesStatus;
     let mut h = Harness::new(cx, Locale::En);

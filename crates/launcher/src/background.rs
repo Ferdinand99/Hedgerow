@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use gpui::{App, Global, Window, WindowHandle};
+use hedgerow_backend::AppId;
 use hedgerow_ui_model::{t, Locale, UpdatesStatus};
 
 use crate::ui::root::{Page, RootView};
@@ -27,7 +28,7 @@ mod native {
         pub(super) fn action(&self) -> Option<MenuAction> {
             None
         }
-        pub(super) fn update(&mut self, _: usize, _: bool, _: bool) {}
+        pub(super) fn update(&mut self, _: usize, _: bool, _: bool, _: &[crate::favorites::Link]) {}
         pub(super) fn set_locale(&mut self, _: Locale) {}
         pub(super) fn reachable(&self) -> bool {
             self.0
@@ -39,13 +40,14 @@ mod native {
 }
 
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum MenuAction {
     Open,
     Updates,
     Check,
     Settings,
     Quit,
+    Favorite(AppId),
 }
 
 const POLL: Duration = Duration::from_millis(250);
@@ -375,6 +377,7 @@ fn tick(cx: &mut App) -> bool {
         model.self_update.is_busy(),
         model.restart_requested,
     );
+    let favorites = crate::favorites::links(model, cx);
     let background = cx.global_mut::<Background>();
     if probe {
         background.probe_at = now + PROBE_INTERVAL;
@@ -383,7 +386,7 @@ fn tick(cx: &mut App) -> bool {
         background.tray = None;
     }
     if let Some(tray) = &mut background.tray {
-        tray.update(count, can_check, can_quit);
+        tray.update(count, can_check, can_quit, &favorites);
     }
 
     if reopen_requested || lost_icon {
@@ -398,6 +401,9 @@ fn tick(cx: &mut App) -> bool {
         Some(MenuAction::Settings) => show(handle, Some(Page::Settings), cx),
         Some(MenuAction::Check) if can_check => {
             let _ = handle.update(cx, |root, _, cx| root.on_retry(cx));
+        }
+        Some(MenuAction::Favorite(id)) => {
+            let _ = handle.update(cx, |root, _, cx| root.open_favorite(&id, cx));
         }
         Some(MenuAction::Quit) if can_quit => {
             cx.quit();

@@ -322,6 +322,14 @@ impl RootView {
         }
     }
 
+    pub(crate) fn open_favorite(&mut self, id: &AppId, cx: &mut Context<Self>) {
+        if crate::favorites::contains(id, cx) == Some(true)
+            && crate::favorites::can_open(self.model.read(cx), id)
+        {
+            self.send(Command::Open(id.clone()), cx);
+        }
+    }
+
     /// Opens the page of an app.
     pub fn on_open_detail(&mut self, id: &AppId, cx: &mut Context<Self>) {
         self.go(Page::App(id.clone()), cx);

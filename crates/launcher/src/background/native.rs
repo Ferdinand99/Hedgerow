@@ -6,16 +6,19 @@ use gpui::Window;
 use hedgerow_ui_model::{t, tf, Locale};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tray_icon::{
-    menu::{Menu, MenuEvent, MenuItem},
+    menu::{Menu, MenuEvent, MenuItem, Submenu},
     Icon, TrayIcon, TrayIconBuilder,
 };
 
 use super::MenuAction;
+use crate::favorites::Link;
 
 pub(super) struct Tray {
     icon: TrayIcon,
     items: [(MenuAction, MenuItem); 5],
     locale: Locale,
+    favorites_menu: Submenu,
+    favorites: Vec<(Link, MenuItem)>,
     menu_state: Option<(usize, bool, bool)>,
 }
 
@@ -48,7 +51,11 @@ impl Tray {
                 MenuItem::new(t(locale, "background.quit"), false, None),
             ),
         ];
-        for (_, item) in &items {
+        let favorites_menu = Submenu::new(t(locale, "favorites.title"), false);
+        for (action, item) in &items {
+            if matches!(action, MenuAction::Quit) {
+                menu.append(&favorites_menu).map_err(io_error)?;
+            }
             menu.append(item).map_err(io_error)?;
         }
 
@@ -77,6 +84,8 @@ impl Tray {
             items,
             locale,
             menu_state: None,
+            favorites_menu,
+            favorites: Vec::new(),
         };
         if !tray.reachable() {
             return Err(io::Error::other(
@@ -89,13 +98,37 @@ impl Tray {
     pub(super) fn action(&self) -> Option<MenuAction> {
         while let Ok(event) = MenuEvent::receiver().try_recv() {
             if let Some((action, _)) = self.items.iter().find(|(_, item)| item.id() == event.id()) {
-                return Some(*action);
+                return Some(action.clone());
+            }
+            if let Some((link, _)) = self
+                .favorites
+                .iter()
+                .find(|(link, item)| link.can_open && item.id() == event.id())
+            {
+                return Some(MenuAction::Favorite(link.id.clone()));
             }
         }
         None
     }
 
-    pub(super) fn update(&mut self, count: usize, check: bool, quit: bool) {
+    pub(super) fn update(&mut self, count: usize, check: bool, quit: bool, favorites: &[Link]) {
+        if !self
+            .favorites
+            .iter()
+            .map(|(link, _)| link)
+            .eq(favorites.iter())
+        {
+            for (_, item) in self.favorites.drain(..) {
+                let _ = self.favorites_menu.remove(&item);
+            }
+            for link in favorites {
+                let item = MenuItem::new(&link.title, link.can_open, None);
+                if self.favorites_menu.append(&item).is_ok() {
+                    self.favorites.push((link.clone(), item));
+                }
+            }
+            self.favorites_menu.set_enabled(!self.favorites.is_empty());
+        }
         let state = (count, check, quit);
         if self.menu_state == Some(state) {
             return;
@@ -113,13 +146,14 @@ impl Tray {
 
     pub(super) fn set_locale(&mut self, locale: Locale) {
         self.locale = locale;
+        self.favorites_menu.set_text(t(locale, "favorites.title"));
         for (action, item) in &self.items {
             match action {
                 MenuAction::Open => item.set_text(t(locale, "background.open")),
                 MenuAction::Check => item.set_text(t(locale, "updates.check_now")),
                 MenuAction::Settings => item.set_text(t(locale, "settings.title")),
                 MenuAction::Quit => item.set_text(t(locale, "background.quit")),
-                MenuAction::Updates => {}
+                MenuAction::Updates | MenuAction::Favorite(_) => {}
             }
         }
         self.menu_state = None;

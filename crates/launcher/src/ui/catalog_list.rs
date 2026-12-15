@@ -414,9 +414,62 @@ impl RootView {
                     )
                     .child(self.view_toggle(cx)),
             )
+            .children(self.render_favorites(cx))
             .child(body)
             .child(self.render_news(cx))
             .into_any_element()
+    }
+
+    fn render_favorites(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let links = crate::favorites::links(self.model.read(cx), cx);
+        if links.is_empty() {
+            return None;
+        }
+        let locale = self.locale;
+        let theme = self.theme;
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .id("library-favorites")
+                        .role(Role::Heading)
+                        .aria_level(3)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(t(locale, "favorites.title")),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .children(links.into_iter().map(|link| {
+                            let selector = format!("favorite-{}", link.id);
+                            let label = if link.can_open {
+                                tf(locale, "favorites.open", &[("app", &link.title)])
+                            } else {
+                                tf(locale, "favorites.unavailable", &[("app", &link.title)])
+                            };
+                            button(
+                                SharedString::from(selector.clone()),
+                                label,
+                                ButtonKind::Plain,
+                                link.can_open,
+                                36.0,
+                                &theme,
+                            )
+                            .debug_selector(move || selector.clone())
+                            .when(link.can_open, |button| {
+                                button.on_click(cx.listener(move |root, _, _, cx| {
+                                    root.open_favorite(&link.id, cx)
+                                }))
+                            })
+                        })),
+                )
+                .into_any_element(),
+        )
     }
 
     /// The first start: nothing is installed yet.
