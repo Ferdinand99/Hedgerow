@@ -99,18 +99,19 @@ mod tests {
         let first = check(1);
         let second = check(2);
         let third = check(3);
-        assert!(
-            !prompt.request(first, &delivery, Duration::ZERO, |send| send
-                .send(Decision::Failed)
-                .unwrap())
-        );
+        let mut starts = 0;
+        assert!(!prompt.request(first, &delivery, Duration::ZERO, |send| {
+            starts += 1;
+            send.send(Decision::Failed).unwrap();
+        }));
+        assert_eq!(starts, 1);
         assert!(!prompt.request(first, &delivery, Duration::ZERO, |_| panic!("same check")));
-        assert!(
-            !prompt.request(second, &delivery, Duration::ZERO, |send| send
-                .send(Decision::Denied)
-                .unwrap())
-        );
+        assert!(!prompt.request(second, &delivery, Duration::ZERO, |send| {
+            starts += 1;
+            send.send(Decision::Denied).unwrap();
+        }));
         assert!(!prompt.request(third, &delivery, Duration::ZERO, |_| panic!("denied")));
+        assert_eq!(starts, 2);
     }
 
     #[test]

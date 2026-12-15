@@ -547,26 +547,37 @@ pub(crate) struct Client {
 #[cfg(test)]
 impl Client {
     fn send(directory: &Path, id: Nonce, deadline_ms: u64) -> Self {
-        let until = Instant::now() + WAIT;
-        let (mut stream, endpoint) = connect(directory, until).unwrap();
-        let key = hmac::Key::new(hmac::HMAC_SHA256, &endpoint.token);
-        let challenge = random_nonce().unwrap();
-        let request = request_frame(id, deadline_ms);
+        let mut client = Self::open(directory, id, deadline_ms);
         // Pipeline both frames in server fixtures so a test can drive the primary poll itself.
+        let wire = client.wire();
+        client.stream.write_all(&wire).unwrap();
+        client
+    }
+
+    fn open(directory: &Path, id: Nonce, deadline_ms: u64) -> Self {
+        let until = Instant::now() + WAIT;
+        let (stream, endpoint) = connect(directory, until).unwrap();
         stream.set_nodelay(true).unwrap();
-        let mut wire = [0; size_of::<Nonce>() + SIGNED_REQUEST_SIZE];
-        wire[..16].copy_from_slice(&challenge);
-        wire[16..].copy_from_slice(&signed_request(&key, &challenge, &request));
         stream
             .set_write_timeout(Some(remaining(until).unwrap()))
             .unwrap();
-        stream.write_all(&wire).unwrap();
         Self {
             stream,
-            key,
-            challenge,
-            request,
+            key: hmac::Key::new(hmac::HMAC_SHA256, &endpoint.token),
+            challenge: random_nonce().unwrap(),
+            request: request_frame(id, deadline_ms),
         }
+    }
+
+    fn wire(&self) -> [u8; size_of::<Nonce>() + SIGNED_REQUEST_SIZE] {
+        let mut wire = [0; size_of::<Nonce>() + SIGNED_REQUEST_SIZE];
+        wire[..size_of::<Nonce>()].copy_from_slice(&self.challenge);
+        wire[size_of::<Nonce>()..].copy_from_slice(&signed_request(
+            &self.key,
+            &self.challenge,
+            &self.request,
+        ));
+        wire
     }
 
     pub(crate) fn pending(&self) -> bool {
@@ -611,6 +622,35 @@ pub(super) fn test_client(directory: &Path) -> Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A successful write only queues bytes in the sender. Keep driving the real receive path
+    /// until the observed condition holds, without using the wall clock to stand in for delivery.
+    fn poll_until(mut observed: impl FnMut() -> bool) {
+        let until = Instant::now() + WAIT;
+        while !observed() {
+            assert!(
+                Instant::now() < until,
+                "reopen test condition was not observed"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    fn poll_until_frame(server: &mut Server, start: Instant, complete: Instant, wall: u64) -> bool {
+        let mut ready = false;
+        poll_until(|| {
+            let mut sampled = false;
+            ready = server.poll_at(start, || {
+                sampled = true;
+                (complete, wall)
+            });
+            if !sampled {
+                assert!(!ready, "request became ready before its clock was sampled");
+            }
+            sampled
+        });
+        ready
+    }
 
     #[test]
     fn the_secondary_entry_point_returns_only_after_a_positive_receipt() {
@@ -664,7 +704,7 @@ mod tests {
         assert!(sender.pending());
         assert!(connect(&profile, Instant::now() + DISCOVERY_POLL).is_err());
 
-        assert!(server.poll());
+        poll_until(|| server.poll());
         assert!(sender.pending());
         server.mark_shown();
         server.acknowledge(|| Ok(()));
@@ -680,7 +720,7 @@ mod tests {
         let mut server = Server::bind(&profile).unwrap();
         let id = random_nonce().unwrap();
         let first = Client::send(&profile, id, epoch_ms() + WAIT_MS);
-        assert!(server.poll());
+        poll_until(|| server.poll());
         server.mark_shown();
         server.acknowledge(|| {
             Err(io::Error::new(
@@ -696,12 +736,20 @@ mod tests {
         fs::rename(&moved, &profile).unwrap();
 
         let replay = Client::send(&profile, id, epoch_ms() + WAIT_MS);
-        assert!(!server.poll());
+        poll_until(|| {
+            assert!(!server.poll(), "the served request must never reopen again");
+            server
+                .connections
+                .iter()
+                .filter(|conn| conn.id == Some(id))
+                .count()
+                == 2
+        });
         server.acknowledge(|| Ok(()));
         assert!(first.confirmed());
         assert!(replay.confirmed());
         let fresh = test_client(&profile);
-        assert!(server.poll());
+        poll_until(|| server.poll());
         server.mark_shown();
         server.acknowledge(|| Ok(()));
         assert!(fresh.confirmed());
@@ -716,7 +764,7 @@ mod tests {
                 fs::create_dir(&profile).unwrap();
                 let mut server = Server::bind(&profile).unwrap();
                 let client = test_client(&profile);
-                assert!(server.poll());
+                poll_until(|| server.poll());
                 server.mark_shown();
                 server.acknowledge(|| {
                     Err(io::Error::new(
@@ -891,9 +939,22 @@ mod tests {
             (wall_complete - 1, false),
             (wall_complete + WAIT_MS + 1, false),
         ] {
-            let client = Client::send(profile.path(), random_nonce().unwrap(), deadline);
+            let mut client = Client::open(profile.path(), random_nonce().unwrap(), deadline);
+            let wire = client.wire();
+            // Force a partial authenticated request and prove it cannot sample the clock or
+            // trigger a show. Complete it only after the receive offset is observable.
+            let split = size_of::<Nonce>() + 1;
+            client.stream.write_all(&wire[..split]).unwrap();
+            poll_until(|| {
+                assert!(!server.poll_at(poll_start, || panic!("incomplete request")));
+                server
+                    .connections
+                    .last()
+                    .is_some_and(|conn| conn.request.offset == 1)
+            });
+            client.stream.write_all(&wire[split..]).unwrap();
             assert_eq!(
-                server.poll_at(poll_start, || (complete, wall_complete)),
+                poll_until_frame(&mut server, poll_start, complete, wall_complete),
                 accepted
             );
             if accepted {
@@ -913,7 +974,12 @@ mod tests {
             random_nonce().unwrap(),
             wall_complete + WAIT_MS,
         );
-        assert!(!server.poll_at(poll_start, || (poll_start + WAIT, wall_complete)));
+        assert!(!poll_until_frame(
+            &mut server,
+            poll_start,
+            poll_start + WAIT,
+            wall_complete,
+        ));
         assert!(!client.confirmed());
     }
 
@@ -1027,22 +1093,37 @@ mod tests {
             let clients: Vec<_> = (0..MAX_CONNECTIONS)
                 .map(|_| test_client(profile.path()))
                 .collect();
-            assert!(server.poll());
+            poll_until(|| {
+                let ready = server.poll();
+                let count = server
+                    .connections
+                    .iter()
+                    .filter(|conn| conn.id.is_some())
+                    .count();
+                ready && count == clients.len()
+            });
             server.mark_shown();
             server.acknowledge(|| Ok(()));
             assert!(clients.into_iter().all(Client::confirmed));
         }
         assert_eq!(server.served.len(), MAX_SERVED);
         let stalled = test_client(profile.path());
-        assert!(!server.poll());
+        poll_until(|| {
+            assert!(
+                !server.poll(),
+                "a full receipt cache cannot admit a new show"
+            );
+            server.connections.iter().any(|conn| conn.id.is_some())
+        });
         assert!(stalled.pending());
         let later = Instant::now() + RETAIN;
         assert!(!server.poll_at(later, || (later, epoch_ms())));
         assert!(server.served.is_empty());
+        assert!(server.connections.is_empty());
         assert!(!stalled.confirmed());
 
         let fresh = test_client(profile.path());
-        assert!(server.poll());
+        poll_until(|| server.poll());
         server.mark_shown();
         server.acknowledge(|| Ok(()));
         assert!(fresh.confirmed());
@@ -1060,17 +1141,20 @@ mod tests {
         let start = Instant::now();
         let wall = epoch_ms();
         let expired = Client::send(profile.path(), [1; 16], wall - 1);
-        assert!(!server.poll_at(start, || (start, wall)));
+        assert!(!poll_until_frame(&mut server, start, start, wall));
         assert!(!expired.confirmed());
         assert!(server.connections.is_empty());
 
         let incomplete: Vec<_> = (0..MAX_CONNECTIONS)
             .map(|_| connect(profile.path(), Instant::now() + WAIT).unwrap().0)
             .collect();
-        assert!(!server.poll_at(start, || (start, wall)));
-        assert_eq!(server.connections.len(), MAX_CONNECTIONS);
+        poll_until(|| {
+            assert!(!server.poll_at(start, || panic!("incomplete request")));
+            server.connections.len() == MAX_CONNECTIONS
+        });
         let fresh = test_client(profile.path());
-        assert!(server.poll_at(start + WAIT, || (start + WAIT, epoch_ms())));
+        let later = start + WAIT;
+        assert!(poll_until_frame(&mut server, later, later, epoch_ms()));
         server.mark_shown();
         server.acknowledge(|| Ok(()));
         assert!(fresh.confirmed());
