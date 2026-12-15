@@ -117,6 +117,14 @@ impl Theme {
         }
     }
 
+    /// The small update-check status below the sidebar's Updates button.
+    pub fn sidebar_updates_status_text(&self) -> Rgba {
+        match self.mode {
+            Mode::Light => self.text_muted,
+            Mode::Dark => self.text_secondary,
+        }
+    }
+
     /// The outline of a button: a little stronger than the lines between things.
     pub fn line_strong(&self) -> Rgba {
         match self.mode {
@@ -192,7 +200,7 @@ mod tests {
     }
 
     #[test]
-    fn updates_warning_text_meets_contrast_on_the_page_and_queue_card() {
+    fn updates_status_text_meets_contrast_on_its_surfaces() {
         let packed = |color: Rgba| {
             model::Rgba(u32::from_be_bytes(
                 [color.r, color.g, color.b, color.a].map(|channel| (channel * 255.0).round() as u8),
@@ -206,9 +214,14 @@ mod tests {
                 let ratio = model::contrast(foreground, packed(background));
                 assert!(ratio >= 4.5, "{mode:?} {surface}: contrast is {ratio:.2}:1");
             }
+            let sidebar_text = packed(theme.sidebar_updates_status_text());
+            assert_eq!(sidebar_text.a(), 255);
+            let ratio = model::contrast(sidebar_text, packed(theme.sidebar));
+            assert!(ratio >= 4.5, "{mode:?} sidebar: contrast is {ratio:.2}:1");
         }
         let dark = Theme::new(Mode::Dark);
         assert_eq!(dark.updates_warning_text(), dark.warn);
+        assert_eq!(dark.sidebar_updates_status_text(), dark.text_secondary);
     }
 
     #[test]

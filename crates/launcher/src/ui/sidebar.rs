@@ -135,7 +135,7 @@ impl RootView {
                     div()
                         .mx(px(10.0))
                         .text_size(px(11.0))
-                        .text_color(th.text_secondary)
+                        .text_color(th.sidebar_updates_status_text())
                         .debug_selector(|| "nav-updates-status".into())
                         .child(status),
                 )
