@@ -30,7 +30,7 @@ impl RootView {
                     !self.model.read(cx).self_update.is_busy(),
                 ));
                 crate::background::set_locale(locale, cx);
-                crate::notifications::set_enabled(preferences.notifications, true, cx);
+                crate::notifications::set_enabled(preferences.notifications, cx);
                 self.send(Command::SetCatalogInterval(preferences.interval), cx);
             }
             Err(error) => {

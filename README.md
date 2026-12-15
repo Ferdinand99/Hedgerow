@@ -53,6 +53,11 @@ language. Starting at sign-in and starting hidden at sign-in are separate option
 default. Starting hidden requires a working status icon. On macOS, login changes take effect at the
 next sign-in. If the icon cannot be created, closing the window quits normally.
 
+Update notifications are off by default. When enabled and allowed by the operating system,
+Hedgerow can notify you once per app and version named by a confirmed catalog. Selecting a
+notification opens Updates in the running launcher. The local history used to avoid repeating
+notifications contains app IDs and versions.
+
 ## Privacy
 
 Hedgerow has no telemetry and no account. It makes network requests only to `hedgerow.tools` (the catalog and its signature, icons, screenshots and drawings) and to GitHub (the releases of the apps and of Hedgerow itself), over HTTPS.

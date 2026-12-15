@@ -79,6 +79,7 @@ fn main() {
         let mut locale = locale;
         if startup_error.is_none() {
             if let Some(directory) = background_dir {
+                cx.set_app_identity("net.opland.hedgerow.desktop", "Hedgerow");
                 let preferences = preferences::setup(&directory, locale, cx);
                 locale = preferences.locale(locale);
                 let _ = backend

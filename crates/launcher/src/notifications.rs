@@ -3,45 +3,20 @@
 use std::collections::BTreeSet;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
 
-use gpui::{App, Global, WindowHandle};
+use gpui::{App, Global, SystemNotification, WindowHandle};
 use hedgerow_backend::{read_limited, write_atomic, UpdateCheckStatus};
 use hedgerow_core::AppStatus;
-use hedgerow_ui_model::{t, tf, Locale};
+use hedgerow_ui_model::{t, tf};
 use jiff::Timestamp;
 
 use crate::ui::root::RootView;
 
-#[cfg(windows)]
-#[path = "notifications/windows.rs"]
-mod native;
-#[cfg(not(windows))]
-mod native {
-    use super::*;
-    pub(super) struct Driver;
-    impl Driver {
-        pub(super) fn new(_: Arc<AtomicBool>, _: bool) -> io::Result<Self> {
-            Err(io::Error::new(
-                ErrorKind::Unsupported,
-                "desktop notifications are unavailable",
-            ))
-        }
-        pub(super) fn show(&mut self, _: &str, _: &str) -> io::Result<bool> {
-            Ok(false)
-        }
-    }
-}
-
 struct Notifications {
     path: PathBuf,
     announced: BTreeSet<String>,
-    activation: Arc<AtomicBool>,
     enabled: bool,
-    native: Option<native::Driver>,
+    shown: BTreeSet<String>,
     checked_at: Option<Timestamp>,
 }
 
@@ -64,20 +39,19 @@ pub fn setup(directory: &Path, enabled: bool, cx: &mut App) {
             path,
             announced,
             enabled: false,
-            native: None,
+            shown: BTreeSet::new(),
             checked_at: None,
-            activation: Arc::new(AtomicBool::new(false)),
         }),
         Err(error) => eprintln!("hedgerow: could not read notification history: {error}"),
     }
-    set_enabled(enabled, false, cx);
+    set_enabled(enabled, cx);
 }
 
 pub fn supported() -> bool {
-    cfg!(windows)
+    cfg!(any(windows, target_os = "macos"))
 }
 
-pub fn set_enabled(enabled: bool, explicit: bool, cx: &mut App) {
+pub fn set_enabled(enabled: bool, cx: &mut App) {
     if !supported() || cx.try_global::<Notifications>().is_none() {
         return;
     }
@@ -86,19 +60,21 @@ pub fn set_enabled(enabled: bool, explicit: bool, cx: &mut App) {
         return;
     }
     center.enabled = enabled;
-    center.activation.store(false, Ordering::Relaxed);
     center.checked_at = None;
-    center.native = if enabled {
-        match native::Driver::new(center.activation.clone(), explicit) {
-            Ok(driver) => Some(driver),
-            Err(error) => {
-                eprintln!("hedgerow: notifications unavailable: {error}");
-                None
+    if enabled {
+        cx.on_system_notification_response(|response, cx| {
+            if cx.try_global::<Notifications>().is_some_and(|center| {
+                center.enabled && center.announced.contains(response.tag.as_str())
+            }) {
+                crate::background::open_updates(cx);
             }
-        }
+        });
     } else {
-        None
-    };
+        let shown = std::mem::take(&mut center.shown);
+        for tag in shown {
+            cx.dismiss_system_notification(&tag).detach();
+        }
+    }
 }
 
 fn confirmed_offers(root: &RootView, cx: &App) -> (Option<Timestamp>, Vec<(String, String)>) {
@@ -156,46 +132,46 @@ pub fn poll(window: WindowHandle<RootView>, cx: &mut App) {
     let Some(center) = cx.try_global::<Notifications>() else {
         return;
     };
-    if center.native.is_none() {
+    if !center.enabled {
         return;
     }
-    let activate = center.activation.swap(false, Ordering::Relaxed);
     let Ok(root) = window.read(cx) else { return };
+    let seen = root
+        .model
+        .read(cx)
+        .state
+        .as_ref()
+        .and_then(|state| state.update_check.last_success);
+    if seen.is_none() || seen == center.checked_at {
+        return;
+    }
     let title = t(root.locale, "notifications.title");
     let (checked_at, offers) = confirmed_offers(root, cx);
-    let fresh = checked_at.is_some() && checked_at != center.checked_at;
-    if fresh {
-        let center = cx.global_mut::<Notifications>();
-        center.checked_at = checked_at;
-        let Some(driver) = &mut center.native else {
-            return;
-        };
-        for (key, body) in offers {
-            if !unseen(&center.announced, &key) {
-                continue;
-            }
-            // Reserve the durable key before the OS handoff so a relaunch or write failure
-            // cannot show multiple notifications for the same offer.
-            if let Err(error) = record(&center.path, &mut center.announced, key.clone()) {
-                eprintln!("hedgerow: could not record notification: {error}");
-                break;
-            }
-            match driver.show(title, &body) {
-                Ok(true) => {}
-                result => {
-                    if let Err(error) = result {
-                        eprintln!("hedgerow: could not show notification: {error}");
-                    }
-                    center.announced.remove(&key);
-                    if let Ok(bytes) = serde_json::to_vec(&center.announced) {
-                        let _ = write_atomic(&center.path, &bytes);
-                    }
-                }
-            }
-        }
+    if checked_at.is_none() {
+        return;
     }
-    if activate {
-        crate::background::open_updates(cx);
+    let center = cx.global_mut::<Notifications>();
+    center.checked_at = checked_at;
+    let mut notifications = Vec::new();
+    for (key, body) in offers {
+        if !unseen(&center.announced, &key) {
+            continue;
+        }
+        // Persist before notifying: a process relaunch must not repeat a delivered offer.
+        if let Err(error) = record(&center.path, &mut center.announced, key.clone()) {
+            eprintln!("hedgerow: could not record notification: {error}");
+            break;
+        }
+        center.shown.insert(key.clone());
+        notifications.push(SystemNotification {
+            tag: key.into(),
+            title: title.into(),
+            body: body.into(),
+            actions: Vec::new(),
+        });
+    }
+    for notification in notifications {
+        cx.show_system_notification(notification);
     }
 }
 
