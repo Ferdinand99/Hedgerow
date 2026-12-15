@@ -209,6 +209,7 @@ pub enum Event {
         state: SelfUpdateState,
     },
     AppOfferChanged(AppId),
+    RepairRecoveryAbsent(AppId),
     AppOpened(AppId),
     QuickOpenFinished {
         request: u64,

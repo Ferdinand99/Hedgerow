@@ -764,13 +764,7 @@ pub fn start(scenario: &str) -> BackendHandle {
                         continue;
                     }
                     Command::RecoverWindowsRepair(id) => {
-                        let _ = event_tx.try_send(Event::Failed {
-                            id: Some(id.clone()),
-                            err: OpError::new(
-                                OpErrorKind::NotAvailable,
-                                "the demo has no interrupted repair",
-                            ),
-                        });
+                        let _ = event_tx.try_send(Event::RepairRecoveryAbsent(id.clone()));
                         continue;
                     }
                     Command::Repair(update) => {

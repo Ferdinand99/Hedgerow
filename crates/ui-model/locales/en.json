@@ -377,6 +377,7 @@
   "quick.selection": "{app}, result {position} of {total}",
   "quick.open_failed": "Hedgerow could not send the open request.",
   "repair.check_bundle": "Check for signed repair",
-  "repair.check_interrupted": "Recover interrupted repair",
-  "repair.older_offer": "Update to the version shown in the catalog to check for a signed repair package. An interrupted repair can still be recovered."
+  "repair.check_interrupted": "Check for and recover an interrupted repair",
+  "repair.older_offer": "Update to the version shown in the catalog to check for a signed repair package. An interrupted repair can still be recovered.",
+  "repair.no_interruption": "No interrupted repair was found."
 }

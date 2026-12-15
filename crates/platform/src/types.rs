@@ -84,6 +84,8 @@ pub trait Platform: Send + Sync {
 pub enum PlatformError {
     /// This system, or this kind of install, is not supported.
     NotSupported,
+    /// No local interruption record exists for this installation.
+    NoInterruptedRepair,
     /// The app is installed in a way that something else updates (see [`Managed`]).
     NotManagedByLauncher,
     /// The app is running; it has to be closed first.
@@ -111,6 +113,7 @@ impl fmt::Display for PlatformError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             PlatformError::NotSupported => write!(f, "this is not supported on this system"),
+            PlatformError::NoInterruptedRepair => write!(f, "no interrupted repair was found"),
             PlatformError::NotManagedByLauncher => {
                 write!(f, "the app is updated by something else than the launcher")
             }

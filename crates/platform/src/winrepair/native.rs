@@ -635,10 +635,10 @@ pub(crate) fn recover_installation(
     let parents = pin_installation(root)?;
     let directory = identity(parents.first().ok_or(PlatformError::NotSupported)?, true)?;
     let work = root.join(WORK);
-    check_install()?;
     if !pending(root) {
-        return Err(PlatformError::NotSupported);
+        return Err(PlatformError::NoInterruptedRepair);
     }
+    check_install()?;
     let pinned = lock_directory(&work, true)?;
     let journal: Journal = serde_json::from_slice(&read_small(&work.join(JOURNAL), 24_000)?)
         .map_err(|_| uncertain())?;

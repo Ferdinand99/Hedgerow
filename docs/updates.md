@@ -270,10 +270,25 @@ any file Hedgerow checks the registered version and target, ordinary paths, exis
 running processes, available space and applicable DACLs. Partridge's helpers and PDFium also require
 the app's narrow AppContainer access. The stage and journal are on the install volume. No move
 overwrites an occupied name. The original files remain in the journal directory through the last
-content, permission and registration checks. **Recover interrupted repair** settles a retained journal using the locally saved payload
+content, permission and registration checks. **Check for and recover an interrupted repair** settles a retained journal using the locally saved payload
 and signature. It checks the registered original version and verifies the bundle with the app
 key in the cryptographically verified catalog. It works offline with that catalog, including
 after it advances to a newer release with the same trusted key and target definition. If trusted
 catalog evidence or the retained signed package is unavailable, recovery preserves the files. Foreign or ambiguous paths remain
 unmodified. This recovery covers process interruption. Storage failure, individually modified
 permissions and ambiguous filesystem state can require inspecting a retained recovery directory.
+
+For the unsigned producer-to-reader check, export a fixture from either app's
+`--check-installer` command and supply the expected app ID and release independently:
+
+```sh
+HEDGEROW_REPAIR_PACKAGE=/absolute/path/fixture.hrp \
+HEDGEROW_REPAIR_APP=patient-partridge HEDGEROW_REPAIR_VERSION=1.2.3 \
+cargo test --locked -p hedgerow-platform reads_external_unsigned_repair_package -- --ignored
+```
+
+The test uses the production package reader and performs no repair or signature operation.
+Repeat with `nimble-newt` and the appropriate release. The reader pins all 18 PDFium
+8125 notices for Partridge in exact case and order and never replaces those files.
+Shared signed-comment vectors cover the tab-delimited metadata, exact values, limits
+and rejection of duplicate fields in the draft verifier and launcher.

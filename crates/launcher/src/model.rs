@@ -519,6 +519,11 @@ impl LauncherModel {
                 }
             }
             Event::AppOpened(id) => crate::personal_home::opened(id, cx),
+            Event::RepairRecoveryAbsent(id) => {
+                self.finish(&id);
+                self.push_toast(t(self.locale, "repair.no_interruption").into(), cx);
+                self.restart_if_free();
+            }
             Event::AppOfferChanged(id) => {
                 self.record_individual_result(&id, crate::history::Outcome::Changed, None, cx);
                 self.finish(&id);

@@ -741,7 +741,7 @@ fn exchange_repair(
     if !matches(&parked, candidate) {
         return Err(retained(PlatformError::NotManagedByLauncher));
     }
-    swap(&parked, target).map_err(&retained)?;
+    swap(&parked, target).map_err(retained)?;
     let result = if matches(target, candidate) && matches(&parked, prior) {
         verify(target)
     } else {

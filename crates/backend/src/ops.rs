@@ -716,9 +716,6 @@ impl Ctx {
                     && inst.version.is_some()
             })
             .ok_or_else(repair_unavailable)?;
-        if self.is_running(&existing).await {
-            return Err(app_running());
-        }
         let revision = {
             let mut busy = self.lock_busy();
             let mut shared = self.lock_shared();

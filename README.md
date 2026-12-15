@@ -56,12 +56,12 @@ provide a separate signed repair payload. It replaces the listed app files witho
 or uninstall, and preserves the existing file permissions. Older releases without the package
 remain unavailable for repair. App data stays in place.
 
-If Windows repair is interrupted, choose **Recover interrupted repair** from the app menu.
+If Windows repair is interrupted, choose **Check for and recover an interrupted repair** from the app menu.
 Hedgerow verifies the saved signed payload and journal for the original release before settling
 the operation. Recovery can work offline and after the catalog offers a newer app version, when
 the locally verified catalog can still authenticate the original app key and installation. It retains recovery
-files if the original or the replacement cannot be identified. If macOS cannot restore its original
-bundle safely, it retains that bundle in a recovery folder beside the app.
+files if the original or the replacement cannot be identified. macOS retains the original bundle in a recovery folder beside the app, including after a
+verified repair. Once the app is confirmed to work, the saved bundle can be removed manually.
 
 ## Updating apps
 

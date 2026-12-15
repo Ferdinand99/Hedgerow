@@ -1114,6 +1114,7 @@ impl Ctx {
             Op::Install(_) | Op::Repair(_) | Op::RecoverWindowsRepair | Op::Uninstall
         );
         let opening_link = matches!(op, Op::OpenHomepage);
+        let recovery = matches!(op, Op::RecoverWindowsRepair);
         let opening_app = matches!(op, Op::Open | Op::QuickOpen(_));
         let request = match &op {
             Op::QuickOpen(request) => Some(*request),
@@ -1230,6 +1231,11 @@ impl Ctx {
                 if let Err(err) = result {
                     ctx.send(Event::AppActionRejected { id, err });
                 }
+            } else if recovery
+                && matches!(&result, Err(err) if err.kind == OpErrorKind::NoInterruptedRepair)
+            {
+                ctx.emit_state();
+                ctx.send(Event::RepairRecoveryAbsent(id));
             } else if matches!(result, Ok(true)) {
                 ctx.emit_state();
                 ctx.send(Event::AppOfferChanged(id));

@@ -20,6 +20,10 @@ const NEWT: Recipe = Recipe {
     files: &["nimble-newt.exe", "LICENSE", "THIRD-PARTY-NOTICES"],
     replaced: 1,
 };
+#[cfg(any(windows, test))]
+const PDFIUM_NOTICES: [&str; 18] =
+    include!("../../../fixtures/windows-repair/pdfium-8125-notices.json");
+
 const PARTRIDGE: Recipe = Recipe {
     repo: "Patient-Partridge",
     executable: "patient-partridge.exe",
@@ -70,7 +74,7 @@ mod payload {
     use sha2::{Digest, Sha256};
     use std::io::{self, Read};
 
-    use super::{lowercase_hex, Recipe};
+    use super::{lowercase_hex, Recipe, PDFIUM_NOTICES};
 
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -118,34 +122,22 @@ mod payload {
         let mut header = vec![0; length];
         reader.read_exact(&mut header)?;
         let header: Header = serde_json::from_slice(&header)?;
+        let notices: &[&str] = if app == "patient-partridge" {
+            &PDFIUM_NOTICES
+        } else {
+            &[]
+        };
+        let expected = recipe.files.iter().chain(notices);
         if header.app != app
             || header.version != version
-            || header.files.len() < recipe.files.len()
-            || header.files.len() > 64
-            || (app != "patient-partridge" && header.files.len() != recipe.files.len())
-        {
-            return Err(invalid());
-        }
-        let extra = &header.files[recipe.files.len()..];
-        if app == "patient-partridge"
-            && (extra.len() < 5
-                || !extra
-                    .iter()
-                    .any(|item| item.name == "pdfium-licenses/pdfium.txt")
-                || extra.windows(2).any(|pair| pair[0].name >= pair[1].name)
-                || extra.iter().any(|item| !notice_name(&item.name)))
+            || header.files.len() != recipe.files.len() + notices.len()
         {
             return Err(invalid());
         }
         let mut total = 0u64;
         let mut files = Vec::with_capacity(header.files.len());
-        for (index, item) in header.files.into_iter().enumerate() {
-            if recipe
-                .files
-                .get(index)
-                .is_some_and(|name| *name != item.name)
-                || item.length == 0
-            {
+        for (index, (item, name)) in header.files.into_iter().zip(expected).enumerate() {
+            if item.name != *name || item.length == 0 {
                 return Err(invalid());
             }
             total = total.checked_add(item.length).ok_or_else(invalid)?;
@@ -171,50 +163,6 @@ mod payload {
             return Err(invalid());
         }
         Ok(files)
-    }
-
-    fn notice_name(path: &str) -> bool {
-        let Some(file) = path.strip_prefix("pdfium-licenses/") else {
-            return false;
-        };
-        let Some(stem) = file.strip_suffix(".txt") else {
-            return false;
-        };
-        stem.len() <= 51
-            && stem
-                .bytes()
-                .next()
-                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-            && stem.bytes().all(|b| {
-                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
-            })
-            && !matches!(
-                stem.split('.').next(),
-                Some(
-                    "con"
-                        | "nul"
-                        | "prn"
-                        | "aux"
-                        | "com1"
-                        | "com2"
-                        | "com3"
-                        | "com4"
-                        | "com5"
-                        | "com6"
-                        | "com7"
-                        | "com8"
-                        | "com9"
-                        | "lpt1"
-                        | "lpt2"
-                        | "lpt3"
-                        | "lpt4"
-                        | "lpt5"
-                        | "lpt6"
-                        | "lpt7"
-                        | "lpt8"
-                        | "lpt9"
-                )
-            )
     }
 
     fn x64_pe(bytes: &[u8]) -> bool {
@@ -251,13 +199,7 @@ mod tests {
 
     #[test]
     fn partridge_requires_signed_notices_and_never_replaces_them() {
-        let fixture = [
-            "pdfium-licenses/a.txt",
-            "pdfium-licenses/b.txt",
-            "pdfium-licenses/c.txt",
-            "pdfium-licenses/d.txt",
-            "pdfium-licenses/pdfium.txt",
-        ];
+        let fixture = PDFIUM_NOTICES;
         let encode = |notices: &[&str]| {
             let mut body = Vec::new();
             let mut inventory = Vec::new();
@@ -300,15 +242,73 @@ mod tests {
             &PARTRIDGE
         )
         .is_err());
-        let mut wrong = fixture;
-        wrong[0] = "pdfium-licenses/../a.txt";
+        assert!(files
+            .iter()
+            .skip(PARTRIDGE.files.len())
+            .zip(fixture)
+            .all(|(actual, name)| {
+                actual.name == name
+                    && actual.replacement.is_none()
+                    && actual.expected == lowercase_hex(&Sha256::digest([0u8; 72]))
+            }));
+        for invalid in [
+            "pdfium-licenses/../a.txt",
+            "pdfium-licenses/ABSEIL.txt",
+            "pdfium-licenses/CON.txt",
+            "pdfium-licenses/unexpected.txt",
+        ] {
+            let mut wrong = fixture;
+            wrong[0] = invalid;
+            assert!(
+                payload::read(
+                    encode(&wrong).as_slice(),
+                    "patient-partridge",
+                    "1.2.3",
+                    &PARTRIDGE
+                )
+                .is_err(),
+                "{invalid}"
+            );
+        }
+        let mut reordered = fixture;
+        reordered.swap(0, 1);
         assert!(payload::read(
-            encode(&wrong).as_slice(),
+            encode(&reordered).as_slice(),
             "patient-partridge",
             "1.2.3",
             &PARTRIDGE
         )
         .is_err());
+        let mut duplicate = fixture;
+        duplicate[0] = duplicate[1];
+        assert!(payload::read(
+            encode(&duplicate).as_slice(),
+            "patient-partridge",
+            "1.2.3",
+            &PARTRIDGE
+        )
+        .is_err());
+    }
+
+    /// Non-publishing interoperability check. Run explicitly with a producer's unsigned
+    /// package, expected AppId and version; the production decoder still does the parsing.
+    #[test]
+    #[ignore = "requires HEDGEROW_REPAIR_PACKAGE, HEDGEROW_REPAIR_APP and HEDGEROW_REPAIR_VERSION"]
+    fn reads_external_unsigned_repair_package() {
+        let path = std::env::var_os("HEDGEROW_REPAIR_PACKAGE").expect("unsigned producer package");
+        let app = std::env::var("HEDGEROW_REPAIR_APP").expect("expected app ID");
+        let version = std::env::var("HEDGEROW_REPAIR_VERSION").expect("expected release version");
+        let recipe = match app.as_str() {
+            "nimble-newt" => &NEWT,
+            "patient-partridge" => &PARTRIDGE,
+            _ => panic!("unsupported producer"),
+        };
+        let file = std::fs::File::open(path).unwrap();
+        assert!(file.metadata().unwrap().len() <= MAX_BYTES);
+        let parsed =
+            payload::read(file, &app, &version, recipe).expect("compatible producer package");
+        assert_eq!(parsed[0].name, recipe.executable);
+        assert!(parsed.iter().all(|file| file.expected.len() == 64));
     }
 
     #[test]
@@ -332,6 +332,10 @@ mod tests {
         }
         let parsed = payload::read(bytes.as_slice(), "nimble-newt", "1.2.3", &NEWT).unwrap();
         assert_eq!(parsed[0].name, NEWT.executable);
+        assert_eq!(
+            parsed[1].expected,
+            lowercase_hex(&Sha256::digest(b"license"))
+        );
         assert_eq!(parsed[0].replacement.as_ref().unwrap(), &exe);
         assert!(parsed[1].replacement.is_none());
         assert!(payload::read(bytes.as_slice(), "nimble-newt", "1.2.4", &NEWT).is_err());

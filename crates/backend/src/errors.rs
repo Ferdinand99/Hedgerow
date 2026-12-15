@@ -54,6 +54,7 @@ pub enum OpErrorKind {
     NotWritable,
     Other,
     RepairUnavailable,
+    NoInterruptedRepair,
 }
 
 /// An error, with the kind for the window and a sentence for the details.
@@ -66,7 +67,7 @@ pub struct OpError {
 impl OpErrorKind {
     /// Every kind, so that the window can prove that it has a message for each. The test
     /// `all_lists_every_kind` fails when a kind is added and not listed.
-    pub const ALL: [OpErrorKind; 20] = [
+    pub const ALL: [OpErrorKind; 21] = [
         OpErrorKind::Offline,
         OpErrorKind::CatalogInvalid,
         OpErrorKind::CatalogOutdated,
@@ -87,6 +88,7 @@ impl OpErrorKind {
         OpErrorKind::NotWritable,
         OpErrorKind::Other,
         OpErrorKind::RepairUnavailable,
+        OpErrorKind::NoInterruptedRepair,
     ];
 }
 
@@ -212,6 +214,7 @@ impl From<PlatformError> for OpError {
         }
         let kind = match &e {
             PlatformError::NotSupported => OpErrorKind::NotAvailable,
+            PlatformError::NoInterruptedRepair => OpErrorKind::NoInterruptedRepair,
             PlatformError::NotManagedByLauncher => OpErrorKind::ManagedElsewhere,
             PlatformError::AppRunning => OpErrorKind::AppRunning,
             PlatformError::PermissionDenied(_) => OpErrorKind::PermissionDenied,
@@ -269,6 +272,7 @@ mod tests {
             OpErrorKind::NotWritable => 17,
             OpErrorKind::Other => 18,
             OpErrorKind::RepairUnavailable => 19,
+            OpErrorKind::NoInterruptedRepair => 20,
         }
     }
 
@@ -277,6 +281,6 @@ mod tests {
         for (position, kind) in OpErrorKind::ALL.iter().enumerate() {
             assert_eq!(index_of(*kind), position, "{kind:?} is in the wrong place");
         }
-        assert_eq!(OpErrorKind::ALL.len(), 20);
+        assert_eq!(OpErrorKind::ALL.len(), 21);
     }
 }

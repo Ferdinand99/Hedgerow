@@ -2086,6 +2086,10 @@ async fn recovery_command_uses_the_installed_release_even_when_the_catalog_is_ex
     })
     .await;
     w.ready().await;
+    w.fake
+        .0
+        .repair_pending
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     w.set_clock("2027-02-01T00:00:00Z");
     let requests_before = w.server.requests().len();
     w.send(Command::RecoverWindowsRepair(id(NN)));
@@ -2123,4 +2127,22 @@ async fn a_same_version_signature_naming_another_repair_asset_is_refused_before_
         .requests()
         .iter()
         .all(|request| request.path != path));
+}
+
+#[tokio::test]
+async fn checking_recovery_on_a_healthy_install_reports_no_interruption() {
+    let w = World::start(Options {
+        installed: Some(nsis_user("1.2.3")),
+        ..Options::default()
+    })
+    .await;
+    w.ready().await;
+    w.send(Command::RecoverWindowsRepair(id(NN)));
+    let events = w.until_end(NN).await;
+    assert!(
+        matches!(events.last(), Some(Event::RepairRecoveryAbsent(app)) if *app == id(NN)),
+        "{events:?}"
+    );
+    assert!(w.fake.0.repairs_recovered.lock().unwrap().is_empty());
+    assert_eq!(w.fake.current().unwrap().version, Some(ver("1.2.3")));
 }

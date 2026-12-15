@@ -518,3 +518,32 @@ fn a_signed_file_name_that_does_not_leave_room_for_partial_gives_no_hint() {
     let sig = sign_with(key(), b"x", &comment(&too_long, "1.2.3"));
     assert_eq!(signed_file_name_hint(&sig, ArtifactKind::NsisSetup), None);
 }
+
+#[test]
+fn repair_signature_matches_shared_draft_gate_vectors() {
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../fixtures/windows-repair/signature-vectors.json"
+    ))
+    .unwrap();
+    let file = vectors["asset"].as_str().unwrap();
+    let version = ver(vectors["version"].as_str().unwrap());
+    let kind = ArtifactKind::WindowsRepair;
+    let c = case(b"synthetic fixture for authenticated metadata");
+    for vector in vectors["comments"].as_array().unwrap() {
+        let name = vector[0].as_str().unwrap();
+        let trusted = vector[1].as_str().unwrap();
+        let expected = vector[2].as_bool().unwrap();
+        let signature = signed(&c, key(), trusted);
+        let hinted = hedgerow_core::check_artifact_metadata(&signature, &version, kind).is_ok()
+            && hedgerow_core::signed_file_name_hint(&signature, kind).as_deref() == Some(file);
+        let verified = verify_artifact(&c.path, &signature, &key().public, &version, kind)
+            .is_ok_and(|verified| verified.file_name() == file);
+        assert_eq!(hinted, expected, "metadata: {name}");
+        assert_eq!(verified, expected, "verified: {name}");
+    }
+    let overlong = "A".repeat(vectors["maxSignatureBase64"].as_u64().unwrap() as usize + 4);
+    assert!(matches!(
+        hedgerow_core::check_artifact_metadata(&overlong, &version, kind),
+        Err(ArtifactError::BadSignatureEncoding)
+    ));
+}

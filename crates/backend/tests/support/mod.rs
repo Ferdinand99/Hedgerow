@@ -274,6 +274,7 @@ pub struct FakeInner {
     pub uninstalls: AtomicUsize,
     pub opens: AtomicUsize,
     pub repairs_recovered: Mutex<Vec<Version>>,
+    pub repair_pending: AtomicBool,
     pub fail_install: AtomicBool,
     pub keep_after_uninstall: AtomicBool,
     pub sweeps: Mutex<Vec<Vec<(String, String)>>>,
@@ -471,6 +472,9 @@ impl Platform for Fake {
         _app: &hedgerow_catalog::AppEntry,
         installed: &Installation,
     ) -> Result<(), PlatformError> {
+        if !self.0.repair_pending.load(Ordering::SeqCst) {
+            return Err(PlatformError::NoInterruptedRepair);
+        }
         self.0.repairs_recovered.lock().unwrap().push(
             installed
                 .version
@@ -681,7 +685,7 @@ impl World {
     pub async fn until_end(&self, app: &str) -> Vec<Event> {
         let app = id(app);
         collect_until(&self.handle, move |event| match event {
-            Event::Done { id } => *id == app,
+            Event::Done { id } | Event::RepairRecoveryAbsent(id) => *id == app,
             Event::Failed { id: Some(id), .. } | Event::AppActionRejected { id, .. } => *id == app,
             _ => false,
         })
