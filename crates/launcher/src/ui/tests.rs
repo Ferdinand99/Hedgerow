@@ -936,6 +936,51 @@ fn background_close_and_reopen_keep_the_same_live_queue(cx: &mut TestAppContext)
     assert!(h.sent().is_empty());
 }
 
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn reopen_request_waits_for_visibility_and_activation_with_a_lost_icon(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    show_overview_transfer(&mut h, None);
+    let profile = tempfile::tempdir().unwrap();
+    let request = profile.path().join("reopen-window");
+    let handle = h.cx.update(|window, cx| {
+        let handle = window.window_handle().downcast::<RootView>().unwrap();
+        crate::background::fake_status_menu(handle, profile.path().to_owned(), true, cx);
+        assert!(!crate::background::should_close(window, cx));
+        gpui::AnyWindowHandle::from(handle)
+    });
+    h.cx.run_until_parked();
+    h.cx.deactivate_window();
+    std::fs::create_dir(&request).unwrap();
+    h.cx.update(|_, cx| {
+        crate::background::lose_status_icon(cx);
+        crate::background::fail_next_visibility_change(cx);
+        cx.defer(crate::background::observe_background_after_probe);
+    });
+    h.cx.run_until_parked();
+    assert!(request.is_dir());
+    h.cx.update(|_, cx| {
+        assert!(crate::background::is_hidden(cx));
+        assert_ne!(cx.active_window(), Some(handle));
+        cx.defer(crate::background::observe_background_after_probe);
+    });
+    h.cx.run_until_parked();
+    assert!(!request.exists());
+    h.cx.update(|_, cx| {
+        assert!(!crate::background::is_hidden(cx));
+        assert_eq!(cx.active_window(), Some(handle));
+        assert_eq!(crate::background::status(cx), Some((true, false)));
+    });
+    h.model.read_with(h.cx, |model, _| {
+        assert!(model.apps_busy());
+        assert!(model
+            .toasts
+            .iter()
+            .any(|toast| toast.text == hedgerow_ui_model::t(Locale::En, "background.unavailable")));
+    });
+    assert!(h.sent().is_empty());
+}
+
 #[gpui::test]
 fn library_favorites_open_installed_apps_without_offering_install(cx: &mut TestAppContext) {
     let mut h = Harness::new(cx, Locale::En);

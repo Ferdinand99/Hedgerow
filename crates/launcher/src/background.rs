@@ -69,15 +69,32 @@ struct Background {
 impl Global for Background {}
 
 fn marker(path: &Path) -> io::Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => Ok(true),
-        Ok(_) => Err(io::Error::new(
-            ErrorKind::InvalidData,
-            "expected a directory marker",
-        )),
+    let valid = fs::symlink_metadata(path).and_then(|meta| {
+        if is_marker_directory(&meta) && fs::read_dir(path)?.next().transpose()?.is_none() {
+            Ok(true)
+        } else {
+            Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "expected an empty directory marker",
+            ))
+        }
+    });
+    match valid {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
+        result => result,
     }
+}
+
+fn is_marker_directory(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    meta.is_dir() && !meta.file_type().is_symlink()
 }
 
 fn write_marker(path: &Path, enabled: bool) -> io::Result<()> {
@@ -99,30 +116,26 @@ fn write_marker(path: &Path, enabled: bool) -> io::Result<()> {
 pub fn request_reopen(directory: &Path) -> io::Result<()> {
     let path = directory.join(REOPEN);
     write_marker(&path, true)?;
-    let until = Instant::now() + REOPEN_WAIT;
-    while marker(&path)? {
-        if Instant::now() >= until {
+    wait_for_reopen(&path, REOPEN_WAIT)
+}
+
+fn wait_for_reopen(path: &Path, timeout: Duration) -> io::Result<()> {
+    let until = Instant::now() + timeout;
+    while marker(path)? {
+        let remaining = until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return Err(io::Error::new(
                 ErrorKind::TimedOut,
                 "the running launcher did not acknowledge reopening",
             ));
         }
-        std::thread::sleep(Duration::from_millis(40));
+        std::thread::sleep(remaining.min(Duration::from_millis(40)));
     }
     Ok(())
 }
 
-fn take_reopen(directory: &Path) -> io::Result<bool> {
-    let path = directory.join(REOPEN);
-    if marker(&path)? {
-        match fs::remove_dir(path) {
-            Ok(()) => Ok(true),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error),
-        }
-    } else {
-        Ok(false)
-    }
+fn acknowledge_reopen(path: &Path) -> io::Result<()> {
+    write_marker(path, false)
 }
 
 fn can_hide(preferred: bool, reachable: bool) -> bool {
@@ -192,6 +205,16 @@ pub fn fake_status_menu(
 #[cfg(all(test, not(any(windows, target_os = "macos"))))]
 pub fn is_hidden(cx: &App) -> bool {
     cx.global::<Background>().hidden
+}
+
+#[cfg(all(test, not(any(windows, target_os = "macos"))))]
+pub fn observe_background_after_probe(cx: &mut App) {
+    assert!(tick_at(Instant::now() + PROBE_INTERVAL, cx));
+}
+
+#[cfg(all(test, not(any(windows, target_os = "macos"))))]
+pub fn lose_status_icon(cx: &mut App) {
+    cx.global_mut::<Background>().tray.as_mut().unwrap().0 = false;
 }
 
 pub fn status_menu_ready(cx: &App) -> bool {
@@ -344,21 +367,24 @@ pub fn bind_quit(cx: &mut App) {
     });
 }
 
-fn show(handle: WindowHandle<RootView>, page: Option<Page>, cx: &mut App) {
-    cx.activate(true);
+fn show(handle: WindowHandle<RootView>, page: Option<Page>, cx: &mut App) -> bool {
     let visible = handle
         .update(cx, |root, window, cx| {
             if let Some(page) = page {
                 root.go(page, cx);
             }
             let visible = set_window_visible(window, true, cx);
-            window.activate_window();
+            if visible {
+                window.activate_window();
+            }
             visible
         })
         .unwrap_or(false);
     if visible {
+        cx.activate(true);
         cx.global_mut::<Background>().hidden = false;
     }
+    visible
 }
 
 fn show_status_error(cx: &mut App) {
@@ -373,14 +399,18 @@ fn show_status_error(cx: &mut App) {
 }
 
 fn tick(cx: &mut App) -> bool {
+    tick_at(Instant::now(), cx)
+}
+
+fn tick_at(now: Instant, cx: &mut App) -> bool {
     let Some(background) = cx.try_global::<Background>() else {
         return false;
     };
     let Some(handle) = background.window else {
         return false;
     };
-    let reopen_requested = take_reopen(&background.directory).unwrap_or(false);
-    let now = Instant::now();
+    let request = background.directory.join(REOPEN);
+    let reopen_requested = marker(&request).unwrap_or(false);
     let probe = background.hidden && now >= background.probe_at;
     let lost_icon = probe
         && !background
@@ -389,7 +419,8 @@ fn tick(cx: &mut App) -> bool {
             .is_some_and(native::Tray::reachable);
     let action = background.tray.as_ref().and_then(native::Tray::action);
     let Ok(root) = handle.read(cx) else {
-        return false;
+        // Leave the request pending. The other process reports failure if it cannot be served.
+        return true;
     };
     let model = root.model.read(cx);
     let updates = model.app_updates();
@@ -401,23 +432,29 @@ fn tick(cx: &mut App) -> bool {
     if probe {
         background.probe_at = now + PROBE_INTERVAL;
     }
-    if lost_icon {
-        background.tray = None;
-    }
     if let Some(tray) = &mut background.tray {
         tray.update(count, can_check, can_quit, &favorites);
     }
 
     if reopen_requested || lost_icon {
-        show(handle, None, cx);
-        if lost_icon {
-            show_status_error(cx);
+        if show(handle, None, cx) {
+            if reopen_requested {
+                if let Err(error) = acknowledge_reopen(&request) {
+                    eprintln!("hedgerow: could not acknowledge reopening: {error}");
+                }
+            }
+            if lost_icon {
+                cx.global_mut::<Background>().tray = None;
+                show_status_error(cx);
+            }
+        } else if lost_icon {
+            cx.global_mut::<Background>().probe_at = now + POLL;
         }
     }
     match action {
-        Some(MenuAction::Open) => show(handle, None, cx),
+        Some(MenuAction::Open) => reopen(cx),
         Some(MenuAction::Updates) => open_updates(cx),
-        Some(MenuAction::Settings) => show(handle, Some(Page::Settings), cx),
+        Some(MenuAction::Settings) => show_page(Some(Page::Settings), cx),
         Some(MenuAction::Check) if can_check => {
             let _ = handle.update(cx, |root, _, cx| root.on_retry(cx));
         }
@@ -452,8 +489,48 @@ mod tests {
         let path = profile.path().join(REOPEN);
         write_marker(&path, true).unwrap();
         write_marker(&path, true).unwrap();
-        assert!(take_reopen(profile.path()).unwrap());
-        assert!(!take_reopen(profile.path()).unwrap());
+        assert_eq!(
+            wait_for_reopen(&path, Duration::ZERO).unwrap_err().kind(),
+            ErrorKind::TimedOut
+        );
+        assert!(marker(&path).unwrap());
+        acknowledge_reopen(&path).unwrap();
+        wait_for_reopen(&path, Duration::ZERO).unwrap();
+        acknowledge_reopen(&path).unwrap();
+        assert!(!marker(&path).unwrap());
+    }
+
+    #[test]
+    fn nonempty_markers_are_invalid_and_their_contents_are_kept() {
+        let profile = tempfile::tempdir().unwrap();
+        for name in [REOPEN, PREFERENCE] {
+            let path = profile.path().join(name);
+            fs::create_dir(&path).unwrap();
+            let child = path.join("unrelated");
+            fs::write(&child, "keep").unwrap();
+            assert_eq!(marker(&path).unwrap_err().kind(), ErrorKind::InvalidData);
+            assert!(write_marker(&path, true).is_err());
+            assert!(write_marker(&path, false).is_err());
+            assert_eq!(fs::read_to_string(child).unwrap(), "keep");
+        }
+        assert_eq!(
+            request_reopen(profile.path()).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        assert!(write_marker(&profile.path().join("missing").join(PREFERENCE), true).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_an_empty_directory_is_not_a_marker() {
+        let profile = tempfile::tempdir().unwrap();
+        let target = profile.path().join("unrelated");
+        fs::create_dir(&target).unwrap();
+        let link = profile.path().join(PREFERENCE);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(marker(&link).unwrap_err().kind(), ErrorKind::InvalidData);
+        assert!(write_marker(&link, false).is_err());
+        assert!(link.is_symlink() && target.is_dir());
     }
 
     #[test]
