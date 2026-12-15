@@ -907,13 +907,16 @@ impl crate::types::Platform for MacPlatform {
         }
         let approved = artifact.version().clone();
         let original = RepairTarget::open(&existing.location)?;
+        let original_info = read_bundle_info(&existing.location)?;
         let verify_original = |path: &Path| {
             if has_store_receipt(path) {
                 return Err(PlatformError::NotManagedByLauncher);
             }
             check_place(path, &mac.bundle_id)?;
             let found = read_bundle_info(path)?;
-            if found.bundle_id != mac.bundle_id || !found.version.cmp_precedence(&approved).is_eq()
+            if found != original_info
+                || found.bundle_id != mac.bundle_id
+                || !found.version.cmp_precedence(&approved).is_eq()
             {
                 return Err(PlatformError::NotManagedByLauncher);
             }
