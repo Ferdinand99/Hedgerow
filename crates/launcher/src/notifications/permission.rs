@@ -3,9 +3,7 @@
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::time::{Duration, Instant};
 
-use jiff::Timestamp;
-
-use super::Delivery;
+use super::{CheckId, Delivery};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Decision {
@@ -17,14 +15,14 @@ pub(super) enum Decision {
 #[derive(Default)]
 pub(super) struct Prompt {
     pending: Option<Receiver<Decision>>,
-    asked_on: Option<Timestamp>,
+    asked_on: Option<CheckId>,
     declined: bool,
 }
 
 impl Prompt {
     pub(super) fn request(
         &mut self,
-        checked_at: Timestamp,
+        check: CheckId,
         delivery: &Delivery,
         timeout: Duration,
         start: impl FnOnce(SyncSender<Decision>),
@@ -33,14 +31,14 @@ impl Prompt {
             return false;
         }
         if self.pending.is_none() {
-            if self.asked_on == Some(checked_at) {
+            if self.asked_on == Some(check) {
                 return false;
             }
             let (send, receive) = mpsc::sync_channel(1);
             if !delivery.eligible() {
                 return false;
             }
-            self.asked_on = Some(checked_at);
+            self.asked_on = Some(check);
             start(send);
             self.pending = Some(receive);
         }
@@ -76,6 +74,7 @@ impl Prompt {
 mod tests {
     use super::*;
     use crate::notifications::OPEN;
+    use jiff::Timestamp;
     use std::sync::atomic::AtomicU8;
 
     fn ticket() -> Delivery {
@@ -86,13 +85,20 @@ mod tests {
         }
     }
 
+    fn check(generation: u64) -> CheckId {
+        CheckId {
+            generation,
+            checked_at: "2026-12-14T12:00:00Z".parse().unwrap(),
+        }
+    }
+
     #[test]
-    fn a_transient_prompt_error_retries_on_a_later_check_but_a_denial_does_not() {
+    fn a_transient_prompt_error_retries_on_a_new_generation_at_the_same_time() {
         let delivery = ticket();
         let mut prompt = Prompt::default();
-        let first = "2026-12-14T12:00:00Z".parse().unwrap();
-        let second = "2026-12-14T13:00:00Z".parse().unwrap();
-        let third = "2026-12-14T14:00:00Z".parse().unwrap();
+        let first = check(1);
+        let second = check(2);
+        let third = check(3);
         assert!(
             !prompt.request(first, &delivery, Duration::ZERO, |send| send
                 .send(Decision::Failed)
@@ -112,12 +118,17 @@ mod tests {
         let cancelled = ticket();
         cancelled.cancel();
         let mut prompt = Prompt::default();
-        let first = "2026-12-14T12:00:00Z".parse().unwrap();
-        let second = "2026-12-14T13:00:00Z".parse().unwrap();
+        let first = check(1);
+        let second = check(2);
         assert!(!prompt.request(first, &cancelled, Duration::ZERO, |_| panic!("opted out")));
         let delivery = ticket();
         let mut reply = None;
         assert!(!prompt.request(first, &delivery, Duration::ZERO, |send| reply = Some(send)));
+        assert!(
+            !prompt.request(second, &delivery, Duration::ZERO, |_| panic!(
+                "duplicate outstanding prompt"
+            ))
+        );
         reply.unwrap().send(Decision::Granted).unwrap();
         assert!(
             prompt.request(second, &delivery, Duration::ZERO, |_| panic!(

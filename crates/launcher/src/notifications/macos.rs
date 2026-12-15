@@ -107,7 +107,7 @@ fn authorized(center: &UNUserNotificationCenter, post: &Post, prompt: &mut Promp
     match receive.recv_timeout(SERVICE_WAIT) {
         Ok(UNAuthorizationStatus::Authorized | UNAuthorizationStatus::Provisional) => true,
         Ok(UNAuthorizationStatus::NotDetermined) => {
-            prompt.request(post.checked_at, &post.delivery, PROMPT_WAIT, |send| {
+            prompt.request(post.check, &post.delivery, PROMPT_WAIT, |send| {
                 let completion = RcBlock::new(move |granted: Bool, error: *mut NSError| {
                     let decision = if !error.is_null() {
                         Decision::Failed

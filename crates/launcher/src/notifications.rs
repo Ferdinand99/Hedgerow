@@ -52,7 +52,7 @@ struct Post {
     title: String,
     body: String,
     #[cfg(any(target_os = "macos", all(test, not(windows))))]
-    checked_at: Timestamp,
+    check: CheckId,
     delivery: Arc<Delivery>,
 }
 
@@ -413,7 +413,7 @@ impl Notifications {
                 title: title.into(),
                 body,
                 #[cfg(any(target_os = "macos", all(test, not(windows))))]
-                checked_at: check.id.checked_at,
+                check: check.id,
                 delivery: Arc::clone(&delivery),
             }))
             .is_ok()
@@ -625,7 +625,7 @@ pub(crate) mod tests {
             assert_eq!(post.ticket.key, expected);
             assert!(!post.title.is_empty() && post.body.contains("0.4.0"));
             assert!(post.delivery.eligible());
-            assert!(post.checked_at < post.delivery.expires_at);
+            assert!(post.check.checked_at < post.delivery.expires_at);
             self.post = Some(post);
         }
 
