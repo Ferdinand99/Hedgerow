@@ -430,7 +430,7 @@ fn requests_for(w: &World, path: &str) -> usize {
         .count()
 }
 
-async fn refresh(w: &World) {
+async fn refresh(w: &World) -> hedgerow_backend::LauncherState {
     w.send(Command::Refresh);
     wait_state(&w.handle, |s| {
         s.update_check.status == UpdateCheckStatus::Checking
@@ -439,7 +439,7 @@ async fn refresh(w: &World) {
     wait_state(&w.handle, |s| {
         s.update_check.status != UpdateCheckStatus::Checking
     })
-    .await;
+    .await
 }
 
 async fn expect_queue_rejection(w: &World, expected: OpErrorKind) {
@@ -453,17 +453,38 @@ async fn expect_queue_rejection(w: &World, expected: OpErrorKind) {
 
 #[tokio::test]
 async fn a_catalog_rejection_survives_a_later_503_until_verified_and_retried() {
+    assert_catalog_rejection_with_503(b"bad signature".to_vec()).await;
+}
+
+#[tokio::test]
+async fn invalid_utf8_and_oversized_catalog_signatures_survive_a_later_503() {
+    assert_catalog_rejection_with_503(vec![0xff]).await;
+    assert_catalog_rejection_with_503(vec![b'a'; 4097]).await;
+}
+
+async fn assert_catalog_rejection_with_503(signature: Vec<u8>) {
     let w = World::start(options()).await;
     checked(&w).await;
     let (started, release, order) = hold_first(&w);
     let manifest_hits = requests_for(&w, PARTRIDGE_LATEST);
     w.send(updates());
     wait_started(&started).await;
-    w.routes
-        .set(CATALOG_SIGNATURE, Reply::Ok(b"bad signature".to_vec()));
-    refresh(&w).await;
+    w.routes.set(CATALOG_SIGNATURE, Reply::Ok(signature));
+    let rejected = refresh(&w).await;
+    assert_eq!(
+        rejected.update_check.status,
+        UpdateCheckStatus::Failed(OpErrorKind::SignatureInvalid)
+    );
     w.routes.set(CATALOG, Reply::Status(503));
-    refresh(&w).await;
+    let failed_again = refresh(&w).await;
+    assert_eq!(
+        failed_again.update_check.status,
+        rejected.update_check.status
+    );
+    assert_eq!(
+        failed_again.catalog.unwrap().last_error,
+        Some(OpErrorKind::SignatureInvalid)
+    );
     release.send(()).unwrap();
 
     let done = queue_event(&w, |q| !q.active).await;
@@ -477,7 +498,9 @@ async fn a_catalog_rejection_survives_a_later_503_until_verified_and_retried() {
     assert_eq!(&*order.lock().unwrap(), &[NEWT]);
 
     publish_catalog(&w.routes, 1001);
-    refresh(&w).await;
+    let verified = refresh(&w).await;
+    assert_eq!(verified.update_check.status, UpdateCheckStatus::Complete);
+    assert_eq!(requests_for(&w, PARTRIDGE_LATEST), manifest_hits + 1);
     assert_eq!(requests_for(&w, "/dl/patient-partridge/setup.exe"), 0);
     w.send(Command::RetryUpdates);
     let recovered = queue_event(&w, |q| !q.active).await;

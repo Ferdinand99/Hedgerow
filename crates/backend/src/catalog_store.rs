@@ -22,7 +22,7 @@ use hedgerow_catalog::{
     load_verified, CatalogError, Freshness, SeenState, TrustedKeys, VerifiedCatalog,
     CATALOG_SIG_URL, CATALOG_URL, MAX_CATALOG_BYTES,
 };
-use hedgerow_core::{Net, MAX_SIGNATURE_BYTES};
+use hedgerow_core::{Net, NetError, MAX_SIGNATURE_BYTES};
 use jiff::Timestamp;
 use url::Url;
 
@@ -146,7 +146,15 @@ impl CatalogStore {
             attempt += 1;
             let bytes = net.get_small(&catalog_url, MAX_CATALOG_BYTES).await?;
             // At most 4 KiB: `get_signature` is the one limit for signature files.
-            let sig = net.get_signature(&sig_url).await?;
+            let sig = net
+                .get_signature(&sig_url)
+                .await
+                .map_err(|error| match error {
+                    NetError::TooLarge | NetError::InvalidSignatureText => {
+                        OpError::new(OpErrorKind::SignatureInvalid, error.to_string())
+                    }
+                    other => OpError::from(other),
+                })?;
             match load_verified(&bytes, &sig, keys, now, &seen) {
                 Ok(verified) => break (bytes, sig, verified),
                 Err(CatalogError::SignatureMismatch) if attempt < 2 => continue,

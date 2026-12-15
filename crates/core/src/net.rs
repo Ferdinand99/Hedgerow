@@ -68,6 +68,8 @@ pub enum NetError {
     TooManyRedirects,
     /// The body is larger than the limit.
     TooLarge,
+    /// A signature file was not valid UTF-8.
+    InvalidSignatureText,
     /// The server answered with this status.
     Status(u16),
     /// The server could not be reached.
@@ -90,6 +92,7 @@ impl fmt::Display for NetError {
             NetError::BadUrl(why) => write!(f, "the address is not accepted: {why}"),
             NetError::TooManyRedirects => write!(f, "too many redirects"),
             NetError::TooLarge => write!(f, "the download is larger than the limit"),
+            NetError::InvalidSignatureText => write!(f, "the signature is not valid UTF-8"),
             NetError::Status(code) => write!(f, "the server answered with status {code}"),
             NetError::Offline => write!(f, "the server could not be reached"),
             NetError::Timeout => write!(f, "the server did not answer in time"),
@@ -432,8 +435,7 @@ impl Net {
     /// space around it.
     pub async fn get_signature(&self, url: &Url) -> Result<String, NetError> {
         let bytes = self.get_small(url, MAX_SIGNATURE_BYTES).await?;
-        let text = String::from_utf8(bytes)
-            .map_err(|_| NetError::Io("the signature is not text".into()))?;
+        let text = String::from_utf8(bytes).map_err(|_| NetError::InvalidSignatureText)?;
         Ok(text.trim().to_string())
     }
 

@@ -150,6 +150,7 @@ impl From<NetError> for OpError {
             NetError::DiskFull => OpErrorKind::DiskFull,
             NetError::TooManyRedirects
             | NetError::TooLarge
+            | NetError::InvalidSignatureText
             | NetError::Status(_)
             | NetError::Tls(_)
             | NetError::Io(_) => OpErrorKind::Other,

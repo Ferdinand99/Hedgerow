@@ -402,7 +402,7 @@ async fn a_signature_file_over_4_kib_is_refused() {
         .refresh(&net, &keys(), now())
         .await
         .unwrap_err();
-    assert_eq!(err.kind, OpErrorKind::Other, "{err}");
+    assert_eq!(err.kind, OpErrorKind::SignatureInvalid, "{err}");
     assert_eq!(names(dir.path()), Vec::<String>::new());
 }
 
