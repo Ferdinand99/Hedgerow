@@ -220,6 +220,171 @@ async fn retry_excludes_an_app_resolved_by_an_individual_update() {
     expect_queue_rejection(&w, OpErrorKind::NotAvailable).await;
 }
 
+async fn fail_queue_before_individual_recheck(w: &World) -> UpdateQueue {
+    checked(w).await;
+    w.fake.set_running(true);
+    w.send(Command::StartUpdates(vec![
+        AppUpdate {
+            id: id(NEWT),
+            version: ver("1.2.4"),
+        },
+        AppUpdate {
+            id: id(PARTRIDGE),
+            version: ver("1.2.3"),
+        },
+    ]));
+    let failed = queue_event(w, |queue| !queue.active).await;
+    assert_eq!(
+        statuses(&failed),
+        [Status::Failed(OpErrorKind::AppRunning); 2]
+    );
+    w.fake.set_running(false);
+    failed
+}
+
+#[tokio::test]
+async fn an_individual_recheck_before_download_resolves_a_failed_queue_item() {
+    assert_individual_recheck_resolves_queue(false).await;
+}
+
+#[tokio::test]
+async fn an_individual_recheck_after_verification_resolves_a_failed_queue_item() {
+    assert_individual_recheck_resolves_queue(true).await;
+}
+
+async fn assert_individual_recheck_resolves_queue(during_download: bool) {
+    let downloading = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let w = World::start_with_routes(options(), |routes| {
+        if during_download {
+            routes.set(
+                "/dl/nimble-newt/setup.exe",
+                Reply::Held {
+                    started: Arc::clone(&downloading),
+                    release: Arc::clone(&release),
+                    bytes: payload(),
+                },
+            );
+        }
+    })
+    .await;
+    let failed = fail_queue_before_individual_recheck(&w).await;
+    let manifest_hits = requests_for(&w, NEWT_LATEST);
+    let approved = AppUpdate {
+        id: id(NEWT),
+        version: ver("1.2.3"),
+    };
+
+    if !during_download {
+        w.fake.set_installation(Some(nsis_user("1.2.4")));
+    }
+    w.send(Command::Update(approved));
+    if during_download {
+        wait_started(&downloading).await;
+        w.fake.set_installation(Some(nsis_user("1.2.4")));
+        release.notify_one();
+    }
+
+    let events = w.until_end(NEWT).await;
+    assert!(matches!(events.last(), Some(Event::Done { .. })));
+    let queue = events
+        .iter()
+        .find_map(|event| match event {
+            Event::UpdateQueue(queue) => Some(queue),
+            _ => None,
+        })
+        .expect("a confirmed current version resolves the row before Done");
+    assert_eq!(
+        statuses(queue),
+        [
+            Status::AlreadyCurrent,
+            Status::Failed(OpErrorKind::AppRunning)
+        ]
+    );
+    assert_eq!(queue.items[0].update, failed.items[0].update);
+    assert_eq!(queue.items[1], failed.items[1]);
+    assert_eq!(
+        events.iter().any(|event| matches!(
+            event,
+            Event::Progress {
+                ev: hedgerow_backend::OpEvent::Verifying,
+                ..
+            }
+        )),
+        during_download
+    );
+    assert!(events.iter().all(|event| !matches!(
+        event,
+        Event::Progress {
+            ev: hedgerow_backend::OpEvent::Installing,
+            ..
+        }
+    )));
+    assert_eq!(
+        requests_for(&w, NEWT_LATEST),
+        manifest_hits + usize::from(during_download)
+    );
+    assert_eq!(w.download_hits(), usize::from(during_download));
+    assert_eq!(w.fake.current().unwrap().version, Some(ver("1.2.4")));
+    assert!(w.fake.installed_versions().is_empty());
+
+    w.send(Command::RetryUpdates);
+    let started = queue_event(&w, |queue| queue.active).await;
+    assert_eq!(
+        statuses(&started),
+        [Status::AlreadyCurrent, Status::Waiting]
+    );
+    let retried = queue_event(&w, |queue| !queue.active).await;
+    assert_eq!(
+        statuses(&retried),
+        [Status::AlreadyCurrent, Status::Updated]
+    );
+    assert_eq!(retried.items[1].update, failed.items[1].update);
+    assert_eq!(
+        requests_for(&w, NEWT_LATEST),
+        manifest_hits + usize::from(during_download)
+    );
+    assert_eq!(w.fake.installed_versions(), [ver("1.2.3")]);
+
+    w.send(Command::RetryUpdates);
+    expect_queue_rejection(&w, OpErrorKind::NotAvailable).await;
+}
+
+#[tokio::test]
+async fn a_lower_or_unknown_installed_version_does_not_resolve_the_queue_item() {
+    let w = World::start(options()).await;
+    let failed = fail_queue_before_individual_recheck(&w).await;
+    let approved = AppUpdate {
+        id: id(NEWT),
+        version: ver("1.2.3"),
+    };
+
+    w.fake.set_installation(Some(nsis_user("1.2.3")));
+    w.send(Command::Update(approved.clone()));
+    let lower = w.until_end(NEWT).await;
+    assert!(matches!(lower.last(), Some(Event::Done { .. })));
+    assert!(lower.iter().all(|ev| !matches!(ev, Event::UpdateQueue(_))));
+
+    w.fake.set_installation(Some(nsis_user_unknown()));
+    w.send(Command::Update(approved));
+    let unknown = w.until_end(NEWT).await;
+    assert!(
+        matches!(unknown.last(), Some(Event::Failed { err, .. }) if err.kind == OpErrorKind::Other)
+    );
+    assert!(unknown
+        .iter()
+        .all(|ev| !matches!(ev, Event::UpdateQueue(_))));
+    assert_eq!(w.download_hits(), 0);
+    assert!(w.fake.installed_versions().is_empty());
+
+    w.send(Command::RetryUpdates);
+    let retried = queue_event(&w, |queue| queue.active).await;
+    assert_eq!(statuses(&retried), [Status::Waiting; 2]);
+    assert_eq!(retried.items[0].update, failed.items[0].update);
+    assert_eq!(retried.items[1].update, failed.items[1].update);
+    queue_event(&w, |queue| !queue.active).await;
+}
+
 #[tokio::test]
 async fn reopening_the_same_data_folder_does_not_resume_a_stopped_queue() {
     let w = World::start(options()).await;

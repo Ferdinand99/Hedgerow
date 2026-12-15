@@ -1093,11 +1093,11 @@ impl Ctx {
                                     ctx.invalidate_offer(&AppUpdate { id, version });
                                     Ok(true)
                                 }
-                                InstallOutcome::Installed(version) => {
+                                InstallOutcome::Installed(version)
+                                | InstallOutcome::Current(version) => {
                                     ctx.resolve_individual_update(&id, &version);
                                     Ok(false)
                                 }
-                                InstallOutcome::Current => Ok(false),
                             }
                         }
                         (Op::Uninstall, Some((guard, _))) => {

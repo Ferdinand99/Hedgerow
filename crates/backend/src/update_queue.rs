@@ -65,7 +65,7 @@ impl UpdateQueue {
             .map(|row| &row.update.id)
     }
 
-    /// Resolves a past result once a standalone install confirms this version or a newer one.
+    /// Resolves a past result when a standalone operation confirms this version or a newer one.
     /// The approved version and all other queue entries are preserved.
     pub fn resolve_individual_update(&mut self, id: &AppId, installed: &Version) -> bool {
         if self.active {
@@ -233,7 +233,7 @@ impl Ctx {
             let queue = &mut busy.queue;
             queue.items[index].status = match result {
                 Ok(InstallOutcome::Installed(_)) => QueueItemStatus::Updated,
-                Ok(InstallOutcome::Current) => QueueItemStatus::AlreadyCurrent,
+                Ok(InstallOutcome::Current(_)) => QueueItemStatus::AlreadyCurrent,
                 Ok(InstallOutcome::OfferChanged) => QueueItemStatus::OfferChanged,
                 Err(err) => {
                     eprintln!("hedgerow: {err}");

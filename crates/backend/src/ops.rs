@@ -51,7 +51,7 @@ const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 
 pub(crate) enum InstallOutcome {
     Installed(Version),
-    Current,
+    Current(Version),
     OfferChanged,
 }
 
@@ -72,7 +72,7 @@ fn queued_position(
         .as_ref()
         .ok_or_else(|| OpError::other("the installed version could not be read"))?;
     if version == approved || version.cmp_precedence(approved).is_gt() {
-        return Ok(Some(InstallOutcome::Current));
+        return Ok(Some(InstallOutcome::Current(version.clone())));
     }
     if version.cmp_precedence(approved).is_eq() {
         return Ok(Some(InstallOutcome::OfferChanged));
@@ -271,7 +271,11 @@ impl Ctx {
         }
         let installed_version = existing.as_ref().and_then(|i| i.version.as_ref());
         let version = match check_offer(&manifest, &app.min_version, installed_version)? {
-            Offer::UpToDate => return Ok(InstallOutcome::Current),
+            Offer::UpToDate => {
+                let installed =
+                    installed_version.expect("an up-to-date offer has an installed version");
+                return Ok(InstallOutcome::Current(installed.clone()));
+            }
             Offer::Available(version) => version,
         };
         let (asset_key, asset) =
