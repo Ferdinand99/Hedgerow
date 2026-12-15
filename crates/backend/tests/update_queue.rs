@@ -1187,3 +1187,43 @@ async fn a_batch_rechecks_known_size_and_target_after_approval() {
         assert!(w.fake.installed_versions().is_empty());
     }
 }
+
+#[tokio::test]
+async fn a_shorter_download_than_its_signed_length_stops_the_batch() {
+    let w = World::start_with_routes(Options::default(), |routes| {
+        let mut signed = catalog(1001);
+        signed["apps"][0]["platforms"]["windows_x86_64"]["download_bytes"] =
+            serde_json::json!(payload().len() + 1);
+        let bytes = bytes_of(&signed);
+        routes.set(
+            CATALOG_SIGNATURE,
+            Reply::Ok(sign_catalog(&bytes, primary()).into_bytes()),
+        );
+        routes.set(CATALOG, Reply::Ok(bytes));
+    })
+    .await;
+    let state = w.ready().await;
+    let approved = [NEWT, PARTRIDGE]
+        .into_iter()
+        .map(|id| {
+            let card = state
+                .apps
+                .iter()
+                .find(|app| app.entry.id.as_str() == id)
+                .unwrap();
+            hedgerow_backend::InstallApproval::from_entry(&card.entry, state.target.unwrap())
+                .unwrap()
+        })
+        .collect();
+    w.send(Command::StartInstalls(approved));
+    let queue = queue_event(&w, |queue| queue.new_installs && !queue.active).await;
+    assert_eq!(
+        statuses(&queue),
+        [
+            Status::Failed(OpErrorKind::SignatureInvalid),
+            Status::Stopped
+        ]
+    );
+    assert!(w.fake.installed_versions().is_empty());
+    assert_eq!(w.download_hits(), 1);
+}

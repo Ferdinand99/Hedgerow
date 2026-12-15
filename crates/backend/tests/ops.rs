@@ -2087,12 +2087,40 @@ async fn recovery_command_uses_the_installed_release_even_when_the_catalog_is_ex
     .await;
     w.ready().await;
     w.set_clock("2027-02-01T00:00:00Z");
+    let requests_before = w.server.requests().len();
     w.send(Command::RecoverWindowsRepair(id(NN)));
     let events = w.until_end(NN).await;
+    assert_eq!(w.server.requests().len(), requests_before);
     assert!(
         matches!(events.last(), Some(Event::Done { id: app }) if *app == id(NN)),
         "{events:?}"
     );
     assert_eq!(*w.fake.0.repairs_recovered.lock().unwrap(), [ver("1.2.2")]);
     assert!(w.fake.installed_versions().is_empty());
+}
+
+#[tokio::test]
+async fn a_same_version_signature_naming_another_repair_asset_is_refused_before_download() {
+    let w = World::start(Options {
+        installed: Some(nsis_user("1.2.3")),
+        ..Options::default()
+    })
+    .await;
+    w.ready().await;
+    let path = "/github.com/Ferdinand99/Nimble-Newt/releases/download/v1.2.3/hedgerow-repair-windows-x64-v1.hrp";
+    let fixture = b"synthetic signed repair";
+    let signature = sign_app_file(fixture, app_key(), "wrong.hrp", "1.2.3");
+    w.routes
+        .set(&format!("{path}.sig"), Reply::Ok(signature.into_bytes()));
+    w.routes.set(path, Reply::Ok(fixture.to_vec()));
+    w.send(Command::Repair(hedgerow_backend::AppUpdate {
+        id: id(NN),
+        version: ver("1.2.3"),
+    }));
+    w.expect_error(NN, OpErrorKind::SignatureInvalid).await;
+    assert!(w
+        .server
+        .requests()
+        .iter()
+        .all(|request| request.path != path));
 }
