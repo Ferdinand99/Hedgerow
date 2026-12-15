@@ -109,6 +109,14 @@ impl Theme {
         color(model::focus_ring(p, on_brand_fill))
     }
 
+    /// Warning text on the Updates page and its queue card.
+    pub fn updates_warning_text(&self) -> Rgba {
+        match self.mode {
+            Mode::Light => rgba(0x805400ff),
+            Mode::Dark => self.warn,
+        }
+    }
+
     /// The outline of a button: a little stronger than the lines between things.
     pub fn line_strong(&self) -> Rgba {
         match self.mode {
@@ -181,6 +189,26 @@ mod tests {
         assert_eq!(Theme::new(Mode::Dark).bg, rgba(DARK.bg.0));
         assert_eq!(Theme::new(Mode::Dark).brand, rgba(DARK.brand.0));
         assert_ne!(Theme::new(Mode::Light).text, Theme::new(Mode::Dark).text);
+    }
+
+    #[test]
+    fn updates_warning_text_meets_contrast_on_the_page_and_queue_card() {
+        let packed = |color: Rgba| {
+            model::Rgba(u32::from_be_bytes(
+                [color.r, color.g, color.b, color.a].map(|channel| (channel * 255.0).round() as u8),
+            ))
+        };
+        for mode in [Mode::Light, Mode::Dark] {
+            let theme = Theme::new(mode);
+            let foreground = packed(theme.updates_warning_text());
+            assert_eq!(foreground.a(), 255);
+            for (surface, background) in [("page", theme.bg), ("queue card", theme.card)] {
+                let ratio = model::contrast(foreground, packed(background));
+                assert!(ratio >= 4.5, "{mode:?} {surface}: contrast is {ratio:.2}:1");
+            }
+        }
+        let dark = Theme::new(Mode::Dark);
+        assert_eq!(dark.updates_warning_text(), dark.warn);
     }
 
     #[test]

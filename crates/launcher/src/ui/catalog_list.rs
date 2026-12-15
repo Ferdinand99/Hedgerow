@@ -659,7 +659,7 @@ impl RootView {
                                 .when(status == UpdatesStatus::Incomplete, |message| {
                                     message
                                         .debug_selector(|| "updates-incomplete".into())
-                                        .text_color(self.theme.warn)
+                                        .text_color(self.theme.updates_warning_text())
                                 })
                                 .child(text)
                                 .into_any_element()

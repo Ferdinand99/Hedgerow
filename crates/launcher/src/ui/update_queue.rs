@@ -39,7 +39,7 @@ impl RootView {
                 .child(
                     div()
                         .text_color(if row.failed {
-                            theme.warn
+                            theme.updates_warning_text()
                         } else {
                             theme.text_secondary
                         })
