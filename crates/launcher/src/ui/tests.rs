@@ -1188,12 +1188,12 @@ fn unreadable_local_stores_stay_untouched_and_show_separate_settings_rows(cx: &m
     h.root(|root, cx| root.go(Page::Settings, cx));
     h.draw();
     for selector in [
-        "preferences.title",
-        "favorites.title",
-        "history.title",
-        "notifications.title",
+        "storage-preferences.title",
+        "storage-favorites.title",
+        "storage-history.title",
+        "storage-notifications.title",
     ] {
-        assert!(h.cx.debug_bounds(&format!("storage-{selector}")).is_some());
+        assert!(h.cx.debug_bounds(selector).is_some());
     }
     assert_eq!(
         std::fs::read(path.join("launcher-preferences.json")).unwrap(),
@@ -1249,7 +1249,7 @@ fn update_failure_history_writes_versions_without_raw_error_details(cx: &mut Tes
     h.push(Event::State(state()));
     let outcome = || Event::Failed {
         id: Some(app.clone()),
-        err: OpError::new(OpErrorKind::Other, "fixture-private-detail"),
+        err: OpError::new(OpErrorKind::PermissionDenied, "fixture-private-detail"),
     };
     h.root(|root, cx| root.on_primary(&app, cx));
     assert_eq!(
@@ -1269,6 +1269,7 @@ fn update_failure_history_writes_versions_without_raw_error_details(cx: &mut Tes
         from: Some("0.3.0".into()),
         to: "0.4.0".into(),
         outcome: crate::history::Outcome::Failed,
+        reason: Some(crate::history::FailureReason::Permission),
         at: fixture_now().to_string(),
     };
     assert_eq!(
@@ -1288,6 +1289,70 @@ fn update_failure_history_writes_versions_without_raw_error_details(cx: &mut Tes
         assert!(crate::history::entries(cx).unwrap().is_empty());
     });
     assert!(!other.path().join("update-history.json").exists());
+}
+
+#[gpui::test]
+fn queued_history_retains_a_typed_failure_and_distinct_retry_results(cx: &mut TestAppContext) {
+    use crate::history::{Entry, FailureReason, Outcome};
+    let mut h = Harness::new(cx, Locale::En);
+    let profile = tempfile::tempdir().unwrap();
+    h.cx.update(|_, cx| crate::history::setup(profile.path(), cx));
+    h.push(Event::State(state()));
+    let app = id("patient-partridge");
+    let queue = |first, second| {
+        Event::UpdateQueue(UpdateQueue {
+            items: vec![
+                QueueItem {
+                    update: AppUpdate {
+                        id: app.clone(),
+                        version: ver("0.4.0"),
+                    },
+                    status: first,
+                },
+                QueueItem {
+                    update: AppUpdate {
+                        id: id("nimble-newt"),
+                        version: ver("0.5.0"),
+                    },
+                    status: second,
+                },
+            ],
+            ..UpdateQueue::default()
+        })
+    };
+    use QueueItemStatus as Status;
+    h.push(queue(Status::Running, Status::Waiting));
+    h.push(queue(
+        Status::Failed(OpErrorKind::DiskFull),
+        Status::Stopped,
+    ));
+    h.push(queue(
+        Status::Failed(OpErrorKind::DiskFull),
+        Status::Stopped,
+    ));
+    h.push(queue(Status::Running, Status::Waiting));
+    h.push(queue(Status::Updated, Status::Running));
+    h.push(queue(Status::Updated, Status::OfferChanged));
+    let raw = std::fs::read(profile.path().join("update-history.json")).unwrap();
+    let entries: Vec<Entry> = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .map(|row| (row.outcome, row.reason))
+            .collect::<Vec<_>>(),
+        [
+            (Outcome::Changed, None),
+            (Outcome::Updated, None),
+            (Outcome::Stopped, None),
+            (Outcome::Failed, Some(FailureReason::DiskSpace)),
+        ]
+    );
+    for locale in [Locale::En, Locale::Nb] {
+        assert_ne!(
+            hedgerow_ui_model::t(locale, FailureReason::DiskSpace.label()),
+            FailureReason::DiskSpace.label()
+        );
+    }
 }
 
 #[gpui::test]

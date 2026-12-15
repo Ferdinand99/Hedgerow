@@ -412,12 +412,12 @@ impl LauncherModel {
                 } else {
                     crate::history::Outcome::Current
                 };
-                self.record_individual_result(&id, outcome, cx);
+                self.record_individual_result(&id, outcome, None, cx);
                 self.finish(&id);
                 self.restart_if_free();
             }
             Event::AppOfferChanged(id) => {
-                self.record_individual_result(&id, crate::history::Outcome::Changed, cx);
+                self.record_individual_result(&id, crate::history::Outcome::Changed, None, cx);
                 self.finish(&id);
                 self.push_toast(t(self.locale, "queue.offer_changed").into(), cx);
                 self.restart_if_free();
@@ -583,11 +583,17 @@ impl LauncherModel {
         }
     }
 
-    fn record_individual_result(&self, id: &AppId, outcome: crate::history::Outcome, cx: &mut App) {
+    fn record_individual_result(
+        &self,
+        id: &AppId,
+        outcome: crate::history::Outcome,
+        reason: Option<crate::history::FailureReason>,
+        cx: &mut App,
+    ) {
         let Some(Command::Update(update)) = self.last_command.get(id) else {
             return;
         };
-        self.record_result(update, outcome, cx);
+        self.record_result(update, outcome, reason, cx);
     }
 
     fn record_queue_results(&self, queue: &UpdateQueue, cx: &mut App) {
@@ -599,15 +605,17 @@ impl LauncherModel {
                 .items
                 .iter()
                 .find(|item| item.update == row.update);
-            let result = match (previous.map(|row| row.status), row.status) {
-                (Some(Status::Running), Status::Updated) => Outcome::Updated,
-                (Some(Status::Running), Status::AlreadyCurrent) => Outcome::Current,
-                (Some(Status::Running), Status::OfferChanged) => Outcome::Changed,
-                (Some(Status::Running), Status::Failed(_)) => Outcome::Failed,
-                (Some(Status::Waiting), Status::Stopped) => Outcome::Stopped,
+            let (result, reason) = match (previous.map(|row| row.status), row.status) {
+                (Some(Status::Running), Status::Updated) => (Outcome::Updated, None),
+                (Some(Status::Running), Status::AlreadyCurrent) => (Outcome::Current, None),
+                (Some(Status::Running), Status::OfferChanged) => (Outcome::Changed, None),
+                (Some(Status::Running), Status::Failed(kind)) => {
+                    (Outcome::Failed, Some(kind.into()))
+                }
+                (Some(Status::Waiting), Status::Stopped) => (Outcome::Stopped, None),
                 _ => continue,
             };
-            self.record_result(&row.update, result, cx);
+            self.record_result(&row.update, result, reason, cx);
         }
     }
 
@@ -615,6 +623,7 @@ impl LauncherModel {
         &self,
         update: &hedgerow_backend::AppUpdate,
         outcome: crate::history::Outcome,
+        reason: Option<crate::history::FailureReason>,
         cx: &mut App,
     ) {
         let id = &update.id;
@@ -640,6 +649,7 @@ impl LauncherModel {
                 from,
                 to,
                 outcome,
+                reason,
                 at: (self.clock)().to_string(),
             },
             cx,
@@ -666,16 +676,17 @@ impl LauncherModel {
             } else {
                 crate::history::Outcome::Failed
             };
-            self.record_individual_result(id, outcome, cx);
+            let reason = (outcome == crate::history::Outcome::Failed).then(|| err.kind.into());
+            self.record_individual_result(id, outcome, reason, cx);
             self.install_releases.remove(id);
             self.requested_updates.remove(id);
             self.progress.remove(id);
             self.uninstalling.remove(id);
             self.tracks.remove(id);
         }
+        let retry = id.as_ref().and_then(|id| self.last_command.remove(id));
         match (err.kind, id) {
             (OpErrorKind::AppRunning, Some(id)) => {
-                let retry = self.last_command.remove(&id);
                 let name = name.unwrap_or_else(|| id.to_string());
                 self.sheet = Some(Sheet::CloseApp { id, name, retry });
             }
@@ -683,10 +694,7 @@ impl LauncherModel {
             (OpErrorKind::Cancelled, _) => {}
             // The banner says that the catalog could not be fetched.
             (OpErrorKind::Offline, None) => {}
-            (_, id) => {
-                if let Some(id) = &id {
-                    self.last_command.remove(id);
-                }
+            _ => {
                 let text = message_for(&err, name.as_deref(), self.locale);
                 self.push_toast(text, cx);
             }

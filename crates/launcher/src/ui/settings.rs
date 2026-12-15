@@ -395,9 +395,17 @@ impl RootView {
                                     .to_string()
                             },
                         );
+                        let reason = if entry.outcome == crate::history::Outcome::Failed {
+                            let reason = entry
+                                .reason
+                                .unwrap_or(crate::history::FailureReason::Unknown);
+                            format!(" · {}", t(locale, reason.label()))
+                        } else {
+                            String::new()
+                        };
                         row_labelled(
                             t(locale, entry.outcome.label()),
-                            format!("{name} · {from} → {} · {time}", entry.to),
+                            format!("{name} · {from} → {} · {time}{reason}", entry.to),
                             false,
                             &th,
                         )

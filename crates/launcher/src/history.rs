@@ -5,7 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use gpui::{App, Global};
-use hedgerow_backend::{read_limited, write_atomic, AppId};
+use hedgerow_backend::{read_limited, write_atomic, AppId, OpErrorKind};
 use serde::{Deserialize, Serialize};
 
 use crate::local_storage::{self, Problem, Store};
@@ -35,12 +35,67 @@ impl Outcome {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureReason {
+    AppRunning,
+    Network,
+    DiskSpace,
+    Permission,
+    Verification,
+    Unavailable,
+    Busy,
+    #[serde(other)]
+    Unknown,
+}
+
+impl From<OpErrorKind> for FailureReason {
+    fn from(kind: OpErrorKind) -> Self {
+        use OpErrorKind as Kind;
+        match kind {
+            Kind::AppRunning => Self::AppRunning,
+            Kind::Offline | Kind::RateLimited => Self::Network,
+            Kind::DiskFull => Self::DiskSpace,
+            Kind::PermissionDenied | Kind::NotWritable => Self::Permission,
+            Kind::CatalogInvalid
+            | Kind::CatalogOutdated
+            | Kind::SignatureInvalid
+            | Kind::VersionRejected
+            | Kind::HostNotAllowed => Self::Verification,
+            Kind::NotAvailable
+            | Kind::ManagedElsewhere
+            | Kind::LauncherTooOld
+            | Kind::LicenseRequired
+            | Kind::NameTaken => Self::Unavailable,
+            Kind::Busy => Self::Busy,
+            Kind::Cancelled | Kind::Other => Self::Unknown,
+        }
+    }
+}
+
+impl FailureReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AppRunning => "history.reason.app_running",
+            Self::Network => "history.reason.network",
+            Self::DiskSpace => "history.reason.disk_space",
+            Self::Permission => "history.reason.permission",
+            Self::Verification => "history.reason.verification",
+            Self::Unavailable => "history.reason.unavailable",
+            Self::Busy => "history.reason.busy",
+            Self::Unknown => "history.reason.unknown",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Entry {
     pub app: AppId,
     pub from: Option<String>,
     pub to: String,
     pub outcome: Outcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<FailureReason>,
     pub at: String,
 }
 
@@ -108,6 +163,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn history_reads_older_entries_and_unrecognized_categories() {
+        let row = br#"{"app":"newt","from":"1.0.0","to":"2.0.0","outcome":"failed","at":"2026-01-01T00:00:00Z"}"#;
+        assert_eq!(serde_json::from_slice::<Entry>(row).unwrap().reason, None);
+        let mut row: serde_json::Value = serde_json::from_slice(row).unwrap();
+        row["reason"] = "new_category".into();
+        assert_eq!(
+            serde_json::from_value::<Entry>(row).unwrap().reason,
+            Some(FailureReason::Unknown)
+        );
+    }
+
+    #[test]
     fn only_the_latest_results_survive_reopening_and_failed_writes_leave_them_intact() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("update-history.json");
@@ -117,6 +184,7 @@ mod tests {
             from: Some("1.2.2".into()),
             to: "1.2.3".into(),
             outcome: Outcome::Updated,
+            reason: None,
             at: "2026-01-01T00:00:00Z".into(),
         };
         for index in 0..=LIMIT {
