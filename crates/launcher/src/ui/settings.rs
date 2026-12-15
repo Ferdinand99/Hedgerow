@@ -1,13 +1,91 @@
 //! Preferences, launcher version and catalog status.
 
-use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, IntoElement, Role};
-use hedgerow_backend::CatalogSource;
+use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, IntoElement, Role, Window};
+use hedgerow_backend::{CatalogInterval, CatalogSource, Command};
 use hedgerow_ui_model::{format, settings_status, sidebar_status, t};
+
+use crate::preferences::{self, Appearance, Language, Preferences};
 
 use super::components::{button, ButtonKind};
 use super::root::RootView;
 
 impl RootView {
+    fn change_preferences(
+        &mut self,
+        update: impl FnOnce(&mut Preferences),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match preferences::change(cx, update) {
+            Ok((preferences, locale)) => {
+                self.locale = locale;
+                self.theme = preferences::theme(window.appearance(), cx);
+                self.model.update(cx, |model, cx| {
+                    model.locale = locale;
+                    cx.notify();
+                });
+                #[cfg(target_os = "macos")]
+                cx.set_menus(crate::actions::app_menus(
+                    locale,
+                    !self.model.read(cx).self_update.is_busy(),
+                ));
+                crate::background::set_locale(locale, cx);
+                self.send(Command::SetCatalogInterval(preferences.interval), cx);
+            }
+            Err(error) => {
+                eprintln!("hedgerow: {error}");
+                self.model.update(cx, |model, cx| {
+                    model.push_toast(t(self.locale, "preferences.error").into(), cx);
+                });
+            }
+        }
+    }
+
+    fn preference_row<T: Copy + PartialEq + 'static>(
+        &self,
+        label: &'static str,
+        selected: T,
+        choices: impl IntoIterator<Item = (T, &'static str)>,
+        apply: impl Fn(&mut Preferences, T) + Copy + 'static,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        div()
+            .py(px(10.0))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(t(self.locale, label))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .children(choices.into_iter().map(|(choice, key)| {
+                        button(
+                            key,
+                            t(self.locale, key),
+                            if choice == selected {
+                                ButtonKind::Primary
+                            } else {
+                                ButtonKind::Plain
+                            },
+                            choice != selected,
+                            32.0,
+                            &self.theme,
+                        )
+                        .when(choice != selected, |button| {
+                            button.on_click(cx.listener(move |root, _, window, cx| {
+                                root.change_preferences(
+                                    |preferences| apply(preferences, choice),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                        })
+                    })),
+            )
+    }
+
     pub(crate) fn render_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let th = self.theme;
         let locale = self.locale;
@@ -130,6 +208,67 @@ impl RootView {
                     &th,
                 )],
             ))
+            .when_some(preferences::current(cx), |page, preferences| {
+                page.child(section(
+                    t(locale, "preferences.title"),
+                    vec![
+                        self.preference_row(
+                            "preferences.language",
+                            preferences.language,
+                            [
+                                (Language::System, "preferences.language_system"),
+                                (Language::English, "preferences.english"),
+                                (Language::Norwegian, "preferences.norwegian"),
+                            ],
+                            |prefs, next| prefs.language = next,
+                            cx,
+                        ),
+                        self.preference_row(
+                            "preferences.appearance",
+                            preferences.appearance,
+                            [
+                                (Appearance::System, "preferences.appearance_system"),
+                                (Appearance::Light, "preferences.light"),
+                                (Appearance::Dark, "preferences.dark"),
+                            ],
+                            |prefs, next| prefs.appearance = next,
+                            cx,
+                        ),
+                        self.preference_row(
+                            "preferences.interval",
+                            preferences.interval,
+                            [
+                                (CatalogInterval::Off, "preferences.interval_off"),
+                                (CatalogInterval::Hourly, "preferences.hourly"),
+                                (CatalogInterval::SixHours, "preferences.six_hours"),
+                                (CatalogInterval::Daily, "preferences.daily"),
+                            ],
+                            |prefs, next| prefs.interval = next,
+                            cx,
+                        ),
+                        self.preference_row(
+                            "preferences.login",
+                            preferences.login,
+                            [
+                                (false, "preferences.login_off"),
+                                (true, "preferences.login_on"),
+                            ],
+                            |prefs, next| prefs.login = next,
+                            cx,
+                        ),
+                        self.preference_row(
+                            "preferences.minimized",
+                            preferences.start_minimized,
+                            [
+                                (false, "preferences.minimized_off"),
+                                (true, "preferences.minimized_on"),
+                            ],
+                            |prefs, next| prefs.start_minimized = next,
+                            cx,
+                        ),
+                    ],
+                ))
+            })
             .child(section(t(locale, "settings.catalog"), catalog_rows))
             .when_some(
                 crate::background::status(cx),

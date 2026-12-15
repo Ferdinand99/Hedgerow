@@ -136,7 +136,7 @@ impl RootView {
     ) -> Self {
         // The theme follows the system's light or dark appearance, also while the program runs.
         let appearance = cx.observe_window_appearance(window, |this, window, cx| {
-            this.theme = Theme::resolve(window.appearance());
+            this.theme = crate::preferences::theme(window.appearance(), cx);
             cx.notify();
         });
         let observed = cx.observe(&model, |this, model, cx| {
@@ -187,7 +187,7 @@ impl RootView {
         let news_focus = cx.focus_handle();
         let view = RootView {
             locale,
-            theme: Theme::resolve(window.appearance()),
+            theme: crate::preferences::theme(window.appearance(), cx),
             model,
             commands,
             restart: None,
@@ -385,6 +385,9 @@ impl RootView {
         match restart() {
             Ok(handle) => {
                 self.commands = handle.commands;
+                if let Some(preferences) = crate::preferences::current(cx) {
+                    self.send(Command::SetCatalogInterval(preferences.interval), cx);
+                }
                 self.model.update(cx, |model, cx| {
                     model.startup_error = None;
                     model.refreshing = true;

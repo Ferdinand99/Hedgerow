@@ -36,10 +36,8 @@ use crate::self_update::{SelfUpdate, SelfWork};
 use crate::state::{
     build_state, has_target, CatalogSource, Inputs, LauncherState, UpdateCheckStatus,
 };
-use crate::{AppUpdate, Command, Event, UpdateQueue, HEDGEROW_ILLUSTRATION_URL};
+use crate::{AppUpdate, CatalogInterval, Command, Event, UpdateQueue, HEDGEROW_ILLUSTRATION_URL};
 
-/// How often the catalog is fetched again while the program runs.
-const REFRESH_EVERY: Duration = Duration::from_secs(6 * 3600);
 /// A cached catalog can expire between checks while the window is idle.
 const CHECK_FRESHNESS_EVERY: Duration = Duration::from_secs(30);
 /// How many requests for `latest.json` or for pictures are in flight at once.
@@ -1029,6 +1027,9 @@ impl Ctx {
             Command::Refresh => {
                 tokio::spawn(async move { ctx.refresh().await });
             }
+            Command::SetCatalogInterval(_) => {
+                unreachable!("cadence is handled by the backend loop")
+            }
             Command::Install(id) => Self::run_op(ctx, id, Op::Install(None)),
             Command::Update(update) => {
                 Self::run_op(ctx, update.id, Op::Install(Some(update.version)))
@@ -1152,14 +1153,20 @@ enum Op {
     OpenHomepage,
 }
 
+fn catalog_ticker(cadence: CatalogInterval) -> Option<tokio::time::Interval> {
+    let period = cadence.period()?;
+    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    Some(ticker)
+}
+
 /// Runs the backend until the window drops its end of the commands.
 pub(crate) async fn run(deps: AppDeps, commands: Receiver<Command>, events: Sender<Event>) {
     let (image_requests, requests) = watch::channel(());
     let ctx = Arc::new(Ctx::new(deps, events, image_requests));
     ctx.startup().await;
-    let mut ticker =
-        tokio::time::interval_at(tokio::time::Instant::now() + REFRESH_EVERY, REFRESH_EVERY);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut cadence = CatalogInterval::default();
+    let mut ticker = catalog_ticker(cadence);
     let mut freshness_ticker = tokio::time::interval(CHECK_FRESHNESS_EVERY);
     freshness_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_freshness = None;
@@ -1182,10 +1189,21 @@ pub(crate) async fn run(deps: AppDeps, commands: Receiver<Command>, events: Send
     loop {
         tokio::select! {
             command = commands.recv() => match command {
+                Ok(Command::SetCatalogInterval(next)) => {
+                    if next != cadence {
+                        cadence = next;
+                        ticker = catalog_ticker(cadence);
+                    }
+                }
                 Ok(command) => ctx.dispatch(command),
                 Err(_) => break,
             },
-            _ = ticker.tick() => {
+            _ = async {
+                match &mut ticker {
+                    Some(ticker) => { ticker.tick().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
                 let ctx = ctx.clone();
                 tokio::spawn(async move { ctx.refresh().await });
             }
@@ -1208,6 +1226,19 @@ pub(crate) async fn run(deps: AppDeps, commands: Receiver<Command>, events: Send
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn periodic_catalog_checks_default_to_six_hours_and_can_be_disabled() {
+        let now = tokio::time::Instant::now();
+        let mut ticker = catalog_ticker(CatalogInterval::default()).unwrap();
+        assert_eq!(ticker.period(), Duration::from_secs(6 * 3600));
+        assert!(tokio::time::timeout_at(now, ticker.tick()).await.is_err());
+        assert!(catalog_ticker(CatalogInterval::Off).is_none());
+        assert_eq!(
+            catalog_ticker(CatalogInterval::Hourly).unwrap().period(),
+            Duration::from_secs(3600)
+        );
+    }
 
     #[test]
     fn a_scan_timeout_only_marks_apps_without_a_newer_result() {

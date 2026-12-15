@@ -13,6 +13,7 @@ mod background;
 mod demo;
 mod model;
 mod motion;
+mod preferences;
 #[cfg(feature = "smoke")]
 mod smoke;
 mod theme;
@@ -74,8 +75,14 @@ fn main() {
     let app = gpui_platform::application().with_assets(assets::Assets);
     app.on_reopen(background::reopen);
     app.run(move |cx: &mut App| {
+        let mut locale = locale;
         if startup_error.is_none() {
             if let Some(directory) = background_dir {
+                let preferences = preferences::setup(&directory, locale, cx);
+                locale = preferences.locale(locale);
+                let _ = backend
+                    .commands
+                    .try_send(Command::SetCatalogInterval(preferences.interval));
                 background::setup(directory, locale, cx);
             }
         }
@@ -232,7 +239,14 @@ fn start(locale: Locale, backend: BackendHandle, startup_error: Option<OpError>,
     cx.set_menus(actions::app_menus(locale, true));
 
     let BackendHandle { commands, events } = backend;
-    let options = window_options(locale, cx);
+    let mut options = window_options(locale, cx);
+    let login = std::env::args().any(|arg| arg == preferences::LOGIN_ARG);
+    let start_hidden = login
+        && preferences::current(cx)
+            .is_some_and(|preferences| preferences.login && preferences.start_minimized)
+        && background::status_menu_ready(cx);
+    options.focus = !start_hidden;
+    options.show = !start_hidden;
     let opening = cx.open_window(options, move |window, cx| {
         window.on_window_should_close(cx, background::should_close);
         let model = cx.new(|_| {
@@ -254,10 +268,12 @@ fn start(locale: Locale, backend: BackendHandle, startup_error: Option<OpError>,
             root
         })
     });
-    cx.activate(true);
+    if !start_hidden {
+        cx.activate(true);
+    }
 
     cx.spawn(async move |cx| match opening.await {
-        Ok(handle) => after_open(cx, handle).await,
+        Ok(handle) => after_open(cx, handle, start_hidden).await,
         Err(error) => {
             eprintln!("hedgerow: cannot open the window: {error:#}");
             std::process::exit(1);
@@ -269,8 +285,8 @@ fn start(locale: Locale, backend: BackendHandle, startup_error: Option<OpError>,
 /// What is done once the window is there: in demo mode, going to the page asked for; with the
 /// `smoke` feature and HEDGEROW_SMOKE_SCREENSHOT set: drawing the window into the file and
 /// exiting.
-async fn after_open(cx: &mut AsyncApp, handle: WindowHandle<RootView>) {
-    cx.update(|cx| background::attach(handle, cx));
+async fn after_open(cx: &mut AsyncApp, handle: WindowHandle<RootView>, hidden: bool) {
+    cx.update(|cx| background::attach(handle, hidden, cx));
     #[cfg(feature = "demo")]
     if let Some(request) = demo::requested() {
         ui::demo_setup(

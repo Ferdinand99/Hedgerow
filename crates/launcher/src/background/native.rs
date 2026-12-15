@@ -111,6 +111,20 @@ impl Tray {
         }
     }
 
+    pub(super) fn set_locale(&mut self, locale: Locale) {
+        self.locale = locale;
+        for (action, item) in &self.items {
+            match action {
+                MenuAction::Open => item.set_text(t(locale, "background.open")),
+                MenuAction::Check => item.set_text(t(locale, "updates.check_now")),
+                MenuAction::Settings => item.set_text(t(locale, "settings.title")),
+                MenuAction::Quit => item.set_text(t(locale, "background.quit")),
+                MenuAction::Updates => {}
+            }
+        }
+        self.menu_state = None;
+    }
+
     pub(super) fn reachable(&self) -> bool {
         // On Windows the constructor can succeed before Explorer registers the icon.
         // Modifying the tooltip requires an existing registration, even inside the overflow.

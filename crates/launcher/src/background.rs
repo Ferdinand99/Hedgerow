@@ -28,6 +28,7 @@ mod native {
             None
         }
         pub(super) fn update(&mut self, _: usize, _: bool, _: bool) {}
+        pub(super) fn set_locale(&mut self, _: Locale) {}
         pub(super) fn reachable(&self) -> bool {
             self.0
         }
@@ -145,7 +146,7 @@ pub fn setup(directory: PathBuf, locale: Locale, cx: &mut App) {
     });
 }
 
-pub fn attach(handle: WindowHandle<RootView>, cx: &mut App) {
+pub fn attach(handle: WindowHandle<RootView>, hidden: bool, cx: &mut App) {
     let Some(background) = cx.try_global::<Background>() else {
         return;
     };
@@ -153,7 +154,9 @@ pub fn attach(handle: WindowHandle<RootView>, cx: &mut App) {
         return;
     }
     let startup_problem = background.preferred && background.tray.is_none();
-    cx.global_mut::<Background>().window = Some(handle);
+    let background = cx.global_mut::<Background>();
+    background.window = Some(handle);
+    background.hidden = hidden;
     if startup_problem {
         show_status_error(cx);
     }
@@ -187,6 +190,28 @@ pub fn fake_status_menu(
 #[cfg(all(test, not(any(windows, target_os = "macos"))))]
 pub fn is_hidden(cx: &App) -> bool {
     cx.global::<Background>().hidden
+}
+
+pub fn status_menu_ready(cx: &App) -> bool {
+    cx.try_global::<Background>().is_some_and(|background| {
+        can_hide(
+            background.preferred,
+            background
+                .tray
+                .as_ref()
+                .is_some_and(native::Tray::reachable),
+        )
+    })
+}
+
+pub fn set_locale(locale: Locale, cx: &mut App) {
+    if cx.try_global::<Background>().is_some() {
+        let background = cx.global_mut::<Background>();
+        background.locale = locale;
+        if let Some(tray) = &mut background.tray {
+            tray.set_locale(locale);
+        }
+    }
 }
 
 pub fn status(cx: &App) -> Option<(bool, bool)> {

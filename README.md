@@ -44,9 +44,14 @@ open Hedgerow, view available updates, check now, open Settings or quit. Startin
 also opens the existing window. Closing the window keeps any active app update running. Quit is
 available once active installation or restart work has settled.
 
-Background mode uses the launcher's existing periodic catalog check. Installing an update
-requires an explicit choice. If the system status icon cannot be created, closing the window
-quits normally.
+Background mode uses the launcher's existing periodic catalog check. Settings can change the
+interval or turn periodic checks off while keeping **Check now** available. The default is every
+six hours. Installing an update requires an explicit choice.
+
+Settings also offer a system, light or dark appearance and a system, English or Norwegian Bokmål
+language. Starting at sign-in and starting hidden at sign-in are separate options, both off by
+default. Starting hidden requires a working status icon. On macOS, login changes take effect at the
+next sign-in. If the icon cannot be created, closing the window quits normally.
 
 ## Privacy
 

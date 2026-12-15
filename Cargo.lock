@@ -2430,6 +2430,7 @@ dependencies = [
  "png",
  "raw-window-handle",
  "semver",
+ "serde",
  "serde_json",
  "sys-locale",
  "tempfile",
