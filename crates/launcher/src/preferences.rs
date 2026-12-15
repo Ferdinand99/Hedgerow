@@ -14,7 +14,7 @@ use crate::theme::{Mode, Theme};
 mod login;
 pub use login::{ChangeError, Status as LoginStatus};
 
-const FILE: &str = "launcher-preferences.json";
+const FILE: &str = LocalStore::Preferences.file_name();
 const MAX_BYTES: u64 = 16 * 1024;
 pub const LOGIN_ARG: &str = "--login-start";
 

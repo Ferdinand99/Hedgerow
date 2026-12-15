@@ -94,7 +94,7 @@ impl Global for Notifications {}
 
 const MAX_BYTES: u64 = 1024 * 1024;
 // Earlier development builds recorded an attempt before the OS had returned a result.
-const LOG: &str = "accepted-notifications.json";
+const LOG: &str = Store::Notifications.file_name();
 
 fn read_log(path: &Path) -> io::Result<BTreeSet<String>> {
     match read_limited(path, MAX_BYTES) {

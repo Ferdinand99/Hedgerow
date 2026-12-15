@@ -14,6 +14,16 @@ pub enum Store {
 }
 
 impl Store {
+    pub const fn file_name(self) -> &'static str {
+        match self {
+            Self::Preferences => "launcher-preferences.json",
+            Self::Favorites => "favorite-apps.json",
+            Self::History => "update-history.json",
+            #[cfg(any(windows, target_os = "macos", test))]
+            Self::Notifications => "accepted-notifications.json",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Preferences => "preferences.title",

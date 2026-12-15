@@ -3,7 +3,7 @@ use std::{io, path::Path};
 use windows::core::{Error, HRESULT, HSTRING};
 use windows_registry::{Type, Value, CURRENT_USER};
 
-use super::{Registration, Snapshot, Status};
+use super::{windows_approval, Registration, Snapshot, Status};
 use crate::preferences::LOGIN_ARG;
 
 const NAME: &str = "Hedgerow";
@@ -42,14 +42,19 @@ impl Registration for Native {
             });
         }
         let approval = read_value(APPROVAL)?;
-        let status = match approval.as_ref().map(|value| (value.ty(), value.as_ref())) {
-            Some((Type::Bytes, [3 | 7, ..])) => Status::Disabled,
-            Some((Type::Bytes, [2 | 6, ..])) | None => match entry.as_ref() {
+        let disabled = match approval.as_ref() {
+            Some(value) if value.ty() == Type::Bytes => windows_approval(value.as_ref()),
+            Some(_) => None,
+            None => Some(false),
+        };
+        let status = match disabled {
+            Some(true) => Status::Disabled,
+            Some(false) => match entry.as_ref() {
                 Some(entry) if command(entry) == command(&self.expected()?) => Status::On,
                 Some(_) => Status::Moved,
                 None => Status::Off,
             },
-            Some(_) => Status::Unavailable,
+            None => Status::Unavailable,
         };
         Ok(Snapshot { entry, status })
     }

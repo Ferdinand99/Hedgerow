@@ -67,7 +67,7 @@ impl Favorites {
 }
 
 pub fn setup(directory: &Path, cx: &mut App) {
-    match Favorites::load(directory.join("favorite-apps.json")) {
+    match Favorites::load(directory.join(LocalStore::Favorites.file_name())) {
         Ok(store) => {
             local_storage::report(LocalStore::Favorites, None, cx);
             cx.set_global(store);

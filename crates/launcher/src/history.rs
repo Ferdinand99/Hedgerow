@@ -128,7 +128,7 @@ impl History {
 }
 
 pub fn setup(directory: &Path, cx: &mut App) {
-    match History::load(directory.join("update-history.json")) {
+    match History::load(directory.join(Store::History.file_name())) {
         Ok(store) => {
             local_storage::report(Store::History, None, cx);
             cx.set_global(store);

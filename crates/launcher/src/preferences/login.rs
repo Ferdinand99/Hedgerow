@@ -62,6 +62,16 @@ mod native {
     }
 }
 
+#[cfg(any(windows, test))]
+fn windows_approval(raw: &[u8]) -> Option<bool> {
+    let (flags, _) = <&[u8; 12]>::try_from(raw).ok()?.split_at(4);
+    match flags {
+        [2 | 6, 0, 0, 0] => Some(false),
+        [3 | 7, 0, 0, 0] => Some(true),
+        _ => None,
+    }
+}
+
 pub(super) fn current() -> Status {
     native::Native
         .read()
@@ -109,9 +119,7 @@ fn save_with<R: Registration>(
         (true, Status::Off | Status::Moved) => Some(Some(
             registration.expected().map_err(ChangeError::Registration)?,
         )),
-        (false, Status::On | Status::Moved | Status::Disabled) if previous.entry.is_some() => {
-            Some(None)
-        }
+        (false, Status::On | Status::Moved) if previous.entry.is_some() => Some(None),
         (false, Status::Unavailable)
         | (true, Status::Disabled | Status::Conflict | Status::Unavailable) => {
             return Err(ChangeError::Registration(io::Error::other(
@@ -236,6 +244,18 @@ mod tests {
     }
 
     #[test]
+    fn unfamiliar_windows_startup_policy_does_not_count_as_enabled() {
+        let mut policy = [0; 12];
+        policy[0] = 2;
+        assert_eq!(windows_approval(&policy), Some(false));
+        assert_eq!(windows_approval(&policy[..1]), None);
+        policy[0] = 3;
+        assert_eq!(windows_approval(&policy), Some(true));
+        policy[1] = 1;
+        assert_eq!(windows_approval(&policy), None);
+    }
+
+    #[test]
     fn login_preserves_foreign_and_os_disabled_items_and_reports_failed_rollback() {
         for (entry, disabled) in [("foreign data", false), ("exact current entry", true)] {
             let mut fake = Fake {
@@ -250,6 +270,15 @@ mod tests {
             assert!(fake.writes.is_empty());
             assert_eq!(fake.entry.as_deref(), Some(entry));
         }
+        let mut disabled = Fake {
+            entry: Some("exact current entry".into()),
+            disabled: true,
+            ..Fake::default()
+        };
+        save_with(&mut disabled, false, || Ok(())).unwrap();
+        assert_eq!(disabled.read().unwrap().status, Status::Disabled);
+        assert!(disabled.writes.is_empty());
+
         let mut fake = Fake {
             reject_second_write: true,
             ..Fake::default()

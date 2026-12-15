@@ -140,7 +140,8 @@ impl RootView {
                     .children(choices.map(|(on, key)| {
                         let matches_os = matches!(
                             (on, status),
-                            (true, LoginStatus::On) | (false, LoginStatus::Off)
+                            (true, LoginStatus::On)
+                                | (false, LoginStatus::Off | LoginStatus::Disabled)
                         );
                         let enabled = !(saved == on && matches_os)
                             && status != LoginStatus::Unavailable
