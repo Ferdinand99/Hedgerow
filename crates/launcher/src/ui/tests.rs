@@ -1026,7 +1026,7 @@ fn assert_acknowledgement_failure(cx: &mut TestAppContext, permanent: bool) {
         assert_eq!(cx.active_window(), Some(launcher));
     });
 
-    let (_, other) = cx.add_window_view(|_, cx| cx.new(|_| gpui::EmptyView));
+    let (_, other) = cx.add_window_view(|_, _| gpui::EmptyView);
     let other_window = other.update(|window, _| {
         window.activate_window();
         window.window_handle()
@@ -1049,6 +1049,119 @@ fn assert_acknowledgement_failure(cx: &mut TestAppContext, permanent: bool) {
     h.cx.update(|_, cx| {
         assert_eq!(background::reopen_counts(cx), (2, 2, acknowledgements + 1));
         assert_eq!(cx.active_window(), Some(launcher));
+    });
+    assert!(h.sent().is_empty());
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn status_menu_retries_the_same_destination_and_restores_focus(cx: &mut TestAppContext) {
+    use crate::background;
+    let mut h = Harness::new(cx, Locale::En);
+    let profile = tempfile::tempdir().unwrap();
+    h.push(Event::State(state()));
+    h.cx.update(|window, cx| {
+        let launcher = window.window_handle().downcast::<RootView>().unwrap();
+        background::fake_status_menu(launcher, profile.path().to_owned(), true, cx);
+    });
+    for destination in [None, Some(Page::Settings), Some(Page::Updates)] {
+        h.root(|root, cx| root.go(Page::AllApps, cx));
+        h.draw();
+        h.cx.dispatch_action(actions::FocusSearch);
+        h.draw();
+        h.cx.update(|window, cx| assert!(!background::should_close(window, cx)));
+        h.cx.run_until_parked();
+        h.cx.deactivate_window();
+        let (shows, activations, _) = h.cx.update(|_, cx| {
+            background::fail_visibility_changes(1, cx);
+            background::queue_test_open(destination.clone(), cx);
+            cx.defer(background::observe_background_after_probe);
+            background::reopen_counts(cx)
+        });
+        h.cx.run_until_parked();
+        assert!(h.root(|root, _| root.page == Page::AllApps));
+        h.cx.update(|_, cx| {
+            assert!(background::is_hidden(cx));
+            assert_eq!(background::reopen_counts(cx), (shows + 1, activations, 0));
+            cx.defer(background::observe_background_after_probe);
+        });
+        h.cx.run_until_parked();
+        h.draw();
+        let plain = destination.is_none();
+        assert!(h.root(|root, _| root.page == destination.unwrap_or(Page::AllApps)));
+        h.cx.update(|window, cx| {
+            let root = h.root.read(cx);
+            let focus = if plain {
+                &root.search_focus
+            } else {
+                &root.focus
+            };
+            assert!(focus.is_focused(window));
+            assert!(!background::is_hidden(cx));
+            assert_eq!(
+                background::reopen_counts(cx),
+                (shows + 2, activations + 1, 0)
+            );
+            cx.defer(background::observe_background_after_probe);
+        });
+        h.cx.run_until_parked();
+        h.cx.update(|_, cx| {
+            assert_eq!(
+                background::reopen_counts(cx),
+                (shows + 2, activations + 1, 0)
+            )
+        });
+    }
+    assert!(h.sent().is_empty());
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn a_permanent_menu_show_failure_warns_once_and_allows_a_new_choice(cx: &mut TestAppContext) {
+    use crate::background;
+    let mut h = Harness::new(cx, Locale::En);
+    let profile = tempfile::tempdir().unwrap();
+    h.cx.update(|window, cx| {
+        let launcher = window.window_handle().downcast::<RootView>().unwrap();
+        background::fake_status_menu(launcher, profile.path().to_owned(), true, cx);
+        assert!(!background::should_close(window, cx));
+    });
+    h.cx.run_until_parked();
+    let poll = |h: &mut Harness| {
+        h.cx.update(|_, cx| cx.defer(background::observe_background_after_probe));
+        h.cx.run_until_parked();
+    };
+    h.cx.update(|_, cx| {
+        background::fail_visibility_changes(2, cx);
+        background::queue_test_open(Some(Page::Settings), cx);
+    });
+    poll(&mut h);
+    assert!(!cx.has_pending_prompt());
+    poll(&mut h);
+    for _ in 0..3 {
+        poll(&mut h);
+    }
+    assert_eq!(
+        cx.pending_prompt().unwrap().0,
+        hedgerow_ui_model::t(Locale::En, "background.show_failed"),
+    );
+    h.cx.update(|_, cx| {
+        assert!(background::is_hidden(cx));
+        assert_eq!(background::reopen_counts(cx), (2, 0, 0));
+    });
+    assert!(h.root(|root, _| root.page == Page::Home));
+    cx.simulate_prompt_answer(hedgerow_ui_model::t(Locale::En, "common.close"));
+    h.cx.run_until_parked();
+    assert!(!cx.has_pending_prompt());
+
+    h.cx.update(|_, cx| background::queue_test_open(Some(Page::Updates), cx));
+    poll(&mut h);
+    h.draw();
+    assert!(h.root(|root, _| root.page == Page::Updates));
+    h.cx.update(|window, cx| {
+        assert!(!background::is_hidden(cx));
+        assert!(h.root.read(cx).focus.is_focused(window));
+        assert_eq!(background::reopen_counts(cx), (3, 1, 0));
     });
     assert!(h.sent().is_empty());
 }

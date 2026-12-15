@@ -5,9 +5,12 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use gpui::{App, Global, Window, WindowHandle};
+use gpui::{
+    px, size, App, AppContext as _, Bounds, Global, Task, TitlebarOptions, Window, WindowBounds,
+    WindowHandle, WindowOptions,
+};
 use hedgerow_backend::AppId;
-use hedgerow_ui_model::{Locale, UpdatesStatus};
+use hedgerow_ui_model::{t, Locale, UpdatesStatus};
 
 use crate::ui::root::{Page, RootView};
 
@@ -60,6 +63,10 @@ const POLL: Duration = Duration::from_millis(250);
 const PROBE_INTERVAL: Duration = Duration::from_secs(10);
 const PREFERENCE: &str = "background-mode";
 
+struct ShowRetry {
+    page: Option<Page>,
+}
+
 struct Background {
     directory: PathBuf,
     preferred: bool,
@@ -69,6 +76,8 @@ struct Background {
     probe_at: Instant,
     locale: Locale,
     reopen: reopen::Requests,
+    show_retry: Option<ShowRetry>,
+    warning_open: bool,
 }
 
 impl Global for Background {}
@@ -137,6 +146,8 @@ pub fn setup(directory: PathBuf, locale: Locale, cx: &mut App) {
         window: None,
         probe_at: Instant::now(),
         reopen: reopen::Requests::default(),
+        show_retry: None,
+        warning_open: false,
     });
 }
 
@@ -179,6 +190,8 @@ pub fn fake_status_menu(
         probe_at: Instant::now(),
         locale: Locale::En,
         reopen: reopen::Requests::default(),
+        show_retry: None,
+        warning_open: false,
     });
 }
 
@@ -299,6 +312,7 @@ struct TestFaults {
     shows: usize,
     activations: usize,
     acknowledgements: usize,
+    menu_action: Option<MenuAction>,
 }
 
 #[cfg(all(test, not(any(windows, target_os = "macos"))))]
@@ -323,6 +337,16 @@ pub fn fail_acknowledgements(count: usize, cx: &mut App) {
 pub fn reopen_counts(cx: &App) -> (usize, usize, usize) {
     let calls = cx.global::<TestFaults>();
     (calls.shows, calls.activations, calls.acknowledgements)
+}
+
+#[cfg(all(test, not(any(windows, target_os = "macos"))))]
+pub fn queue_test_open(page: Option<Page>, cx: &mut App) {
+    cx.default_global::<TestFaults>().menu_action = Some(match page {
+        None => MenuAction::Open,
+        Some(Page::Settings) => MenuAction::Settings,
+        Some(Page::Updates) => MenuAction::Updates,
+        _ => panic!("the status menu cannot open this page"),
+    });
 }
 
 #[cfg(all(test, not(any(windows, target_os = "macos"))))]
@@ -372,8 +396,73 @@ fn show_page(page: Option<Page>, cx: &mut App) {
         .try_global::<Background>()
         .and_then(|background| background.window)
     {
-        show(handle, page, cx);
+        let visible = show(handle, page.clone(), cx);
+        cx.global_mut::<Background>().show_retry = (!visible).then_some(ShowRetry { page });
     }
+}
+
+fn retry_show(handle: WindowHandle<RootView>, cx: &mut App) {
+    let Some(retry) = cx.global_mut::<Background>().show_retry.take() else {
+        return;
+    };
+    if show(handle, retry.page, cx) {
+        return;
+    }
+    let background = cx.global_mut::<Background>();
+    if background.warning_open {
+        return;
+    }
+    background.warning_open = true;
+    let locale = background.locale;
+    let warning = reopen_warning(locale, "background.show_failed", cx);
+    cx.spawn(async move |cx| {
+        warning.await;
+        cx.update(|cx| cx.global_mut::<Background>().warning_open = false);
+    })
+    .detach();
+}
+
+pub fn reopen_warning(locale: Locale, message: &'static str, cx: &mut App) -> Task<()> {
+    let opening = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(460.0), px(200.0)),
+                cx,
+            ))),
+            titlebar: Some(TitlebarOptions {
+                title: Some(t(locale, "app.name").into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        |_, cx| cx.new(|_| gpui::EmptyView),
+    );
+    cx.activate(true);
+    cx.spawn(async move |cx| {
+        let handle = match opening.await {
+            Ok(handle) => handle,
+            Err(error) => {
+                eprintln!("hedgerow: could not show the reopen warning: {error}");
+                return;
+            }
+        };
+        let prompt = cx.update(|cx| {
+            handle.update(cx, |_, window, cx| {
+                window.prompt(
+                    gpui::PromptLevel::Warning,
+                    t(locale, message),
+                    None,
+                    &[gpui::PromptButton::ok(t(locale, "common.close"))],
+                    cx,
+                )
+            })
+        });
+        if let Ok(prompt) = prompt {
+            let _ = prompt.await;
+        }
+        let _ = cx.update(|cx| handle.update(cx, |_, window, _| window.remove_window()));
+    })
 }
 
 pub fn bind_quit(cx: &mut App) {
@@ -445,7 +534,6 @@ fn tick_at(now: Instant, cx: &mut App) -> bool {
             .tray
             .as_ref()
             .is_some_and(native::Tray::reachable);
-    let action = background.tray.as_ref().and_then(native::Tray::action);
     let Ok(root) = handle.read(cx) else {
         // Leave the request pending. The other process reports failure if it cannot be served.
         return true;
@@ -456,6 +544,13 @@ fn tick_at(now: Instant, cx: &mut App) -> bool {
     let can_check = model.startup_error.is_none() && updates.status != UpdatesStatus::Checking;
     let can_quit = root.can_quit(cx);
     let favorites = crate::favorites::links(model, cx);
+    let action = background.tray.as_ref().and_then(native::Tray::action);
+    #[cfg(all(test, not(any(windows, target_os = "macos"))))]
+    let action = cx
+        .default_global::<TestFaults>()
+        .menu_action
+        .take()
+        .or(action);
     let background = cx.global_mut::<Background>();
     if probe {
         background.probe_at = now + PROBE_INTERVAL;
@@ -464,10 +559,9 @@ fn tick_at(now: Instant, cx: &mut App) -> bool {
         tray.update(count, can_check, can_quit, &favorites);
     }
 
-    let pending = background
-        .reopen
-        .pending(&background.directory)
-        .unwrap_or_default();
+    let pending = background.reopen.pending(&background.directory);
+    let inbox_readable = pending.is_ok();
+    let pending = pending.unwrap_or_default();
     if !pending.is_empty() || lost_icon {
         if show(handle, None, cx) {
             cx.global_mut::<Background>().reopen.mark_shown(pending);
@@ -479,11 +573,20 @@ fn tick_at(now: Instant, cx: &mut App) -> bool {
             cx.global_mut::<Background>().probe_at = now + POLL;
         }
     }
-    for path in cx.global_mut::<Background>().reopen.acknowledgements() {
-        match acknowledge(&path, cx) {
-            Ok(()) => cx.global_mut::<Background>().reopen.acknowledged(&path),
-            Err(error) => eprintln!("hedgerow: could not acknowledge reopening: {error}"),
+    if inbox_readable {
+        for path in cx.global_mut::<Background>().reopen.acknowledgements() {
+            match acknowledge(&path, cx) {
+                Ok(()) => cx.global_mut::<Background>().reopen.acknowledged(&path),
+                Err(error) => eprintln!("hedgerow: could not acknowledge reopening: {error}"),
+            }
         }
+    }
+    // A newer menu choice supersedes the previous failed one.
+    if !matches!(
+        action,
+        Some(MenuAction::Open | MenuAction::Updates | MenuAction::Settings)
+    ) {
+        retry_show(handle, cx);
     }
     match action {
         Some(MenuAction::Open) => reopen(cx),

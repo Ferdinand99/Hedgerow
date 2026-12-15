@@ -122,40 +122,9 @@ fn main() {
 
 fn report_reopen_failure(locale: Locale) {
     gpui_platform::application().run(move |cx| {
-        let opening = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    size(px(460.0), px(200.0)),
-                    cx,
-                ))),
-                titlebar: Some(TitlebarOptions {
-                    title: Some(t(locale, "app.name").into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            |_, cx| cx.new(|_| gpui::EmptyView),
-        );
-        cx.on_window_closed(|cx, _| cx.quit()).detach();
-        cx.activate(true);
+        let warning = background::reopen_warning(locale, "background.reopen_failed", cx);
         cx.spawn(async move |cx| {
-            if let Ok(handle) = opening.await {
-                let prompt = cx.update(|cx| {
-                    handle.update(cx, |_, window, cx| {
-                        window.prompt(
-                            gpui::PromptLevel::Warning,
-                            t(locale, "background.reopen_failed"),
-                            None,
-                            &[gpui::PromptButton::ok(t(locale, "common.close"))],
-                            cx,
-                        )
-                    })
-                });
-                if let Ok(prompt) = prompt {
-                    let _ = prompt.await;
-                }
-            }
+            warning.await;
             cx.update(|cx| cx.quit());
         })
         .detach();

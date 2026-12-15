@@ -211,7 +211,7 @@ fn set_native_visible(handle: RawWindowHandle, visible: bool) -> bool {
             SW_SHOW
         };
         let _ = ShowWindow(hwnd, command);
-        IsWindowVisible(hwnd).as_bool() == visible
+        IsWindowVisible(hwnd).as_bool() == visible && (!visible || !IsIconic(hwnd).as_bool())
     }
 }
 
