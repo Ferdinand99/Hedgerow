@@ -212,6 +212,7 @@
   "favorites.remove": "Fjern fra favoritter",
   "favorites.error": "Kunne ikke lagre favorittene.",
   "favorites.open": "Åpne {app}",
+  "favorites.remove_missing": "Fjern {app} fra favoritter",
   "favorites.unavailable": "{app} utilgjengelig",
   "preferences.title": "Brukervalg",
   "preferences.error": "Kunne ikke lagre innstillingen.",

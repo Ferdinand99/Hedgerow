@@ -452,20 +452,74 @@ impl RootView {
                             } else {
                                 tf(locale, "favorites.unavailable", &[("app", &link.title)])
                             };
-                            button(
-                                SharedString::from(selector.clone()),
-                                label,
-                                ButtonKind::Plain,
-                                link.can_open,
-                                36.0,
-                                &theme,
-                            )
-                            .debug_selector(move || selector.clone())
-                            .when(link.can_open, |button| {
-                                button.on_click(cx.listener(move |root, _, _, cx| {
-                                    root.open_favorite(&link.id, cx)
-                                }))
-                            })
+                            let id = link.id.clone();
+                            let open_id = id.clone();
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    button(
+                                        SharedString::from(selector.clone()),
+                                        label,
+                                        ButtonKind::Plain,
+                                        link.can_open,
+                                        36.0,
+                                        &theme,
+                                    )
+                                    .debug_selector(move || selector.clone())
+                                    .when(
+                                        link.can_open,
+                                        |button| {
+                                            button.on_click(cx.listener(move |root, _, _, cx| {
+                                                root.open_favorite(&open_id, cx)
+                                            }))
+                                        },
+                                    ),
+                                )
+                                .when(link.missing, |row| {
+                                    let selector = format!("favorite-remove-{id}");
+                                    row.child(
+                                        button(
+                                            SharedString::from(selector.clone()),
+                                            tf(
+                                                locale,
+                                                "favorites.remove_missing",
+                                                &[("app", &link.title)],
+                                            ),
+                                            ButtonKind::Plain,
+                                            true,
+                                            36.0,
+                                            &theme,
+                                        )
+                                        .debug_selector(move || selector.clone())
+                                        .on_click(
+                                            cx.listener(move |root, _, window, cx| {
+                                                if !crate::favorites::missing(
+                                                    root.model.read(cx),
+                                                    &id,
+                                                ) {
+                                                    return;
+                                                }
+                                                if let Err(error) =
+                                                    crate::favorites::remove(&id, cx)
+                                                {
+                                                    eprintln!("hedgerow: {error}");
+                                                    root.model.update(cx, |model, cx| {
+                                                        model.push_toast(
+                                                            t(root.locale, "favorites.error")
+                                                                .into(),
+                                                            cx,
+                                                        );
+                                                    });
+                                                } else {
+                                                    window.focus(&root.focus, cx);
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                })
                         })),
                 )
                 .into_any_element(),

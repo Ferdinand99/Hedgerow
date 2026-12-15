@@ -24,6 +24,7 @@ pub struct Link {
     pub id: AppId,
     pub title: String,
     pub can_open: bool,
+    pub missing: bool,
 }
 
 impl Favorites {
@@ -47,6 +48,18 @@ impl Favorites {
             }
             ids.insert(id.clone());
         }
+        self.save(ids)
+    }
+
+    fn remove(&mut self, id: &AppId) -> io::Result<()> {
+        let mut ids = self.ids.clone();
+        if ids.remove(id) {
+            self.save(ids)?;
+        }
+        Ok(())
+    }
+
+    fn save(&mut self, ids: BTreeSet<AppId>) -> io::Result<()> {
         write_atomic(&self.path, &serde_json::to_vec_pretty(&ids)?)?;
         self.ids = ids;
         Ok(())
@@ -79,6 +92,14 @@ pub fn can_open(model: &LauncherModel, id: &AppId) -> bool {
         && !model.open_or_uninstall_blocked(id)
 }
 
+pub fn missing(model: &LauncherModel, id: &AppId) -> bool {
+    model
+        .state
+        .as_ref()
+        .is_some_and(|state| state.catalog.is_some())
+        && model.card(id).is_none()
+}
+
 pub fn links(model: &LauncherModel, cx: &App) -> Vec<Link> {
     ids(cx)
         .into_iter()
@@ -87,15 +108,24 @@ pub fn links(model: &LauncherModel, cx: &App) -> Vec<Link> {
             id: id.clone(),
             title: model.app_name(id),
             can_open: can_open(model, id),
+            missing: missing(model, id),
         })
         .collect()
 }
 
 pub fn toggle(id: &AppId, cx: &mut App) -> io::Result<()> {
+    change(cx, |favorites| favorites.toggle(id))
+}
+
+pub fn remove(id: &AppId, cx: &mut App) -> io::Result<()> {
+    change(cx, |favorites| favorites.remove(id))
+}
+
+fn change(cx: &mut App, edit: impl FnOnce(&mut Favorites) -> io::Result<()>) -> io::Result<()> {
     if cx.try_global::<Favorites>().is_none() {
         return Err(io::Error::other("favorites unavailable"));
     }
-    let result = cx.global_mut::<Favorites>().toggle(id);
+    let result = edit(cx.global_mut::<Favorites>());
     local_storage::report(
         LocalStore::Favorites,
         result.as_ref().err().map(|_| Problem::Write),

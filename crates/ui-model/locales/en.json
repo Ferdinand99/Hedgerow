@@ -212,6 +212,7 @@
   "favorites.remove": "Remove from favorites",
   "favorites.error": "Could not save favorites.",
   "favorites.open": "Open {app}",
+  "favorites.remove_missing": "Remove {app} from favorites",
   "favorites.unavailable": "{app} unavailable",
   "preferences.title": "Preferences",
   "preferences.error": "Could not save the preference.",

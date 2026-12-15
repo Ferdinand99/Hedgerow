@@ -1398,6 +1398,43 @@ fn an_uninstall_blocks_favorites_and_quit_until_its_terminal_event(cx: &mut Test
 }
 
 #[gpui::test]
+fn a_favorite_missing_from_the_catalog_can_be_removed_from_the_library(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    let profile = tempfile::tempdir().unwrap();
+    let missing = id("nimble-newt");
+    let installed = id("patient-partridge");
+    h.cx.update(|_, cx| {
+        crate::favorites::setup(profile.path(), cx);
+        crate::favorites::toggle(&missing, cx).unwrap();
+        crate::favorites::toggle(&installed, cx).unwrap();
+    });
+    h.push(Event::State(state()));
+    h.draw();
+    assert!(h.cx.debug_bounds("favorite-remove-nimble-newt").is_none());
+    let mut refreshed = state();
+    refreshed.apps.retain(|card| card.entry.id != missing);
+    h.push(Event::State(refreshed.clone()));
+    h.push(Event::State(refreshed));
+    h.draw();
+    let remove = h.cx.debug_bounds("favorite-remove-nimble-newt").unwrap();
+    let unavailable = h.cx.debug_bounds("favorite-nimble-newt").unwrap();
+    h.cx.simulate_click(unavailable.center(), gpui::Modifiers::default());
+    h.root(|root, cx| root.open_favorite(&missing, cx));
+    assert!(h.sent().is_empty());
+    h.cx.simulate_click(remove.center(), gpui::Modifiers::default());
+    h.cx.run_until_parked();
+    h.draw();
+    assert!(h.cx.debug_bounds("favorite-remove-nimble-newt").is_none());
+    assert!(h.cx.debug_bounds("favorite-patient-partridge").is_some());
+    h.cx.update(|_, cx| {
+        crate::favorites::setup(profile.path(), cx);
+        assert_eq!(crate::favorites::contains(&missing, cx), Some(false));
+        assert_eq!(crate::favorites::contains(&installed, cx), Some(true));
+    });
+    assert!(h.sent().is_empty());
+}
+
+#[gpui::test]
 fn library_favorites_open_installed_apps_without_offering_install(cx: &mut TestAppContext) {
     let mut h = Harness::new(cx, Locale::En);
     let profile = tempfile::tempdir().unwrap();
