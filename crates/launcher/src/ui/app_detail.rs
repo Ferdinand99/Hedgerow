@@ -45,6 +45,18 @@ impl RootView {
                     .map(|s| s.news.as_slice())
                     .unwrap_or(&[]);
                 let mut detail = detail_model_for(card, target, locale, dark, activity, news);
+                if target == Some(hedgerow_core::Target::WindowsX64)
+                    && hedgerow_backend::windows_repair_repository(&card.entry).is_some()
+                    && matches!(
+                        &card.view.status,
+                        hedgerow_core::AppStatus::UpdateAvailable { .. }
+                    )
+                {
+                    detail.info_rows.push((
+                        t(locale, "menu.repair").into(),
+                        t(locale, "repair.bundle_missing").into(),
+                    ));
+                }
                 if model.progress.contains_key(id) || model.install_release(id).is_some() {
                     detail.show_active_install(model.install_release(id), news, locale);
                 }
