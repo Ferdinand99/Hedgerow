@@ -393,6 +393,12 @@ impl RootView {
 
     /// Opens the page of an app.
     pub fn on_open_detail(&mut self, id: &AppId, cx: &mut Context<Self>) {
+        let news = self.model.read(cx).state.as_ref().and_then(|state| {
+            crate::personal_home::latest_for(state, id).cloned()
+        });
+        if let Some(news) = news {
+            crate::personal_home::read(id.clone(), &news, cx);
+        }
         self.go(Page::App(id.clone()), cx);
     }
 

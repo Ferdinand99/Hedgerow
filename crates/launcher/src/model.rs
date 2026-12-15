@@ -474,6 +474,7 @@ impl LauncherModel {
                 self.finish(&id);
                 self.restart_if_free();
             }
+            Event::AppOpened(id) => crate::personal_home::opened(id, cx),
             Event::AppOfferChanged(id) => {
                 self.record_individual_result(&id, crate::history::Outcome::Changed, None, cx);
                 self.finish(&id);

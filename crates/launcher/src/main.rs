@@ -16,6 +16,7 @@ mod history;
 mod local_storage;
 mod model;
 mod motion;
+mod personal_home;
 #[cfg(any(windows, target_os = "macos", test))]
 mod notifications;
 #[cfg(not(any(windows, target_os = "macos", test)))]
@@ -135,6 +136,7 @@ fn setup_production_services(directory: PathBuf, system_locale: Locale, cx: &mut
     let preferences = preferences::setup(&directory, system_locale, cx);
     let locale = preferences.locale(system_locale);
     favorites::setup(&directory, cx);
+    personal_home::setup(&directory, cx);
     history::setup(&directory, cx);
     notifications::setup(&directory, preferences.notifications, cx);
     background::setup(directory, locale, cx);

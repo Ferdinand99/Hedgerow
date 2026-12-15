@@ -342,5 +342,10 @@
   "menu.hide_others": "Hide Others",
   "settings.updates": "Updates",
   "settings.update_status": "Status",
-  "banner.start_failed": "Hedgerow could not start. {message}"
+  "banner.start_failed": "Hedgerow could not start. {message}",
+  "favorites.earlier": "Move {app} earlier",
+  "favorites.later": "Move {app} later",
+  "home.recent": "Recently opened",
+  "home.unread": "New for your apps",
+  "home.suggestions": "Available for this device"
 }

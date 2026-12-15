@@ -1169,8 +1169,9 @@ impl Ctx {
             } else if opening_app {
                 // Detection may have changed the installed status even if opening was refused.
                 ctx.emit_state();
-                if let Err(err) = result {
-                    ctx.send(Event::AppActionRejected { id, err });
+                match result {
+                    Ok(_) => ctx.send(Event::AppOpened(id)),
+                    Err(err) => ctx.send(Event::AppActionRejected { id, err }),
                 }
             } else if matches!(result, Ok(true)) {
                 ctx.emit_state();

@@ -8,6 +8,7 @@ use gpui::{App, Global};
 pub enum Store {
     Preferences,
     Favorites,
+    Home,
     History,
     #[cfg(any(windows, target_os = "macos", test))]
     Notifications,
@@ -18,6 +19,7 @@ impl Store {
         match self {
             Self::Preferences => "launcher-preferences.json",
             Self::Favorites => "favorite-apps.json",
+            Self::Home => "home-activity.json",
             Self::History => "update-history.json",
             #[cfg(any(windows, target_os = "macos", test))]
             Self::Notifications => "accepted-notifications.json",
@@ -28,6 +30,7 @@ impl Store {
         match self {
             Self::Preferences => "preferences.title",
             Self::Favorites => "favorites.title",
+            Self::Home => "home.title",
             Self::History => "history.title",
             #[cfg(any(windows, target_os = "macos", test))]
             Self::Notifications => "notifications.title",

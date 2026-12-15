@@ -342,5 +342,10 @@
   "menu.hide_others": "Skjul andre",
   "settings.updates": "Oppdateringer",
   "settings.update_status": "Status",
-  "banner.start_failed": "Hedgerow kunne ikke starte. {message}"
+  "banner.start_failed": "Hedgerow kunne ikke starte. {message}",
+  "favorites.earlier": "Flytt {app} frem",
+  "favorites.later": "Flytt {app} tilbake",
+  "home.recent": "Nylig åpnet",
+  "home.unread": "Nytt for appene dine",
+  "home.suggestions": "Tilgjengelig for denne enheten"
 }

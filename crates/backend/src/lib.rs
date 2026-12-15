@@ -199,6 +199,7 @@ pub enum Event {
         state: SelfUpdateState,
     },
     AppOfferChanged(AppId),
+    AppOpened(AppId),
     UpdateQueue(UpdateQueue),
     UpdateQueueRejected(OpErrorKind),
 }

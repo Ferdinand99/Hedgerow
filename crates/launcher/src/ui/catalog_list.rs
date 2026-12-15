@@ -415,6 +415,7 @@ impl RootView {
                     .child(self.view_toggle(cx)),
             )
             .children(self.render_favorites(cx))
+            .children(self.render_personal_home(cx))
             .child(body)
             .child(self.render_news(cx))
             .into_any_element()
@@ -427,6 +428,7 @@ impl RootView {
         }
         let locale = self.locale;
         let theme = self.theme;
+        let count = links.len();
         Some(
             div()
                 .flex()
@@ -445,7 +447,7 @@ impl RootView {
                         .flex()
                         .flex_wrap()
                         .gap(px(8.0))
-                        .children(links.into_iter().map(|link| {
+                        .children(links.into_iter().enumerate().map(|(index, link)| {
                             let selector = format!("favorite-{}", link.id);
                             let label = if link.can_open {
                                 tf(locale, "favorites.open", &[("app", &link.title)])
@@ -477,6 +479,28 @@ impl RootView {
                                         },
                                     ),
                                 )
+                                .children([(-1, "favorites.earlier", index > 0),
+                                    (1, "favorites.later", index + 1 < count)].into_iter().filter_map(
+                                    |(offset, key, enabled)| {
+                                        if !enabled { return None; }
+                                        let moved = id.clone();
+                                        Some(button(
+                                            SharedString::from(format!("favorite-move-{offset}-{moved}")),
+                                            tf(locale, key, &[("app", &link.title)]),
+                                            ButtonKind::Plain, true, 36.0, &theme,
+                                        ).on_click(cx.listener(move |root, _, window, cx| {
+                                            if let Err(error) = crate::favorites::move_by(&moved, offset, cx) {
+                                                eprintln!("hedgerow: {error}");
+                                                root.model.update(cx, |model, cx| {
+                                                    model.push_toast(t(root.locale, "favorites.error").into(), cx);
+                                                });
+                                            } else {
+                                                window.focus(&root.focus, cx);
+                                            }
+                                            cx.notify();
+                                        })))
+                                    },
+                                ))
                                 .when(link.missing, |row| {
                                     let selector = format!("favorite-remove-{id}");
                                     row.child(
@@ -524,6 +548,72 @@ impl RootView {
                 )
                 .into_any_element(),
         )
+    }
+
+    fn render_personal_home(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.query.text().trim().is_empty() {
+            return None;
+        }
+        let model = self.model.read(cx);
+        let state = model.state.as_ref()?;
+        let mut recent = Vec::new();
+        for id in crate::personal_home::recent(cx) {
+            if crate::favorites::can_open(model, id) {
+                recent.push((id.clone(), model.app_name(id)));
+            }
+            if recent.len() == 5 {
+                break;
+            }
+        }
+        let mut news = Vec::new();
+        let mut suggestions = Vec::new();
+        let current_catalog = state.catalog.as_ref().is_some_and(|catalog| {
+            catalog.freshness == hedgerow_catalog::Freshness::Fresh
+                && catalog.last_error.is_none()
+                && catalog.expires_at > jiff::Timestamp::now()
+        });
+        for app in &state.apps {
+            let id = &app.entry.id;
+            if app.install_location.is_some() {
+                if let Some(item) = crate::personal_home::latest_for(state, id) {
+                    if crate::personal_home::is_unread(id, item, cx) {
+                        let title = match self.locale {
+                            hedgerow_ui_model::Locale::En => &item.title.en,
+                            hedgerow_ui_model::Locale::Nb => &item.title.nb,
+                        };
+                        news.push((id.clone(), format!("{} · {title}", app.entry.name)));
+                    }
+                }
+            } else if current_catalog && app.view.actions.install && suggestions.len() < 3 {
+                suggestions.push((id.clone(), app.entry.name.clone()));
+            }
+        }
+        Some(div().flex().flex_col().gap(px(14.0)).children(
+            [("home.recent", recent, true), ("home.unread", news, false),
+                ("home.suggestions", suggestions, false)]
+                .into_iter()
+                .filter(|(_, rows, _)| !rows.is_empty())
+                .map(|(key, rows, open)| {
+                    div().flex().flex_col().gap(px(6.0))
+                        .child(div().id(key).role(Role::Heading).aria_level(3)
+                            .font_weight(FontWeight::SEMIBOLD).child(t(self.locale, key)))
+                        .child(div().flex().flex_wrap().gap(px(8.0)).children(
+                            rows.into_iter().map(|(id, title)| {
+                                button(SharedString::from(format!("{key}-{id}")), title,
+                                    ButtonKind::Plain, true, 36.0, &self.theme)
+                                    .on_click(cx.listener(move |root, _, _, cx| {
+                                        if open {
+                                            if crate::favorites::can_open(root.model.read(cx), &id) {
+                                                root.send(Command::Open(id.clone()), cx);
+                                            }
+                                        } else if root.model.read(cx).card(&id).is_some() {
+                                            root.on_open_detail(&id, cx);
+                                        }
+                                    }))
+                            })
+                        )
+                })
+        ).into_any_element())
     }
 
     /// The first start: nothing is installed yet.
