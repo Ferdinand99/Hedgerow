@@ -221,7 +221,7 @@ impl RootView {
                         .debug_selector(move || id.clone())
                         .child(row_labelled(
                             t(locale, store.label()),
-                            t(locale, problem.label()).into(),
+                            format!("{} · {}", store.file_name(), t(locale, problem.label())),
                             false,
                             &th,
                         )),
