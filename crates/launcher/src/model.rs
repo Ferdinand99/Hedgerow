@@ -539,11 +539,16 @@ impl LauncherModel {
         !self.apps_busy() && !self.self_update.is_busy() && !self.restart_requested
     }
 
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn permits_native_termination(&self) -> bool {
+        self.quit_requested || self.can_quit()
+    }
+
     fn publish_termination_policy(&self) {
         #[cfg(target_os = "macos")]
         // AppKit can call into the delegate while GPUI is already borrowed.
         crate::background::macos_termination::set_termination_allowed(
-            self.quit_requested || self.can_quit(),
+            self.permits_native_termination(),
         );
     }
 

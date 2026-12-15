@@ -800,7 +800,7 @@ fn focused_quit_and_window_close_wait_for_active_installation_and_queue(cx: &mut
 
     h.cx.dispatch_action(actions::Quit);
     h.cx.run_until_parked();
-    assert!(!h.root(|view, _| view.quit_sent));
+    assert_eq!(h.root(|view, _| view.quit_requests), 0);
     assert!(!h.cx.simulate_close());
 
     h.push(Event::UpdateQueue(UpdateQueue {
@@ -811,7 +811,7 @@ fn focused_quit_and_window_close_wait_for_active_installation_and_queue(cx: &mut
     h.push(Event::Done { id: app });
     h.cx.dispatch_action(actions::Quit);
     h.cx.run_until_parked();
-    assert!(!h.root(|view, _| view.quit_sent));
+    assert_eq!(h.root(|view, _| view.quit_requests), 0);
     assert!(!h.cx.simulate_close());
 
     // Application menu dispatch can also arrive with no active window.
@@ -823,13 +823,13 @@ fn focused_quit_and_window_close_wait_for_active_installation_and_queue(cx: &mut
         });
     });
     h.cx.run_until_parked();
-    assert!(!h.root(|view, _| view.quit_sent));
+    assert_eq!(h.root(|view, _| view.quit_requests), 0);
 
     h.push(Event::UpdateQueue(UpdateQueue::default()));
     assert!(h.cx.simulate_close());
     h.cx.dispatch_action(actions::Quit);
     h.cx.run_until_parked();
-    assert!(h.root(|view, _| view.quit_sent));
+    assert_eq!(h.root(|view, _| view.quit_requests), 1);
     assert!(h.sent().is_empty());
 }
 
@@ -842,7 +842,7 @@ fn user_quit_waits_for_the_launcher_update_but_relaunch_exits(cx: &mut TestAppCo
     h.draw();
     h.cx.dispatch_action(actions::Quit);
     h.cx.run_until_parked();
-    assert!(!h.root(|view, _| view.quit_sent));
+    assert_eq!(h.root(|view, _| view.quit_requests), 0);
     assert!(!h.cx.simulate_close());
 
     h.root(|view, cx| {
@@ -852,11 +852,62 @@ fn user_quit_waits_for_the_launcher_update_but_relaunch_exits(cx: &mut TestAppCo
     h.push(self_update(SelfUpdateState::Ready));
     h.cx.dispatch_action(actions::Quit);
     h.cx.run_until_parked();
-    assert!(!h.root(|view, _| view.quit_sent));
+    assert_eq!(h.root(|view, _| view.quit_requests), 0);
     assert!(!h.cx.simulate_close());
 
     h.push(self_update(SelfUpdateState::Relaunching));
-    assert!(h.root(|view, _| view.quit_sent));
+    assert_eq!(h.root(|view, _| view.quit_requests), 1);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn a_deferred_quit_veto_keeps_the_tray_live_and_allows_quit_or_handoff(cx: &mut TestAppContext) {
+    use crate::background;
+
+    cx.update(background::bind_quit);
+    let mut h = Harness::new(cx, Locale::En);
+    let profile = tempfile::tempdir().unwrap();
+    h.cx.update(|window, cx| {
+        let launcher = window.window_handle().downcast::<RootView>().unwrap();
+        background::fake_status_menu(launcher, profile.path().to_owned(), true, cx);
+        assert!(!background::should_close(window, cx));
+    });
+    h.cx.run_until_parked();
+    let tick = |h: &mut Harness| {
+        h.cx.update(|_, cx| cx.defer(background::observe_background_after_probe));
+        h.cx.run_until_parked();
+    };
+
+    h.cx.update(|_, cx| background::queue_test_quit(cx));
+    tick(&mut h);
+    assert_eq!(h.root(|root, _| root.quit_requests), 1);
+    // The test platform has not terminated. A busy update arrives before the deferred decision.
+    h.push(self_update(SelfUpdateState::Checking));
+    h.model.read_with(
+        h.cx,
+        |model, _| assert!(!model.permits_native_termination()),
+    );
+    let marker = background::publish_test_request(profile.path());
+    tick(&mut h);
+    assert!(!marker.exists());
+    h.cx.update(|_, cx| assert!(!background::is_hidden(cx)));
+
+    h.push(self_update(SelfUpdateState::Idle));
+    h.model
+        .read_with(h.cx, |model, _| assert!(model.permits_native_termination()));
+    h.cx.dispatch_action(actions::Quit);
+    assert_eq!(h.root(|root, _| root.quit_requests), 2);
+
+    h.push(self_update(SelfUpdateState::Checking));
+    h.model.read_with(
+        h.cx,
+        |model, _| assert!(!model.permits_native_termination()),
+    );
+    h.push(self_update(SelfUpdateState::Relaunching));
+    h.push(self_update(SelfUpdateState::Relaunching));
+    h.model
+        .read_with(h.cx, |model, _| assert!(model.permits_native_termination()));
+    assert_eq!(h.root(|root, _| root.quit_requests), 3);
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -882,13 +933,13 @@ fn a_failed_background_hide_keeps_the_working_window_and_explains_why(cx: &mut T
             .iter()
             .any(|toast| toast.text == hedgerow_ui_model::t(Locale::Nb, "background.hide_busy")));
     });
-    assert!(!h.root(|root, _| root.quit_sent));
+    assert_eq!(h.root(|root, _| root.quit_requests), 0);
     assert!(h.sent().is_empty());
 
     h.push(Event::InstallSlot(None));
     h.push(Event::Done { id: app });
     h.root(|root, cx| root.request_quit(cx));
-    assert!(h.root(|root, _| root.quit_sent));
+    assert_eq!(h.root(|root, _| root.quit_requests), 1);
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -1558,7 +1609,7 @@ fn an_uninstall_blocks_favorites_and_quit_until_its_terminal_event(cx: &mut Test
         err: OpError::new(OpErrorKind::Busy, "competing open"),
     });
     h.cx.dispatch_action(actions::Quit);
-    assert!(!h.root(|root, _| root.quit_sent));
+    assert_eq!(h.root(|root, _| root.quit_requests), 0);
     assert!(h.model.read_with(h.cx, |model, _| model.apps_busy()));
 
     // A real failure still releases the uninstall. The installed app can be opened again.
@@ -1569,7 +1620,7 @@ fn an_uninstall_blocks_favorites_and_quit_until_its_terminal_event(cx: &mut Test
     h.root(|root, cx| root.open_favorite(&app, cx));
     assert_eq!(h.sent(), [Command::Open(app)]);
     h.cx.dispatch_action(actions::Quit);
-    assert!(h.root(|root, _| root.quit_sent));
+    assert_eq!(h.root(|root, _| root.quit_requests), 1);
 }
 
 #[gpui::test]
@@ -2933,7 +2984,7 @@ fn a_download_fills_the_line_and_ends_in_a_restart_that_is_started_by_itself(
     h.push(self_update(SelfUpdateState::Ready));
     assert_eq!(h.sent(), [Command::Relaunch]);
     h.push(self_update(SelfUpdateState::Relaunching));
-    assert!(h.root(|v, _| v.quit_sent));
+    assert_eq!(h.root(|v, _| v.quit_requests), 1);
     h.model.read_with(h.cx, |m, _| assert!(m.quit_requested));
 }
 
@@ -2963,7 +3014,7 @@ fn an_update_that_is_ready_waits_for_the_install_of_an_app_and_then_restarts(
     // Pressing it does nothing while the app is being installed.
     h.root(|v, cx| v.on_self_restart(cx));
     assert!(h.sent().is_empty());
-    assert!(!h.root(|v, _| v.quit_sent));
+    assert_eq!(h.root(|v, _| v.quit_requests), 0);
     // When the install ends the restart that was asked for is made.
     h.push(Event::Done {
         id: id("nimble-newt"),
@@ -3063,9 +3114,9 @@ fn a_download_that_the_backend_answers_is_not_taken_back(cx: &mut TestAppContext
 fn the_window_closes_when_the_new_program_has_started(cx: &mut TestAppContext) {
     let mut h = Harness::new(cx, Locale::En);
     h.push(Event::State(state()));
-    assert!(!h.root(|v, _| v.quit_sent));
+    assert_eq!(h.root(|v, _| v.quit_requests), 0);
     h.push(self_update(SelfUpdateState::Relaunching));
-    assert!(h.root(|v, _| v.quit_sent));
+    assert_eq!(h.root(|v, _| v.quit_requests), 1);
     h.draw();
 }
 

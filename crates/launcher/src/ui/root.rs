@@ -123,8 +123,10 @@ pub struct RootView {
     pub(crate) detail_menu_focus: FocusHandle,
     pub(crate) news_focus: FocusHandle,
     pub(crate) overlay: Option<Overlay>,
-    /// The program has been told to end.
-    pub(crate) quit_sent: bool,
+    /// A confirmed replacement needs just one termination request.
+    handoff_quit_sent: bool,
+    #[cfg(test)]
+    pub(crate) quit_requests: usize,
     /// The release notes, which scroll (also with the keyboard).
     pub(crate) notes_scroll: ScrollHandle,
     /// Whether the menu bar shows the check for updates as dimmed (a check or an update is going on).
@@ -139,7 +141,7 @@ impl RootView {
 
     pub(crate) fn request_quit(&mut self, cx: &mut App) {
         if self.can_quit(cx) {
-            self.finish_quit(cx);
+            self.send_quit(cx);
         } else {
             self.quit_blocked(false, cx);
         }
@@ -160,10 +162,18 @@ impl RootView {
             .update(cx, |model, cx| model.push_toast(message.into(), cx));
     }
 
-    fn finish_quit(&mut self, cx: &App) {
-        if !self.quit_sent {
-            self.quit_sent = true;
-            cx.quit();
+    fn send_quit(&mut self, cx: &App) {
+        #[cfg(test)]
+        {
+            self.quit_requests += 1;
+        }
+        cx.quit();
+    }
+
+    fn finish_handoff(&mut self, cx: &App) {
+        if !self.handoff_quit_sent {
+            self.handoff_quit_sent = true;
+            self.send_quit(cx);
         }
     }
 
@@ -190,7 +200,7 @@ impl RootView {
             }
             if quit {
                 // The updater has already started the replacement process.
-                this.finish_quit(cx);
+                this.finish_handoff(cx);
             }
             if let Some(menu) = &this.menu {
                 if model.read(cx).card(&menu.id).is_none() {
@@ -253,7 +263,9 @@ impl RootView {
             detail_menu_focus: cx.focus_handle().tab_stop(true),
             news_focus,
             overlay: None,
-            quit_sent: false,
+            handoff_quit_sent: false,
+            #[cfg(test)]
+            quit_requests: 0,
             notes_scroll: ScrollHandle::new(),
             menu_busy: false,
             _subscriptions: vec![appearance, observed, activation, blur],

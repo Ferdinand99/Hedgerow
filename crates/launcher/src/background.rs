@@ -350,6 +350,11 @@ pub fn queue_test_open(page: Option<Page>, cx: &mut App) {
 }
 
 #[cfg(all(test, not(any(windows, target_os = "macos"))))]
+pub fn queue_test_quit(cx: &mut App) {
+    cx.default_global::<TestFaults>().menu_action = Some(MenuAction::Quit);
+}
+
+#[cfg(all(test, not(any(windows, target_os = "macos"))))]
 pub fn publish_test_request(directory: &Path) -> PathBuf {
     reopen::publish(directory).unwrap()
 }
@@ -600,7 +605,7 @@ fn tick_at(now: Instant, cx: &mut App) -> bool {
         }
         Some(MenuAction::Quit) if can_quit => {
             let _ = handle.update(cx, |root, _, cx| root.request_quit(cx));
-            return false;
+            // AppKit may refuse the deferred request if the launcher becomes busy.
         }
         _ => {}
     }
