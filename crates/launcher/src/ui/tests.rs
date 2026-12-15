@@ -949,7 +949,6 @@ fn reopen_request_waits_for_visibility_and_activation_with_a_lost_icon(cx: &mut 
     let mut h = Harness::new(cx, Locale::En);
     show_overview_transfer(&mut h, None);
     let profile = tempfile::tempdir().unwrap();
-    let request = profile.path().join("reopen-window");
     let handle = h.cx.update(|window, cx| {
         let handle = window.window_handle().downcast::<RootView>().unwrap();
         crate::background::fake_status_menu(handle, profile.path().to_owned(), true, cx);
@@ -958,7 +957,7 @@ fn reopen_request_waits_for_visibility_and_activation_with_a_lost_icon(cx: &mut 
     });
     h.cx.run_until_parked();
     h.cx.deactivate_window();
-    std::fs::create_dir(&request).unwrap();
+    let request = crate::background::publish_test_request(profile.path());
     // The window is temporarily borrowed here. A poll must leave the request in place.
     h.cx.update(|_, cx| crate::background::observe_background_after_probe(cx));
     assert!(request.is_dir());
@@ -987,6 +986,69 @@ fn reopen_request_waits_for_visibility_and_activation_with_a_lost_icon(cx: &mut 
             .toasts
             .iter()
             .any(|toast| toast.text == hedgerow_ui_model::t(Locale::En, "background.unavailable")));
+    });
+    assert!(h.sent().is_empty());
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn a_transient_reopen_acknowledgement_failure_does_not_steal_focus_again(cx: &mut TestAppContext) {
+    assert_acknowledgement_failure(cx, false);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn an_exhausted_reopen_acknowledgement_does_not_block_a_new_request(cx: &mut TestAppContext) {
+    assert_acknowledgement_failure(cx, true);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn assert_acknowledgement_failure(cx: &mut TestAppContext, permanent: bool) {
+    use crate::background;
+    let mut h = Harness::new(cx, Locale::En);
+    let profile = tempfile::tempdir().unwrap();
+    let launcher = h.cx.update(|window, cx| {
+        let launcher = window.window_handle().downcast::<RootView>().unwrap();
+        background::fake_status_menu(launcher, profile.path().to_owned(), true, cx);
+        background::fail_acknowledgements(if permanent { usize::MAX } else { 1 }, cx);
+        gpui::AnyWindowHandle::from(launcher)
+    });
+    let poll = |h: &mut Harness| {
+        h.cx.update(|_, cx| cx.defer(background::observe_background_after_probe));
+        h.cx.run_until_parked();
+    };
+
+    let first = background::publish_test_request(profile.path());
+    poll(&mut h);
+    assert!(first.exists());
+    h.cx.update(|_, cx| {
+        assert_eq!(background::reopen_counts(cx), (1, 1, 1));
+        assert_eq!(cx.active_window(), Some(launcher));
+    });
+
+    let (_, other) = cx.add_window_view(|_, cx| cx.new(|_| gpui::EmptyView));
+    let other_window = other.update(|window, _| {
+        window.activate_window();
+        window.window_handle()
+    });
+    for _ in 0..5 {
+        poll(&mut h);
+    }
+    let acknowledgements = if permanent { 3 } else { 2 };
+    assert_eq!(first.exists(), permanent);
+    h.cx.update(|_, cx| {
+        assert_eq!(background::reopen_counts(cx), (1, 1, acknowledgements));
+        assert_eq!(cx.active_window(), Some(other_window));
+        background::fail_acknowledgements(0, cx);
+    });
+
+    let next = background::publish_test_request(profile.path());
+    poll(&mut h);
+    assert!(!next.exists());
+    assert_eq!(first.exists(), permanent);
+    h.cx.update(|_, cx| {
+        assert_eq!(background::reopen_counts(cx), (2, 2, acknowledgements + 1));
+        assert_eq!(cx.active_window(), Some(launcher));
     });
     assert!(h.sent().is_empty());
 }
@@ -2477,8 +2539,7 @@ fn startup_retry_attaches_the_existing_window_using_the_saved_background_prefere
     h.model
         .read_with(h.cx, |model, _| assert!(model.startup_error.is_none()));
 
-    let request = first.path().join("reopen-window");
-    std::fs::create_dir(&request).unwrap();
+    let request = crate::background::publish_test_request(first.path());
     h.cx.executor()
         .advance_clock(std::time::Duration::from_millis(250));
     h.cx.run_until_parked();

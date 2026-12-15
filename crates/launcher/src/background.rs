@@ -11,6 +11,9 @@ use hedgerow_ui_model::{Locale, UpdatesStatus};
 
 use crate::ui::root::{Page, RootView};
 
+mod reopen;
+pub use reopen::request_reopen;
+
 #[cfg(target_os = "macos")]
 pub(crate) mod macos_termination;
 
@@ -54,10 +57,8 @@ enum MenuAction {
 }
 
 const POLL: Duration = Duration::from_millis(250);
-const REOPEN_WAIT: Duration = Duration::from_secs(2);
 const PROBE_INTERVAL: Duration = Duration::from_secs(10);
 const PREFERENCE: &str = "background-mode";
-const REOPEN: &str = "reopen-window";
 
 struct Background {
     directory: PathBuf,
@@ -67,6 +68,7 @@ struct Background {
     window: Option<WindowHandle<RootView>>,
     probe_at: Instant,
     locale: Locale,
+    reopen: reopen::Requests,
 }
 
 impl Global for Background {}
@@ -114,33 +116,6 @@ fn write_marker(path: &Path, enabled: bool) -> io::Result<()> {
     }
 }
 
-/// A second process can request only a window activation. It never opens the preferences
-/// or backend, and waits a bounded time for the running instance to consume the request.
-pub fn request_reopen(directory: &Path) -> io::Result<()> {
-    let path = directory.join(REOPEN);
-    write_marker(&path, true)?;
-    wait_for_reopen(&path, REOPEN_WAIT)
-}
-
-fn wait_for_reopen(path: &Path, timeout: Duration) -> io::Result<()> {
-    let until = Instant::now() + timeout;
-    while marker(path)? {
-        let remaining = until.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(io::Error::new(
-                ErrorKind::TimedOut,
-                "the running launcher did not acknowledge reopening",
-            ));
-        }
-        std::thread::sleep(remaining.min(Duration::from_millis(40)));
-    }
-    Ok(())
-}
-
-fn acknowledge_reopen(path: &Path) -> io::Result<()> {
-    write_marker(path, false)
-}
-
 fn can_hide(preferred: bool, reachable: bool) -> bool {
     preferred && reachable
 }
@@ -161,6 +136,7 @@ pub fn setup(directory: PathBuf, locale: Locale, cx: &mut App) {
         hidden: false,
         window: None,
         probe_at: Instant::now(),
+        reopen: reopen::Requests::default(),
     });
 }
 
@@ -202,6 +178,7 @@ pub fn fake_status_menu(
         window: Some(window),
         probe_at: Instant::now(),
         locale: Locale::En,
+        reopen: reopen::Requests::default(),
     });
 }
 
@@ -315,24 +292,69 @@ pub fn should_close(window: &mut Window, cx: &mut App) -> bool {
 }
 
 #[cfg(all(test, not(any(windows, target_os = "macos"))))]
-struct FailVisibility(bool);
+#[derive(Default)]
+struct TestFaults {
+    visibility_failures: usize,
+    ack_failures: usize,
+    shows: usize,
+    activations: usize,
+    acknowledgements: usize,
+}
 
 #[cfg(all(test, not(any(windows, target_os = "macos"))))]
-impl Global for FailVisibility {}
+impl Global for TestFaults {}
 
 #[cfg(all(test, not(any(windows, target_os = "macos"))))]
 pub fn fail_next_visibility_change(cx: &mut App) {
-    cx.set_global(FailVisibility(true));
+    fail_visibility_changes(1, cx);
+}
+
+#[cfg(all(test, not(any(windows, target_os = "macos"))))]
+pub fn fail_visibility_changes(count: usize, cx: &mut App) {
+    cx.default_global::<TestFaults>().visibility_failures = count;
+}
+
+#[cfg(all(test, not(any(windows, target_os = "macos"))))]
+pub fn fail_acknowledgements(count: usize, cx: &mut App) {
+    cx.default_global::<TestFaults>().ack_failures = count;
+}
+
+#[cfg(all(test, not(any(windows, target_os = "macos"))))]
+pub fn reopen_counts(cx: &App) -> (usize, usize, usize) {
+    let calls = cx.global::<TestFaults>();
+    (calls.shows, calls.activations, calls.acknowledgements)
+}
+
+#[cfg(all(test, not(any(windows, target_os = "macos"))))]
+pub fn publish_test_request(directory: &Path) -> PathBuf {
+    reopen::publish(directory).unwrap()
+}
+
+fn acknowledge(path: &Path, _cx: &mut App) -> io::Result<()> {
+    #[cfg(all(test, not(any(windows, target_os = "macos"))))]
+    {
+        let calls = _cx.default_global::<TestFaults>();
+        calls.acknowledgements += 1;
+        if calls.ack_failures > 0 {
+            calls.ack_failures -= 1;
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "test acknowledgement failure",
+            ));
+        }
+    }
+    reopen::acknowledge(path)
 }
 
 fn set_window_visible(window: &Window, visible: bool, _cx: &mut App) -> bool {
     #[cfg(all(test, not(any(windows, target_os = "macos"))))]
-    if _cx
-        .try_global::<FailVisibility>()
-        .is_some_and(|failure| failure.0)
     {
-        _cx.global_mut::<FailVisibility>().0 = false;
-        return false;
+        let calls = _cx.default_global::<TestFaults>();
+        calls.shows += usize::from(visible);
+        if calls.visibility_failures > 0 {
+            calls.visibility_failures -= 1;
+            return false;
+        }
     }
     native::set_visible(window, visible)
 }
@@ -379,6 +401,10 @@ fn show(handle: WindowHandle<RootView>, page: Option<Page>, cx: &mut App) -> boo
                 if let Some(page) = page {
                     root.go_from_status_menu(page, window, cx);
                 }
+                #[cfg(all(test, not(any(windows, target_os = "macos"))))]
+                {
+                    cx.default_global::<TestFaults>().activations += 1;
+                }
                 window.activate_window();
             }
             visible
@@ -413,8 +439,6 @@ fn tick_at(now: Instant, cx: &mut App) -> bool {
     let Some(handle) = background.window else {
         return false;
     };
-    let request = background.directory.join(REOPEN);
-    let reopen_requested = marker(&request).unwrap_or(false);
     let probe = background.hidden && now >= background.probe_at;
     let lost_icon = probe
         && !background
@@ -440,19 +464,25 @@ fn tick_at(now: Instant, cx: &mut App) -> bool {
         tray.update(count, can_check, can_quit, &favorites);
     }
 
-    if reopen_requested || lost_icon {
+    let pending = background
+        .reopen
+        .pending(&background.directory)
+        .unwrap_or_default();
+    if !pending.is_empty() || lost_icon {
         if show(handle, None, cx) {
-            if reopen_requested {
-                if let Err(error) = acknowledge_reopen(&request) {
-                    eprintln!("hedgerow: could not acknowledge reopening: {error}");
-                }
-            }
+            cx.global_mut::<Background>().reopen.mark_shown(pending);
             if lost_icon {
                 cx.global_mut::<Background>().tray = None;
                 show_status_error(cx);
             }
         } else if lost_icon {
             cx.global_mut::<Background>().probe_at = now + POLL;
+        }
+    }
+    for path in cx.global_mut::<Background>().reopen.acknowledgements() {
+        match acknowledge(&path, cx) {
+            Ok(()) => cx.global_mut::<Background>().reopen.acknowledged(&path),
+            Err(error) => eprintln!("hedgerow: could not acknowledge reopening: {error}"),
         }
     }
     match action {
@@ -488,39 +518,16 @@ mod tests {
     }
 
     #[test]
-    fn a_second_launch_is_acknowledged_once_and_requests_coalesce() {
+    fn nonempty_preference_markers_are_invalid_and_their_contents_are_kept() {
         let profile = tempfile::tempdir().unwrap();
-        let path = profile.path().join(REOPEN);
-        write_marker(&path, true).unwrap();
-        write_marker(&path, true).unwrap();
-        assert_eq!(
-            wait_for_reopen(&path, Duration::ZERO).unwrap_err().kind(),
-            ErrorKind::TimedOut
-        );
-        assert!(marker(&path).unwrap());
-        acknowledge_reopen(&path).unwrap();
-        wait_for_reopen(&path, Duration::ZERO).unwrap();
-        acknowledge_reopen(&path).unwrap();
-        assert!(!marker(&path).unwrap());
-    }
-
-    #[test]
-    fn nonempty_markers_are_invalid_and_their_contents_are_kept() {
-        let profile = tempfile::tempdir().unwrap();
-        for name in [REOPEN, PREFERENCE] {
-            let path = profile.path().join(name);
-            fs::create_dir(&path).unwrap();
-            let child = path.join("unrelated");
-            fs::write(&child, "keep").unwrap();
-            assert_eq!(marker(&path).unwrap_err().kind(), ErrorKind::InvalidData);
-            assert!(write_marker(&path, true).is_err());
-            assert!(write_marker(&path, false).is_err());
-            assert_eq!(fs::read_to_string(child).unwrap(), "keep");
-        }
-        assert_eq!(
-            request_reopen(profile.path()).unwrap_err().kind(),
-            ErrorKind::InvalidData
-        );
+        let path = profile.path().join(PREFERENCE);
+        fs::create_dir(&path).unwrap();
+        let child = path.join("unrelated");
+        fs::write(&child, "keep").unwrap();
+        assert_eq!(marker(&path).unwrap_err().kind(), ErrorKind::InvalidData);
+        assert!(write_marker(&path, true).is_err());
+        assert!(write_marker(&path, false).is_err());
+        assert_eq!(fs::read_to_string(child).unwrap(), "keep");
         assert!(write_marker(&profile.path().join("missing").join(PREFERENCE), true).is_err());
     }
 
