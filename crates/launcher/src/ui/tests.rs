@@ -2496,6 +2496,7 @@ fn the_queue_is_keyboard_started_with_the_displayed_versions_and_offers_stop_and
             .collect(),
         active: true,
         stopping: false,
+        new_installs: false,
     };
     queue.items[0].status = QueueItemStatus::Running;
     h.push(Event::UpdateQueue(queue.clone()));

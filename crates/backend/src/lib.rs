@@ -103,6 +103,8 @@ pub enum Command {
     Update(AppUpdate),
     /// Process this exact sequence of versions with one app install at a time.
     StartUpdates(Vec<AppUpdate>),
+    /// Process only fresh installations at the approved catalog versions.
+    StartInstalls(Vec<AppUpdate>),
     /// Allow the current operation to settle, then leave the remaining items waiting for a retry.
     StopUpdates,
     /// Try the remaining eligible items again, keeping their previously approved versions.

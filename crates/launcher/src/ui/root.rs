@@ -113,6 +113,7 @@ pub struct RootView {
     /// Where the page of an app goes back to.
     pub(crate) back_to: Page,
     pub(crate) view_mode: ViewMode,
+    pub(crate) install_selection: std::collections::BTreeSet<AppId>,
     pub(crate) query: hedgerow_ui_model::search::Search,
     pub(crate) search_layout: Option<super::search::Layout>,
     pub(crate) search_drag_origin: Option<std::ops::Range<usize>>,
@@ -248,6 +249,7 @@ impl RootView {
             page: Page::Home,
             back_to: Page::AllApps,
             view_mode: ViewMode::Grid,
+            install_selection: Default::default(),
             query: Default::default(),
             search_layout: None,
             search_drag_origin: None,
@@ -309,7 +311,7 @@ impl RootView {
     pub fn send(&mut self, command: Command, cx: &mut Context<Self>) {
         let model = self.model.read(cx);
         match &command {
-            Command::StartUpdates(_) | Command::RetryUpdates if !model.can_start_update_queue() => {
+            Command::StartUpdates(_) | Command::StartInstalls(_) | Command::RetryUpdates if !model.can_start_update_queue() => {
                 return
             }
             Command::Install(_) | Command::Update(_) if model.install_blocked() => return,

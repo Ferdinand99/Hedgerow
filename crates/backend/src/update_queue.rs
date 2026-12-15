@@ -55,6 +55,7 @@ pub struct UpdateQueue {
     pub items: Vec<QueueItem>,
     pub active: bool,
     pub stopping: bool,
+    pub new_installs: bool,
 }
 
 impl UpdateQueue {
@@ -129,7 +130,7 @@ impl Ctx {
     }
 
     /// Reserve the whole sequence on the command loop, before starting any asynchronous work.
-    pub(crate) fn start_updates(self: &Arc<Self>, updates: Option<Vec<AppUpdate>>) {
+    pub(crate) fn start_updates(self: &Arc<Self>, updates: Option<(bool, Vec<AppUpdate>)>) {
         {
             let mut busy = self.lock_busy();
             if busy.queue.active || busy.has_app_work() || busy.self_work_pending() {
@@ -142,12 +143,13 @@ impl Ctx {
             }
             busy.queue_catalog_stop = None;
             let queue = &mut busy.queue;
-            if let Some(updates) = updates {
+            if let Some((new_installs, updates)) = updates {
                 let mut seen = HashSet::new();
                 if updates.is_empty() || updates.iter().any(|update| !seen.insert(&update.id)) {
                     self.send(Event::UpdateQueueRejected(OpErrorKind::NotAvailable));
                     return;
                 }
+                queue.new_installs = new_installs;
                 queue.items = updates
                     .into_iter()
                     .map(|update| QueueItem {
@@ -190,7 +192,7 @@ impl Ctx {
 
     async fn run_updates(self: Arc<Self>) {
         loop {
-            let (index, update) = {
+            let (index, update, new_installs) = {
                 let mut busy = self.lock_busy();
                 let queue = &mut busy.queue;
                 if *self.shutdown.borrow() {
@@ -208,14 +210,14 @@ impl Ctx {
                 };
                 queue.items[index].status = QueueItemStatus::Running;
                 self.send(Event::UpdateQueue(queue.clone()));
-                (index, queue.items[index].update.clone())
+                (index, queue.items[index].update.clone(), queue.new_installs)
             };
             let ctx = self.clone();
             let approved = update.clone();
             let result = tokio::spawn(async move {
                 let update = approved;
                 let (guard, cancel) = ctx.acquire(&update.id, ReservationKind::Install, true)?;
-                ctx.install(&update.id, guard, cancel, Some(&update.version))
+                ctx.install(&update.id, guard, cancel, Some(&update.version), new_installs)
                     .await
             })
             .await
@@ -225,7 +227,7 @@ impl Ctx {
                 )))
             });
 
-            if matches!(result, Ok(InstallOutcome::OfferChanged)) {
+            if !new_installs && matches!(result, Ok(InstallOutcome::OfferChanged)) {
                 self.invalidate_offer(&update);
             }
             self.emit_state();

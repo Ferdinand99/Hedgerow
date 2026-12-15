@@ -567,11 +567,7 @@ impl RootView {
         }
         let mut news = Vec::new();
         let mut suggestions = Vec::new();
-        let current_catalog = state.catalog.as_ref().is_some_and(|catalog| {
-            catalog.freshness == hedgerow_catalog::Freshness::Fresh
-                && catalog.last_error.is_none()
-                && catalog.expires_at > jiff::Timestamp::now()
-        });
+        let current_catalog = model.catalog_is_current();
         for app in &state.apps {
             let id = &app.entry.id;
             if app.install_location.is_some() {
@@ -658,6 +654,93 @@ impl RootView {
             )
     }
 
+    fn selected_installs(&self, cx: &gpui::App) -> Option<(Vec<hedgerow_backend::AppUpdate>, Option<u64>)> {
+        let model = self.model.read(cx);
+        let state = model.state.as_ref()?;
+        if !model.catalog_is_current() || self.install_selection.is_empty() {
+            return None;
+        }
+        let mut total = Some(0u64);
+        let mut apps = Vec::with_capacity(self.install_selection.len());
+        for id in &self.install_selection {
+            let app = model.card(id).filter(|card| card.view.actions.install)?;
+            let version = app.entry.latest_version.clone();
+            let size = hedgerow_ui_model::cards::catalog_download_bytes(&app.entry, &version, state.target);
+            total = total.and_then(|sum| sum.checked_add(size?));
+            apps.push(hedgerow_backend::AppUpdate { id: id.clone(), version });
+        }
+        Some((apps, total))
+    }
+
+    pub(super) fn apply_install_selection(
+        &mut self, approved: &[hedgerow_backend::AppUpdate], cx: &mut Context<Self>,
+    ) {
+        self.close_sheet(cx);
+        if self.model.read(cx).can_start_update_queue()
+            && self.selected_installs(cx).is_some_and(|(current, _)| current.as_slice() == approved)
+        {
+            self.send(Command::StartInstalls(approved.to_vec()), cx);
+            self.install_selection.clear();
+        } else {
+            self.model.update(cx, |model, cx| {
+                model.push_toast(t(self.locale, "queue.offer_changed").into(), cx);
+            });
+        }
+    }
+
+    fn render_install_selection(&self, ids: &[AppId], cx: &mut Context<Self>) -> AnyElement {
+        let model = self.model.read(cx);
+        let candidates = ids.iter().chain(self.install_selection.iter().filter(|id| !ids.contains(id)))
+            .filter_map(|id| {
+                let selected = self.install_selection.contains(id);
+                let available = model.card(id).is_some_and(|card| card.view.actions.install);
+                (selected || available).then(|| (id.clone(), model.app_name(id), selected))
+            }).collect::<Vec<_>>();
+        let plan = self.selected_installs(cx);
+        let total = plan.as_ref().and_then(|(_, total)| *total);
+        let size = total.map_or_else(|| t(self.locale, "detail.unknown").to_owned(),
+            |bytes| format::bytes_label(bytes, self.locale));
+        let enabled = plan.is_some() && model.can_start_update_queue();
+        let locale = self.locale;
+        div().flex().flex_col().gap(px(8.0))
+            .when(!candidates.is_empty(), |panel| {
+                panel.child(div().id("batch-install-heading").role(Role::Heading).aria_level(2)
+                    .font_weight(FontWeight::SEMIBOLD).child(t(locale, "install_queue.select")))
+            })
+            .child(div().flex().flex_wrap().gap(px(8.0)).children(
+                candidates.into_iter().map(|(id, name, selected)| {
+                    let key = if selected { "install_queue.unselect" } else { "install_queue.mark" };
+                    button(SharedString::from(format!("batch-mark-{id}")),
+                        tf(locale, key, &[("app", &name)]), ButtonKind::Plain, true, 36.0, &self.theme)
+                        .aria_toggled(if selected { gpui::Toggled::True } else { gpui::Toggled::False })
+                        .on_click(cx.listener(move |root, _, _, cx| {
+                            if !root.install_selection.remove(&id)
+                                && root.model.read(cx).card(&id).is_some_and(|app| app.view.actions.install)
+                            {
+                                root.install_selection.insert(id.clone());
+                            }
+                            cx.notify();
+                        }))
+                })
+            ))
+            .when(!self.install_selection.is_empty(), |panel| {
+                panel.child(div().flex().items_center().flex_wrap().gap(px(8.0))
+                    .child(tf(locale, "install_queue.size", &[("size", &size)]))
+                    .child(button("batch-review", t(locale, "install_queue.review"), ButtonKind::Primary,
+                        enabled, 36.0, &self.theme)
+                        .when(enabled, |button| button.on_click(cx.listener(move |root, _, _, cx| {
+                            if let Some((apps, total)) = root.selected_installs(cx) {
+                                let size = total.map_or_else(|| t(root.locale, "detail.unknown").to_owned(),
+                                    |bytes| format::bytes_label(bytes, root.locale));
+                                root.model.update(cx, |model, cx| {
+                                    model.sheet = Some(crate::model::Sheet::ConfirmInstalls { apps, size });
+                                    cx.notify();
+                                });
+                            }
+                        })))))
+            }).into_any_element()
+    }
+
     pub(crate) fn render_all_apps(
         &mut self,
         window: &mut Window,
@@ -679,6 +762,8 @@ impl RootView {
         };
         self.page_frame("all-apps")
             .child(self.page_header(t(locale, "apps.title"), None, true, cx))
+            .child(self.render_install_selection(&ids, cx))
+            .children(self.render_update_queue(true, cx))
             .child(
                 div()
                     .flex()
@@ -787,7 +872,7 @@ impl RootView {
             }))
         });
         let has_rows = !offers.is_empty() || !active.is_empty();
-        let queue = self.render_update_queue(cx);
+        let queue = self.render_update_queue(false, cx);
         let show_status = match status {
             UpdatesStatus::Available => false,
             UpdatesStatus::NoInstalledApps

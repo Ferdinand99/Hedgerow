@@ -68,7 +68,11 @@ pub fn queue_view(
                     Some(OpEvent::Installing) => t(locale, "progress.installing").into(),
                     None => t(locale, "queue.checking").into(),
                 },
-                QueueItemStatus::Updated => t(locale, "queue.updated").into(),
+                QueueItemStatus::Updated => t(locale, if queue.new_installs {
+                    "install_queue.installed"
+                } else {
+                    "queue.updated"
+                }).into(),
                 QueueItemStatus::AlreadyCurrent => t(locale, "queue.current").into(),
                 QueueItemStatus::OfferChanged => t(locale, "queue.offer_changed").into(),
                 QueueItemStatus::Failed(OpErrorKind::AppRunning) => {

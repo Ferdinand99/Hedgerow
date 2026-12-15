@@ -856,11 +856,12 @@ impl DemoQueue {
     fn command(&mut self, command: &Command, tx: &async_channel::Sender<Event>) -> bool {
         use QueueItemStatus as Status;
         match command {
-            Command::StartUpdates(_) | Command::RetryUpdates if self.state.active => {
+            Command::StartUpdates(_) | Command::StartInstalls(_) | Command::RetryUpdates if self.state.active => {
                 let _ = tx.try_send(Event::UpdateQueueRejected(OpErrorKind::Busy));
                 return true;
             }
-            Command::StartUpdates(updates) => {
+            Command::StartUpdates(updates) | Command::StartInstalls(updates) => {
+                self.state.new_installs = matches!(command, Command::StartInstalls(_));
                 self.state.items = updates
                     .iter()
                     .cloned()
@@ -927,11 +928,23 @@ impl DemoQueue {
                 .iter_mut()
                 .find(|row| row.status == Status::Running)
             {
-                if row.update.id.as_str() == "patient-partridge" && !self.partridge_failed {
+                if !self.state.new_installs && row.update.id.as_str() == "patient-partridge" && !self.partridge_failed {
                     self.partridge_failed = true;
                     row.status = Status::Failed(OpErrorKind::AppRunning);
                 } else {
-                    complete_overview_update(state, &row.update.id);
+                    if self.state.new_installs {
+                        if let Some(card) = state.apps.iter_mut().find(|card| card.entry.id == row.update.id) {
+                            card.view.status = AppStatus::Installed {
+                                version: Some(row.update.version.clone()),
+                                managed: Managed::ByLauncher,
+                            };
+                            card.view.actions.install = false;
+                            card.view.actions.open = true;
+                            card.view.actions.uninstall = true;
+                        }
+                    } else {
+                        complete_overview_update(state, &row.update.id);
+                    }
                     let _ = tx.try_send(Event::State(state.clone()));
                     row.status = Status::Updated;
                 }

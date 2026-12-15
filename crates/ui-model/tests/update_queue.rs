@@ -22,6 +22,7 @@ fn active_queue_shows_progress_and_offers_stop_only_when_work_is_waiting() {
         ],
         active: true,
         stopping: false,
+        new_installs: false,
     };
     let view = queue_view(
         &queue,
@@ -54,6 +55,7 @@ fn a_terminal_queue_preserves_results_and_only_retries_remaining_eligible_items(
         ],
         active: false,
         stopping: false,
+        new_installs: false,
     };
     let view = queue_view(&queue, ToString::to_string, None, Locale::Nb);
     assert!(!view.can_stop);

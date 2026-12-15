@@ -53,6 +53,7 @@ pub enum Sheet {
     },
     /// Asks before an app is removed ("Your data is kept").
     ConfirmUninstall { id: AppId, name: String },
+    ConfirmInstalls { apps: Vec<hedgerow_backend::AppUpdate>, size: String },
     /// What is new in the version of Hedgerow that is on offer: the notes of the release, as plain
     /// text.
     SelfUpdateNotes { version: String, notes: String },
@@ -120,6 +121,14 @@ impl LauncherModel {
                 .state
                 .as_ref()
                 .is_some_and(|state| state.update_check.status == UpdateCheckStatus::Checking)
+    }
+
+    pub(crate) fn catalog_is_current(&self) -> bool {
+        self.state.as_ref().and_then(|state| state.catalog.as_ref()).is_some_and(|catalog| {
+            catalog.freshness == hedgerow_catalog::Freshness::Fresh
+                && catalog.expires_at > (self.clock)()
+                && catalog.last_error.is_none()
+        })
     }
 
     pub fn app_updates(&self) -> UpdatesModel<'_> {
@@ -370,7 +379,7 @@ impl LauncherModel {
                 self.uninstalling.insert(id.clone());
             }
             Command::Refresh => self.pending_refreshes += 1,
-            Command::StartUpdates(updates) => {
+            Command::StartUpdates(updates) | Command::StartInstalls(updates) => {
                 self.queue_requested =
                     Some(updates.iter().map(|update| update.id.clone()).collect());
             }

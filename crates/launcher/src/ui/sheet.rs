@@ -344,6 +344,20 @@ impl RootView {
                     ],
                 )
             }
+            Sheet::ConfirmInstalls { apps, size } => {
+                let list = apps.iter().map(|app| {
+                    format!("{} {}", self.model.read(cx).app_name(&app.id), app.version)
+                }).collect::<Vec<_>>().join(", ");
+                let cancel = button("sheet-cancel", t(locale, "common.cancel"), ButtonKind::Plain,
+                    true, 40.0, &th)
+                    .on_click(cx.listener(|root, _, _, cx| root.close_sheet(cx)));
+                let confirm = button("sheet-install-apps", t(locale, "install_queue.confirm"), ButtonKind::Primary,
+                    true, 40.0, &th)
+                    .on_click(cx.listener(move |root, _, _, cx| root.apply_install_selection(&apps, cx)));
+                (t(locale, "install_queue.review").into(),
+                    tf(locale, "install_queue.confirm_text", &[("apps", &list), ("size", &size)]),
+                    vec![track(cancel, &safe).into_any_element(), track(confirm, &other).into_any_element()])
+            }
             Sheet::SelfUpdateNotes { version, notes } => {
                 let close = button(
                     "sheet-close",

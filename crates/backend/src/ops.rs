@@ -58,7 +58,13 @@ pub(crate) enum InstallOutcome {
 fn queued_position(
     installed: Option<&Installation>,
     approved: &Version,
+    new_install: bool,
 ) -> Result<Option<InstallOutcome>, OpError> {
+    if new_install {
+        // The confirmation is for a fresh install. A copy that appeared independently
+        // needs a new decision, even when already at the requested version.
+        return Ok(installed.map(|_| InstallOutcome::OfferChanged));
+    }
     let inst = installed
         .ok_or_else(|| OpError::new(OpErrorKind::NotAvailable, "the app is no longer installed"))?;
     if inst.managed != Managed::ByLauncher {
@@ -177,6 +183,7 @@ impl Ctx {
         guard: Arc<OpGuard>,
         cancel: watch::Receiver<bool>,
         approved: Option<&Version>,
+        new_install: bool,
     ) -> Result<InstallOutcome, OpError> {
         // The folders were checked at the start; a failed check stays failed, and they are
         // looked at again now, since they are what everything below is written to.
@@ -196,10 +203,12 @@ impl Ctx {
         })?;
         let existing = self.detect_one(&app).await?;
         if let Some(approved) = approved {
-            if let Some(outcome) = queued_position(existing.as_ref(), approved)? {
+            if let Some(outcome) = queued_position(existing.as_ref(), approved, new_install)? {
                 return Ok(outcome);
             }
-            if approved.cmp_precedence(&app.latest_version).is_lt() {
+            if (new_install && approved != &app.latest_version)
+                || approved.cmp_precedence(&app.latest_version).is_lt()
+            {
                 return Ok(InstallOutcome::OfferChanged);
             }
         }
@@ -324,8 +333,11 @@ impl Ctx {
             let shared = self.lock_shared();
             // The manifest request may have been pending while a catalog rejection stopped the
             // queue. Admit the transfer at this boundary, with no network I/O under either lock.
-            let (_, fresh) =
+            let (current, fresh) =
                 self.install_entry_locked(&mut busy, &shared, id, approved.is_some())?;
+            if new_install && (current.latest_version != version || !same_install_entry(&current, &app)) {
+                return Ok(InstallOutcome::OfferChanged);
+            }
             if fresh != Freshness::Fresh {
                 return Err(outdated(fresh));
             }
@@ -367,7 +379,7 @@ impl Ctx {
         // only approved for an existing, managed installation that still needs this version.
         let existing = if let Some(approved) = approved {
             let observed = self.detect_one(&app).await?;
-            if let Some(outcome) = queued_position(observed.as_ref(), approved)? {
+            if let Some(outcome) = queued_position(observed.as_ref(), approved, new_install)? {
                 return Ok(outcome);
             }
             observed
@@ -406,7 +418,9 @@ impl Ctx {
                     "the catalog changed while the file was downloaded; nothing was installed, try again",
                 ));
             }
-            if approved.is_some() && version.cmp_precedence(&current.latest_version).is_lt() {
+            if (new_install && version != current.latest_version)
+                || (approved.is_some() && version.cmp_precedence(&current.latest_version).is_lt())
+            {
                 return Ok(InstallOutcome::OfferChanged);
             }
             shared.reserve_mutation(&app, self.target)?
@@ -623,4 +637,25 @@ fn app_running() -> OpError {
         OpErrorKind::AppRunning,
         "the app is running: close it and try again",
     )
+}
+
+#[cfg(test)]
+mod install_position_tests {
+    use super::*;
+    use hedgerow_core::InstallKind;
+
+    #[test]
+    fn a_new_install_does_not_repurpose_an_existing_copy() {
+        let version = Version::new(1, 2, 3);
+        let existing = Installation {
+            kind: InstallKind::NsisUser,
+            managed: Managed::ByLauncher,
+            version: Some(version.clone()),
+            location: PathBuf::from("app"),
+        };
+        assert!(matches!(queued_position(Some(&existing), &version, true),
+            Ok(Some(InstallOutcome::OfferChanged))));
+        assert!(matches!(queued_position(None, &version, true), Ok(None)));
+        assert!(queued_position(None, &version, false).is_err());
+    }
 }

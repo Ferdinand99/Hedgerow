@@ -1069,7 +1069,8 @@ impl Ctx {
             Command::Update(update) => {
                 Self::run_op(ctx, update.id, Op::Install(Some(update.version)))
             }
-            Command::StartUpdates(updates) => ctx.start_updates(Some(updates)),
+            Command::StartUpdates(updates) => ctx.start_updates(Some((false, updates))),
+            Command::StartInstalls(apps) => ctx.start_updates(Some((true, apps))),
             Command::RetryUpdates => ctx.start_updates(None),
             Command::StopUpdates => ctx.stop_updates(),
             Command::Uninstall(id) => Self::run_op(ctx, id, Op::Uninstall),
@@ -1132,7 +1133,7 @@ impl Ctx {
                             // Keep the app reserved through the queue update so a retry cannot
                             // take the old result between completion and reconciliation.
                             let outcome = ctx
-                                .install(&id, Arc::clone(&guard), cancel, approved.as_ref())
+                                .install(&id, Arc::clone(&guard), cancel, approved.as_ref(), false)
                                 .await?;
                             match outcome {
                                 InstallOutcome::OfferChanged => {

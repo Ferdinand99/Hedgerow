@@ -347,5 +347,15 @@
   "favorites.later": "Move {app} later",
   "home.recent": "Recently opened",
   "home.unread": "New for your apps",
-  "home.suggestions": "Available for this device"
+  "home.suggestions": "Available for this device",
+  "install_queue.select": "Select apps to install together",
+  "install_queue.mark": "Select {app}",
+  "install_queue.unselect": "Deselect {app}",
+  "install_queue.size": "Total download size · {size}",
+  "install_queue.title": "App installation results",
+  "install_queue.retry": "Retry remaining installations",
+  "install_queue.installed": "Installed",
+  "install_queue.review": "Review selected apps",
+  "install_queue.confirm": "Install selected apps",
+  "install_queue.confirm_text": "Install these versions in order? {apps}. Total download size · {size}."
 }
