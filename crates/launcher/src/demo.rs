@@ -3,7 +3,8 @@
 //!
 //! - `catalog`: a library with an app that has an update, news from the family, other apps
 //! - `overview`: the Updates page with two offers, download sizes, and an externally managed app
-//! - `queue`: two queued updates, with the second app needing a retry the first time
+//! - `queue`: two offers to queue, with the second app needing a retry the first time
+//! - `queue-partial`: one app updated and one waiting for a retry, ready to photograph
 //! - `installing`: an update downloading at 62 %, with the bar at the bottom
 //! - `carousel`: eight news slides
 //! - `empty`: nothing installed and no news (the welcome banner)
@@ -66,7 +67,8 @@ pub fn requested() -> Option<DemoRequest> {
         .ok()
         .filter(|s| !s.is_empty())
         .or_else(|| {
-            matches!(scenario.as_str(), "overview" | "queue").then(|| "updates".to_string())
+            matches!(scenario.as_str(), "overview" | "queue" | "queue-partial")
+                .then(|| "updates".to_string())
         });
     Some(DemoRequest {
         scenario,
@@ -647,8 +649,21 @@ pub fn start(scenario: &str) -> BackendHandle {
         .spawn(move || {
             let dir = std::env::temp_dir().join(format!("hedgerow-demo-{}", std::process::id()));
             let initial_check = "2026-12-14T13:55:00Z".parse().expect("a demo time");
-            let mut current = state(&scenario, initial_check);
+            let fixture = if scenario == "queue-partial" {
+                "queue"
+            } else {
+                &scenario
+            };
+            let mut current = state(fixture, initial_check);
+            let mut queue = if scenario == "queue-partial" {
+                DemoQueue::partial(&mut current)
+            } else {
+                DemoQueue::default()
+            };
             let _ = event_tx.try_send(Event::State(current.clone()));
+            if !queue.state.items.is_empty() {
+                queue.publish(&event_tx);
+            }
             send_pictures(&dir, &event_tx, APPS);
             let pp = hedgerow_catalog::AppId::new("patient-partridge").expect("an id");
             let nn = hedgerow_catalog::AppId::new("nimble-newt").expect("an id");
@@ -679,7 +694,6 @@ pub fn start(scenario: &str) -> BackendHandle {
                 }
                 _ => {}
             }
-            let mut queue = DemoQueue::default();
             // Keep accepting commands while a queued app is working, especially Stop.
             loop {
                 let command = if queue.state.active {
@@ -756,7 +770,7 @@ pub fn start(scenario: &str) -> BackendHandle {
                         ev: OpEvent::Installing,
                     });
                     std::thread::sleep(Duration::from_millis(800));
-                    if matches!(scenario.as_str(), "overview" | "queue") {
+                    if matches!(fixture, "overview" | "queue") {
                         complete_overview_update(&mut current, &id);
                         let _ = event_tx.try_send(Event::State(current.clone()));
                     }
@@ -776,6 +790,30 @@ struct DemoQueue {
 }
 
 impl DemoQueue {
+    fn partial(current: &mut LauncherState) -> Self {
+        let items = hedgerow_ui_model::updates_status(Some(current), false, false, clock())
+            .approved_updates(&Default::default())
+            .into_iter()
+            .map(|update| {
+                let status = if update.id.as_str() == "patient-partridge" {
+                    QueueItemStatus::Failed(OpErrorKind::AppRunning)
+                } else {
+                    complete_overview_update(current, &update.id);
+                    QueueItemStatus::Updated
+                };
+                QueueItem { update, status }
+            })
+            .collect();
+        Self {
+            state: UpdateQueue {
+                items,
+                ..UpdateQueue::default()
+            },
+            partridge_failed: true,
+            ..Self::default()
+        }
+    }
+
     fn publish(&self, tx: &async_channel::Sender<Event>) {
         let _ = tx.try_send(Event::UpdateQueue(self.state.clone()));
     }
@@ -1049,6 +1087,42 @@ mod tests {
         let remaining = updates_status(Some(&demo), false, false, clock());
         assert_eq!(remaining.apps.len(), 1);
         assert_ne!(remaining.apps[0].entry.id, updated);
+    }
+
+    #[test]
+    fn partial_queue_demo_starts_with_a_completed_result_and_can_retry() {
+        let handle = start("queue-partial");
+        let current = next_state(&handle.events);
+        let Event::UpdateQueue(queue) = next_event(&handle.events) else {
+            panic!("the partial result follows the initial app state");
+        };
+        assert!(!queue.active);
+        assert_eq!(queue.items.len(), 2);
+        assert_eq!(queue.items[0].update.id.as_str(), "nimble-newt");
+        assert_eq!(queue.items[0].status, QueueItemStatus::Updated);
+        assert_eq!(queue.items[1].update.id.as_str(), "patient-partridge");
+        assert_eq!(
+            queue.items[1].status,
+            QueueItemStatus::Failed(OpErrorKind::AppRunning)
+        );
+        let offers = hedgerow_ui_model::updates_status(Some(&current), false, false, clock())
+            .approved_updates(&Default::default());
+        assert_eq!(offers, vec![queue.items[1].update.clone()]);
+
+        handle.commands.try_send(Command::RetryUpdates).unwrap();
+        loop {
+            match next_event(&handle.events) {
+                Event::UpdateQueue(queue) if !queue.active => {
+                    assert!(queue
+                        .items
+                        .iter()
+                        .all(|row| row.status == QueueItemStatus::Updated));
+                    break;
+                }
+                Event::InstallSelected { id, .. } => assert_eq!(id.as_str(), "patient-partridge"),
+                _ => {}
+            }
+        }
     }
 
     #[test]

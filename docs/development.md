@@ -184,6 +184,9 @@ apps. `HEDGEROW_DEMO=<scenario>` picks one:
 | Scenario | What it shows |
 |---|---|
 | `catalog` | A library with an app that has an update, news from the family and other apps |
+| `overview` | The Updates page with two offers, download sizes, release news and an externally managed app |
+| `queue` | The Updates page before starting a queue. Use **Update all** to see progress and a first-attempt failure |
+| `queue-partial` | The Updates page after one app updated and the other failed because it was open. **Try remaining updates again** updates the failed app |
 | `installing` (also `downloading`) | An update that is downloading, with the bar at the bottom |
 | `carousel` | Eight news slides |
 | `empty` | Nothing installed and no news (the welcome banner) |
@@ -197,7 +200,10 @@ apps. `HEDGEROW_DEMO=<scenario>` picks one:
 
 `HEDGEROW_DEMO_PAGE` (`home`, `apps`, `updates`, `settings`, `app:<id>`), `HEDGEROW_DEMO_VIEW`
 (`grid` or `list`) and `HEDGEROW_DEMO_LANG` (`en` or `nb`) choose what is shown. Combined with smoke
-mode, `scripts/demo-screenshots.sh` photographs the scenarios in both themes:
+mode, `scripts/demo-screenshots.sh` photographs the scenarios in both themes. The three Updates
+scenarios above are captured in English and Norwegian Bokmål. The partial result is ready when
+the window opens. To see the progress and stop controls, open `queue` without smoke mode and
+start the queue yourself.
 
 ```sh
 cargo build --locked -p hedgerow --features smoke,demo
