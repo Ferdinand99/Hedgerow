@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/Ferdinand99/Hedgerow/compare/v0.3.0...v0.4.0) (2026-12-15)
+
+
+### Features
+
+* **launcher:** add optional background mode, update notifications, history and favorites ([#34](https://github.com/Ferdinand99/Hedgerow/issues/34)) ([7c010e8](https://github.com/Ferdinand99/Hedgerow/commit/7c010e8d63e3762286467f9e5415c74505926b66))
+
 ## [0.3.0](https://github.com/Ferdinand99/Hedgerow/compare/v0.2.0...v0.3.0) (2026-12-15)
 
 
