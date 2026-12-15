@@ -438,6 +438,53 @@ fn recover(root: &Path, work: &Path, journal: &Journal) -> Result<(), PlatformEr
         }
         return cleanup(root, work, journal, true);
     }
+    // Detect an ambiguity in any row before restoring another row.
+    for item in &journal.items {
+        let slots = Slots::new(root, work, &item.name);
+        match live_id(&slots.live)? {
+            Some(id) if id == item.original => {
+                let _ = checked(&slots.live, &item.original, &item.original_hash, &item.dacl)?;
+                if live_id(&slots.original)?.is_some() {
+                    return Err(uncertain());
+                }
+                if live_id(&slots.candidate)?.is_some() {
+                    let _ = checked(
+                        &slots.candidate,
+                        &item.candidate,
+                        &item.expected,
+                        &item.dacl,
+                    )?;
+                }
+            }
+            Some(id) if id == item.candidate => {
+                let _ = checked(&slots.live, &item.candidate, &item.expected, &item.dacl)?;
+                let _ = checked(
+                    &slots.original,
+                    &item.original,
+                    &item.original_hash,
+                    &item.dacl,
+                )?;
+                if live_id(&slots.candidate)?.is_some() {
+                    return Err(uncertain());
+                }
+            }
+            None => {
+                let _ = checked(
+                    &slots.original,
+                    &item.original,
+                    &item.original_hash,
+                    &item.dacl,
+                )?;
+                let _ = checked(
+                    &slots.candidate,
+                    &item.candidate,
+                    &item.expected,
+                    &item.dacl,
+                )?;
+            }
+            _ => return Err(uncertain()),
+        }
+    }
     for item in journal.items.iter().rev() {
         let slots = Slots::new(root, work, &item.name);
         match live_id(&slots.live)? {
@@ -636,4 +683,54 @@ pub(crate) fn repair(
     cleanup(root, &work, &journal, true)?;
     retire(root, pinned)?;
     Ok(existing.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovers_an_interrupted_rename_and_refuses_an_unknown_replacement() {
+        for foreign in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path();
+            let work = root.join(WORK);
+            fs::create_dir(&work).unwrap();
+            let slots = Slots::new(root, &work, "fixture.exe");
+            write_new(&slots.live, b"original").unwrap();
+            write_new(&slots.candidate, b"candidate").unwrap();
+            let mut access = Access::read(&slots.live).unwrap();
+            access.copy_to(&slots.candidate).unwrap();
+            let mut original = open_slot(&slots.live, true).unwrap().unwrap();
+            let mut candidate = open_slot(&slots.candidate, true).unwrap().unwrap();
+            let row = Item {
+                name: "fixture.exe".into(),
+                original: identity(&original, false).unwrap(),
+                candidate: identity(&candidate, false).unwrap(),
+                original_hash: hash(&mut original).unwrap(),
+                expected: hash(&mut candidate).unwrap(),
+                dacl: access.hash,
+            };
+            let journal = Journal {
+                app: "fixture".into(),
+                version: "1.2.3".into(),
+                directory: identity(&pin_directory(root).unwrap(), true).unwrap(),
+                items: vec![row],
+            };
+            write_new(&work.join(JOURNAL), &serde_json::to_vec(&journal).unwrap()).unwrap();
+            rename(&original, &slots.original).unwrap();
+            drop(original);
+            drop(candidate);
+            if foreign {
+                write_new(&slots.live, b"independent").unwrap();
+                assert!(recover(root, &work, &journal).is_err());
+                assert_eq!(fs::read(&slots.original).unwrap(), b"original");
+                assert_eq!(fs::read(&slots.live).unwrap(), b"independent");
+            } else {
+                recover(root, &work, &journal).unwrap();
+                assert_eq!(fs::read(&slots.live).unwrap(), b"original");
+                assert!(!slots.candidate.exists());
+            }
+        }
+    }
 }
