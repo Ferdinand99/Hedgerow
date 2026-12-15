@@ -215,6 +215,7 @@ pub(crate) struct Busy {
     pub installing: Option<AppId>,
     pub cancels: HashMap<AppId, watch::Sender<bool>>,
     pub queue: UpdateQueue,
+    pub install_approvals: Vec<crate::InstallApproval>,
     /// A mandatory catalog failure survives transient errors until a fresh catalog is verified.
     pub catalog_block: Option<OpErrorKind>,
     /// The active sequence stays stopped even if the catalog is repaired before its worker ends.
@@ -1069,14 +1070,19 @@ impl Ctx {
             Command::Update(update) => {
                 Self::run_op(ctx, update.id, Op::Install(Some(update.version)))
             }
-            Command::StartUpdates(updates) => ctx.start_updates(Some((false, updates))),
-            Command::StartInstalls(apps) => ctx.start_updates(Some((true, apps))),
+            Command::StartUpdates(updates) => {
+                ctx.start_updates(Some(crate::update_queue::QueuePlan::Updates(updates)))
+            }
+            Command::StartInstalls(apps) => {
+                ctx.start_updates(Some(crate::update_queue::QueuePlan::Installs(apps)))
+            }
             Command::RetryUpdates => ctx.start_updates(None),
             Command::StopUpdates => ctx.stop_updates(),
             Command::Repair(app) => Self::run_op(ctx, app.id, Op::Repair(app.version)),
             Command::Reveal(id) => Self::run_op(ctx, id, Op::Reveal),
             Command::Uninstall(id) => Self::run_op(ctx, id, Op::Uninstall),
             Command::Open(id) => Self::run_op(ctx, id, Op::Open),
+            Command::QuickOpen { id, request } => Self::run_op(ctx, id, Op::QuickOpen(request)),
             Command::OpenHomepage(id) => Self::run_op(ctx, id, Op::OpenHomepage),
             Command::OpenLink(url) => {
                 tokio::spawn(async move {
@@ -1104,12 +1110,16 @@ impl Ctx {
     fn run_op(ctx: Arc<Ctx>, id: AppId, op: Op) {
         let report_done = matches!(op, Op::Install(_) | Op::Repair(_) | Op::Uninstall);
         let opening_link = matches!(op, Op::OpenHomepage);
-        let opening_app = matches!(op, Op::Open);
+        let opening_app = matches!(op, Op::Open | Op::QuickOpen(_));
+        let request = match &op {
+            Op::QuickOpen(request) => Some(*request),
+            _ => None,
+        };
         let revealing_app = matches!(op, Op::Reveal);
         let kind = match op {
             Op::Install(_) | Op::Repair(_) => Some(ReservationKind::Install),
             Op::Uninstall => Some(ReservationKind::Uninstall),
-            Op::Open | Op::Reveal => Some(ReservationKind::Open),
+            Op::Open | Op::QuickOpen(_) | Op::Reveal => Some(ReservationKind::Open),
             Op::OpenHomepage => None,
         };
         let reservation = match kind {
@@ -1118,7 +1128,13 @@ impl Ctx {
                 Ok(reservation) => Some(reservation),
                 Err(rejection) => {
                     let err = rejection.error;
-                    ctx.send(if opening_app || revealing_app || rejection.occupied {
+                    ctx.send(if let Some(request) = request {
+                        Event::QuickOpenFinished {
+                            request,
+                            id,
+                            result: Err(err),
+                        }
+                    } else if opening_app || revealing_app || rejection.occupied {
                         Event::AppActionRejected { id, err }
                     } else {
                         Event::Failed { id: Some(id), err }
@@ -1141,7 +1157,7 @@ impl Ctx {
                                     Arc::clone(&guard),
                                     cancel,
                                     approved.as_ref(),
-                                    false,
+                                    None,
                                     false,
                                 )
                                 .await?;
@@ -1160,7 +1176,7 @@ impl Ctx {
                             }
                         }
                         (Op::Repair(version), Some((guard, cancel))) => ctx
-                            .install(&id, guard, cancel, Some(&version), false, true)
+                            .install(&id, guard, cancel, Some(&version), None, true)
                             .await
                             .map(|outcome| matches!(outcome, InstallOutcome::OfferChanged)),
                         (Op::Reveal, Some((guard, _))) => {
@@ -1169,7 +1185,9 @@ impl Ctx {
                         (Op::Uninstall, Some((guard, _))) => {
                             ctx.uninstall(&id, guard).await.map(|()| false)
                         }
-                        (Op::Open, Some((guard, _))) => ctx.open(&id, guard).await.map(|()| false),
+                        (Op::Open | Op::QuickOpen(_), Some((guard, _))) => {
+                            ctx.open(&id, guard).await.map(|()| false)
+                        }
                         (Op::OpenHomepage, None) => ctx.open_homepage(&id).await.map(|()| false),
                         _ => unreachable!("only app operations reserve a slot"),
                     }
@@ -1187,9 +1205,17 @@ impl Ctx {
             } else if opening_app {
                 // Detection may have changed the installed status even if opening was refused.
                 ctx.emit_state();
-                match result {
-                    Ok(_) => ctx.send(Event::AppOpened(id)),
-                    Err(err) => ctx.send(Event::AppActionRejected { id, err }),
+                if result.is_ok() {
+                    ctx.send(Event::AppOpened(id.clone()));
+                }
+                if let Some(request) = request {
+                    ctx.send(Event::QuickOpenFinished {
+                        request,
+                        id,
+                        result: result.map(|_| ()),
+                    });
+                } else if let Err(err) = result {
+                    ctx.send(Event::AppActionRejected { id, err });
                 }
             } else if revealing_app {
                 if let Err(err) = result {
@@ -1246,6 +1272,7 @@ enum Op {
     Reveal,
     Uninstall,
     Open,
+    QuickOpen(u64),
     OpenHomepage,
 }
 

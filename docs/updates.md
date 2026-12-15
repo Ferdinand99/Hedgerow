@@ -255,3 +255,22 @@ version is out. Publish a newer version; a launcher never goes back to an older 
 | "Hedgerow can't replace itself in the folder it runs from (for example Program Files). Install it again for your own user." (nb: "Hedgerow kan ikke bytte ut seg selv i mappen den kjører fra (for eksempel Program Files). Installer den på nytt for din egen bruker.") | Windows: the folder of the program is not writable for the user, as with a per-machine install. | Install again with the installer (per user). |
 | "Hedgerow is up to date." (nb: "Hedgerow er oppdatert.") | Nothing newer is published. | None. |
 | (nothing) | An automatic check could not reach GitHub. | It tries again in six hours; *Check for updates* tells why. |
+
+### Windows repair
+
+Hedgerow discovers the exact release's `hedgerow-repair-windows-x64-v1.hrp` and `.sig` only for
+the known Newt and Partridge catalog entries. The normal Tauri installer offer and Hedgerow's
+self-update remain separate. The app update key authenticates the complete payload, including its
+file name and release version. Its header also binds the app ID and the fixed per-app inventory
+with file lengths and SHA-256 digests. Required license files must match, and replacement binaries
+must have x64 PE headers. An arbitrary installer or another version cannot supply repair files.
+
+Repair is limited to one detected per-user NSIS installation below local app data. Before moving
+any file Hedgerow checks the registered version and target, ordinary paths, existing file identities,
+running processes, available space and applicable DACLs. Partridge's helpers and PDFium also require
+the app's narrow AppContainer access. The stage and journal are on the install volume. No move
+overwrites an occupied name. The original files remain in the journal directory through the last
+content, permission and registration checks. A subsequent Repair for the same signed release
+settles a retained journal before any new repair attempt. Foreign or ambiguous paths remain
+unmodified. This recovery covers process interruption. Storage failure, individually modified
+permissions and ambiguous filesystem state can require inspecting a retained recovery directory.

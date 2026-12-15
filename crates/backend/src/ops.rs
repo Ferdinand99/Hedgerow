@@ -183,7 +183,7 @@ impl Ctx {
         guard: Arc<OpGuard>,
         cancel: watch::Receiver<bool>,
         approved: Option<&Version>,
-        new_install: bool,
+        install_approval: Option<&crate::InstallApproval>,
         repair: bool,
     ) -> Result<InstallOutcome, OpError> {
         // The folders were checked at the start; a failed check stays failed, and they are
@@ -195,7 +195,14 @@ impl Ctx {
             ));
         }
         ensure_private_dir(&self.data_dir)?;
+        let new_install = install_approval.is_some();
         let (app, freshness) = self.app_entry_for_install(id, approved.is_some())?;
+        if let Some(plan) = install_approval {
+            let shared = self.lock_shared();
+            if !plan.matches(&app, self.target, shared.manifests.get(id)) {
+                return Ok(InstallOutcome::OfferChanged);
+            }
+        }
         if freshness != Freshness::Fresh {
             return Err(outdated(freshness));
         }
@@ -318,12 +325,12 @@ impl Ctx {
             )
         })?;
         let downloads = self.downloads_dir();
-        ensure_private_dir(&downloads)?;
+        ensure_private_dir(&downloads).map_err(shared_download_error)?;
         let op_dir = downloads.join(format!("{id}-{version}"));
         let _ = std::fs::remove_dir_all(&op_dir);
         // Declared before anything is put in the folder, so it is removed last of all.
         let cleanup = CleanupDir(op_dir.clone());
-        ensure_private_dir(&op_dir)?;
+        ensure_private_dir(&op_dir).map_err(shared_download_error)?;
         let path = op_dir.join(&file_name);
 
         let download_bytes = if version == app.latest_version && measured_asset(target, asset_key) {
@@ -342,6 +349,11 @@ impl Ctx {
         } else {
             None
         };
+        if install_approval.is_some_and(|plan| {
+            plan.download_bytes.is_some() && plan.download_bytes != download_bytes
+        }) {
+            return Ok(InstallOutcome::OfferChanged);
+        }
         if let Some(bytes) = download_bytes.filter(|_| new_install || repair) {
             self.blocking(OPEN_TIMEOUT, move || {
                 let available = hedgerow_platform::available_bytes(&downloads)?;
@@ -366,8 +378,10 @@ impl Ctx {
             if fresh != Freshness::Fresh {
                 return Err(outdated(fresh));
             }
-            if (new_install || repair)
-                && (current.latest_version != version || !same_install_entry(&current, &app))
+            if install_approval
+                .is_some_and(|plan| !plan.matches(&current, self.target, shared.manifests.get(id)))
+                || ((new_install || repair)
+                    && (current.latest_version != version || !same_install_entry(&current, &app)))
             {
                 return Ok(InstallOutcome::OfferChanged);
             }
@@ -453,7 +467,9 @@ impl Ctx {
                     "the catalog changed while the file was downloaded; nothing was installed, try again",
                 ));
             }
-            if ((new_install || repair) && version != current.latest_version)
+            if install_approval
+                .is_some_and(|plan| !plan.matches(&current, self.target, shared.manifests.get(id)))
+                || ((new_install || repair) && version != current.latest_version)
                 || (approved.is_some() && version.cmp_precedence(&current.latest_version).is_lt())
             {
                 return Ok(InstallOutcome::OfferChanged);
@@ -842,6 +858,15 @@ fn same_install_entry(a: &hedgerow_catalog::AppEntry, b: &hedgerow_catalog::AppE
         && a.min_launcher_version == b.min_launcher_version
         && same_detection_target(a, b, None)
         && a.license == b.license
+}
+
+fn shared_download_error(error: OpError) -> OpError {
+    match error.kind {
+        OpErrorKind::PermissionDenied | OpErrorKind::Other => {
+            OpError::new(OpErrorKind::NotWritable, error.detail)
+        }
+        _ => error,
+    }
 }
 
 fn repair_unavailable() -> OpError {

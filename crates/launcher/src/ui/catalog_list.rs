@@ -195,6 +195,9 @@ impl RootView {
             .aria_label(t(self.locale, "search.label"))
             .track_focus(&self.search_focus)
             .aria_value(self.query.text().to_owned())
+            .when_some(self.quick_accessibility_selection(cx), |field, label| {
+                field.aria_description(label)
+            })
             .on_key_down(cx.listener(Self::on_search_key))
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(Self::search_down))
             .on_mouse_move(cx.listener(Self::search_drag))
@@ -455,16 +458,20 @@ impl RootView {
                         div()
                             .flex()
                             .items_center()
+                            .flex_wrap()
                             .gap(px(4.0))
                             .child(
                                 button(
                                     SharedString::from(selector.clone()),
-                                    label,
+                                    link.title.clone(),
                                     ButtonKind::Plain,
                                     link.can_open,
                                     36.0,
                                     &theme,
                                 )
+                                .max_w(px(360.0))
+                                .truncate()
+                                .aria_label(label)
                                 .debug_selector(move || selector.clone())
                                 .when(link.can_open, |button| {
                                     button.on_click(cx.listener(move |root, _, _, cx| {
@@ -489,12 +496,20 @@ impl RootView {
                                                 SharedString::from(format!(
                                                     "favorite-move-{offset}-{moved}"
                                                 )),
-                                                tf(locale, key, &[("app", &link.title)]),
+                                                t(
+                                                    locale,
+                                                    if offset < 0 {
+                                                        "favorites.earlier_short"
+                                                    } else {
+                                                        "favorites.later_short"
+                                                    },
+                                                ),
                                                 ButtonKind::Plain,
                                                 true,
                                                 36.0,
                                                 &theme,
                                             )
+                                            .aria_label(tf(locale, key, &[("app", &link.title)]))
                                             .on_click(
                                                 cx.listener(move |root, _, window, cx| {
                                                     if let Err(error) = crate::favorites::move_by(
@@ -523,16 +538,17 @@ impl RootView {
                                 row.child(
                                     button(
                                         SharedString::from(selector.clone()),
-                                        tf(
-                                            locale,
-                                            "favorites.remove_missing",
-                                            &[("app", &link.title)],
-                                        ),
+                                        t(locale, "favorites.remove_short"),
                                         ButtonKind::Plain,
                                         true,
                                         36.0,
                                         &theme,
                                     )
+                                    .aria_label(tf(
+                                        locale,
+                                        "favorites.remove_missing",
+                                        &[("app", &link.title)],
+                                    ))
                                     .debug_selector(move || selector.clone())
                                     .on_click(cx.listener(
                                         move |root, _, window, cx| {
@@ -626,12 +642,15 @@ impl RootView {
                                 rows.into_iter().map(|(id, title)| {
                                     button(
                                         SharedString::from(format!("{key}-{id}")),
-                                        title,
+                                        title.clone(),
                                         ButtonKind::Plain,
                                         true,
                                         36.0,
                                         &self.theme,
                                     )
+                                    .max_w(px(360.0))
+                                    .truncate()
+                                    .aria_label(title)
                                     .on_click(cx.listener(
                                         move |root, _, _, cx| {
                                             if open {
@@ -696,10 +715,19 @@ impl RootView {
             )
     }
 
+    fn batch_installable(card: &AppCard) -> bool {
+        card.view.actions.install
+            && card
+                .view
+                .latest
+                .as_ref()
+                .is_none_or(|latest| latest == &card.entry.latest_version)
+    }
+
     fn selected_installs(
         &self,
         cx: &gpui::App,
-    ) -> Option<(Vec<hedgerow_backend::AppUpdate>, Option<u64>)> {
+    ) -> Option<(Vec<hedgerow_backend::InstallApproval>, Option<u64>)> {
         let model = self.model.read(cx);
         let state = model.state.as_ref()?;
         if !model.catalog_is_current() || self.install_selection.is_empty() {
@@ -708,25 +736,20 @@ impl RootView {
         let mut total = Some(0u64);
         let mut apps = Vec::with_capacity(self.install_selection.len());
         for id in &self.install_selection {
-            let app = model.card(id).filter(|card| card.view.actions.install)?;
-            let version = app.entry.latest_version.clone();
-            let size = hedgerow_ui_model::cards::catalog_download_bytes(
-                &app.entry,
-                &version,
-                state.target,
-            );
-            total = total.and_then(|sum| sum.checked_add(size?));
-            apps.push(hedgerow_backend::AppUpdate {
-                id: id.clone(),
-                version,
-            });
+            let app = model
+                .card(id)
+                .filter(|card| Self::batch_installable(card))?;
+            let approval =
+                hedgerow_backend::InstallApproval::from_entry(&app.entry, state.target?)?;
+            total = total.and_then(|sum| sum.checked_add(approval.download_bytes?));
+            apps.push(approval);
         }
         Some((apps, total))
     }
 
     pub(super) fn apply_install_selection(
         &mut self,
-        approved: &[hedgerow_backend::AppUpdate],
+        approved: &[hedgerow_backend::InstallApproval],
         cx: &mut Context<Self>,
     ) {
         self.close_sheet(cx);
@@ -751,7 +774,7 @@ impl RootView {
             .chain(self.install_selection.iter().filter(|id| !ids.contains(id)))
             .filter_map(|id| {
                 let selected = self.install_selection.contains(id);
-                let available = model.card(id).is_some_and(|card| card.view.actions.install);
+                let available = model.card(id).is_some_and(Self::batch_installable);
                 (selected || available).then(|| (id.clone(), model.app_name(id), selected))
             })
             .collect::<Vec<_>>();
@@ -809,7 +832,7 @@ impl RootView {
                                     .model
                                     .read(cx)
                                     .card(&id)
-                                    .is_some_and(|app| app.view.actions.install)
+                                    .is_some_and(Self::batch_installable)
                             {
                                 root.install_selection.insert(id.clone());
                             }

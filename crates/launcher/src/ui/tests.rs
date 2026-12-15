@@ -542,9 +542,11 @@ fn the_overflow_menu_skips_blocked_actions_during_an_individual_update(cx: &mut 
     h.cx.simulate_keystrokes("tab");
     assert_eq!(focused_overlay_button(&mut h), Some(1));
     h.cx.simulate_keystrokes("tab");
+    assert_eq!(focused_overlay_button(&mut h), Some(2)); // Check for updates.
+    h.cx.simulate_keystrokes("tab");
     assert_eq!(focused_overlay_button(&mut h), Some(0));
-    h.cx.simulate_keystrokes("shift-tab");
-    assert_eq!(focused_overlay_button(&mut h), Some(1));
+    h.cx.simulate_keystrokes("shift-tab shift-tab");
+    assert_eq!(focused_overlay_button(&mut h), Some(1)); // Website.
     activate_focused_button(&mut h);
     assert_eq!(h.sent(), [Command::OpenHomepage(app.clone())]);
 
@@ -575,8 +577,8 @@ fn the_overflow_menu_skips_blocked_actions_during_an_individual_update(cx: &mut 
     assert_eq!(h.sent(), [Command::Open(app.clone())]);
 
     open_partridge_menu(&mut h);
-    h.cx.simulate_keystrokes("shift-tab");
-    assert_eq!(focused_overlay_button(&mut h), Some(3));
+    h.cx.simulate_keystrokes("tab tab tab");
+    assert_eq!(focused_overlay_button(&mut h), Some(3)); // Uninstall remains explicit.
     activate_focused_button(&mut h);
     h.model.read_with(h.cx, |m, _| {
         assert!(matches!(&m.sheet, Some(Sheet::ConfirmUninstall { id, .. }) if id == &app));
@@ -723,15 +725,16 @@ fn same_size_menu_keeps_focus_on_a_surviving_action_at_its_new_position(cx: &mut
         Some("0.3.0"),
         "0.3.0",
     );
+    installed.apps[1].view.actions.uninstall = false;
     h.push(Event::State(installed));
     h.root(|view, cx| view.go(Page::AllApps, cx));
     open_partridge_menu(&mut h);
     assert!(h
         .cx
         .debug_bounds("menu-patient-partridge-Uninstall")
-        .is_some());
+        .is_none());
     h.cx.simulate_keystrokes("tab");
-    assert_eq!(focused_overlay_button(&mut h), Some(1)); // Website in [Details, Website, Uninstall].
+    assert_eq!(focused_overlay_button(&mut h), Some(1)); // Website follows Details.
 
     let mut offered = state();
     offered.apps[1].view.actions.uninstall = false;
@@ -745,9 +748,9 @@ fn same_size_menu_keeps_focus_on_a_surviving_action_at_its_new_position(cx: &mut
         .is_none());
     assert_eq!(
         h.root(|view, _| view.overlay.as_ref().unwrap().handles.len()),
-        3
+        5
     );
-    assert_eq!(focused_overlay_button(&mut h), Some(2)); // Website in [Open, Details, Website].
+    assert_eq!(focused_overlay_button(&mut h), Some(2)); // Website now follows Open and Details.
     activate_focused_button(&mut h);
     assert_eq!(h.sent(), [Command::OpenHomepage(app)]);
 }
@@ -3958,7 +3961,7 @@ fn detail_menu_skips_the_current_page_and_traps_focus(cx: &mut TestAppContext) {
     h.push(Event::State(state()));
     for (app, count, key) in [
         ("nimble-newt", 1, "enter"),
-        ("patient-partridge", 3, "space"),
+        ("patient-partridge", 5, "space"),
     ] {
         h.root(|v, cx| v.on_open_detail(&id(app), cx));
         h.draw();
@@ -4040,7 +4043,17 @@ fn quick_launcher_opens_installed_apps_and_escape_restores_the_page(cx: &mut Tes
     });
     h.draw();
     h.cx.simulate_keystrokes("down enter");
-    assert_eq!(h.sent(), [Command::Open(id("patient-partridge"))]);
+    let pending = h.sent();
+    let [Command::QuickOpen { id: app, request }] = pending.as_slice() else {
+        panic!("expected quick command");
+    };
+    assert_eq!(app, &id("patient-partridge"));
+    assert_eq!(h.root(|root, _| root.page.clone()), Page::QuickLaunch);
+    h.push(Event::QuickOpenFinished {
+        id: app.clone(),
+        request: *request,
+        result: Ok(()),
+    });
     assert_eq!(h.root(|root, _| root.page.clone()), Page::Home);
     h.cx.update(|window, cx| {
         root.update(cx, |root, cx| {
@@ -4057,6 +4070,7 @@ fn quick_launcher_opens_installed_apps_and_escape_restores_the_page(cx: &mut Tes
 fn batch_install_waits_for_confirmation_and_rechecks_the_offered_version(cx: &mut TestAppContext) {
     let mut h = Harness::new(cx, Locale::En);
     let mut available = state();
+    available.apps[0].view.latest = Some(available.apps[0].entry.latest_version.clone());
     h.push(Event::State(available.clone()));
     h.root(|root, cx| root.go(Page::AllApps, cx));
     h.draw();
@@ -4081,4 +4095,94 @@ fn batch_install_waits_for_confirmation_and_rechecks_the_offered_version(cx: &mu
     h.cx.simulate_click(confirm.center(), gpui::Modifiers::default());
     assert!(h.sent().is_empty());
     assert!(h.root(|root, _| root.install_selection.contains(&id("nimble-newt"))));
+}
+
+#[gpui::test]
+fn quick_selection_does_not_follow_a_shifted_row_and_failed_open_stays_visible(
+    cx: &mut TestAppContext,
+) {
+    let mut h = Harness::new(cx, Locale::En);
+    let mut known = state();
+    known.apps = ["app-a", "app-b", "app-c"]
+        .into_iter()
+        .map(|id| card(id, id, Some("1.0.0"), "1.0.0"))
+        .collect();
+    h.push(Event::State(known.clone()));
+    let root = h.root.clone();
+    h.cx.update(|window, cx| {
+        root.update(cx, |root, cx| {
+            root.go_from_status_menu(Page::QuickLaunch, window, cx)
+        })
+    });
+    h.draw();
+    h.cx.simulate_keystrokes("down");
+    let selected = h
+        .root(|root, _| root.quick_selected.clone())
+        .expect("selected app");
+    known.apps.retain(|app| app.entry.id != selected);
+    h.push(Event::State(known));
+    h.draw();
+    h.cx.simulate_keystrokes("enter");
+    assert!(h.sent().is_empty());
+    h.cx.simulate_keystrokes("down enter");
+    let commands = h.sent();
+    let [Command::QuickOpen { id, request }] = commands.as_slice() else {
+        panic!("expected quick launch");
+    };
+    assert_ne!(id, &selected);
+    h.push(Event::QuickOpenFinished {
+        id: id.clone(),
+        request: *request,
+        result: Err(OpError::new(OpErrorKind::Other, "fixture failure")),
+    });
+    assert_eq!(h.root(|root, _| root.page.clone()), Page::QuickLaunch);
+    assert!(h.root(|root, cx| !root.model.read(cx).toasts.is_empty()));
+    h.cx.simulate_keystrokes("escape");
+    h.push(Event::QuickOpenFinished {
+        id: id.clone(),
+        request: *request,
+        result: Ok(()),
+    });
+    assert_eq!(h.root(|root, _| root.page.clone()), Page::Home);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn a_hidden_quick_launcher_stays_visible_until_a_confirmed_open(cx: &mut TestAppContext) {
+    use crate::background;
+    let mut h = Harness::new(cx, Locale::Nb);
+    let profile = tempfile::tempdir().unwrap();
+    h.push(Event::State(state()));
+    h.cx.update(|window, cx| {
+        let window_id = window.window_handle().downcast::<RootView>().unwrap();
+        background::fake_status_menu(window_id, profile.path().to_owned(), true, cx);
+        assert!(!background::should_close(window, cx));
+    });
+    h.cx.run_until_parked();
+    h.cx.update(|_, cx| {
+        assert!(background::is_hidden(cx));
+        cx.defer(background::show_quick_for_test);
+    });
+    h.cx.run_until_parked();
+    h.draw();
+    for succeeds in [false, true] {
+        h.cx.simulate_keystrokes("enter");
+        h.cx.update(|_, cx| assert!(!background::is_hidden(cx)));
+        let commands = h.sent();
+        let [Command::QuickOpen { id, request }] = commands.as_slice() else {
+            panic!("expected quick launch");
+        };
+        let result = if succeeds {
+            Ok(())
+        } else {
+            Err(OpError::new(OpErrorKind::Other, "fixture failure"))
+        };
+        h.push(Event::QuickOpenFinished {
+            id: id.clone(),
+            request: *request,
+            result,
+        });
+        h.cx.update(|_, cx| assert_eq!(background::is_hidden(cx), succeeds));
+        h.draw();
+    }
 }

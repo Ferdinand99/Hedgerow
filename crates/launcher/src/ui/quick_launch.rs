@@ -1,6 +1,6 @@
 //! A compact keyboard-first page in the existing launcher window.
 
-use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, Role, SharedString, Window};
+use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, Role, SharedString};
 use hedgerow_backend::{AppId, Command};
 use hedgerow_ui_model::{filter_apps, t, tf};
 
@@ -27,39 +27,90 @@ impl RootView {
             .collect()
     }
 
-    pub(super) fn quick_key(
-        &mut self,
-        key: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    pub(super) fn quick_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
         if !matches!(key, "up" | "down" | "enter") {
             return false;
         }
         let results = self.quick_results(cx);
-        let Some(last) = results.len().checked_sub(1) else {
-            return true;
+        let position = results
+            .iter()
+            .position(|(id, _)| self.quick_selected.as_ref() == Some(id));
+        let next = match (key, position) {
+            ("up", Some(index)) => index.saturating_sub(1),
+            ("down", Some(index)) => (index + 1).min(results.len() - 1),
+            ("enter", Some(index)) => {
+                self.quick_open(&results[index].0, cx);
+                return true;
+            }
+            ("enter", None) => return true,
+            _ => 0,
         };
-        self.quick_index = self.quick_index.min(last);
-        match key {
-            "up" => self.quick_index = self.quick_index.saturating_sub(1),
-            "down" => self.quick_index = (self.quick_index + 1).min(last),
-            _ => self.quick_open(&results[self.quick_index].0, window, cx),
-        }
+        self.quick_selected = results.get(next).map(|(id, _)| id.clone());
         cx.notify();
         true
     }
 
-    fn quick_open(&mut self, id: &AppId, window: &mut Window, cx: &mut Context<Self>) {
-        if crate::favorites::can_open(self.model.read(cx), id) {
-            self.send(Command::Open(id.clone()), cx);
-            self.close_quick_launch(window, cx);
+    pub(super) fn reset_quick_selection(&mut self, cx: &gpui::App) {
+        self.quick_selected = self.quick_results(cx).into_iter().next().map(|(id, _)| id);
+    }
+
+    pub(super) fn quick_accessibility_selection(&self, cx: &gpui::App) -> Option<String> {
+        if self.page != Page::QuickLaunch {
+            return None;
         }
+        let results = self.quick_results(cx);
+        let index = results
+            .iter()
+            .position(|(id, _)| self.quick_selected.as_ref() == Some(id))?;
+        Some(tf(
+            self.locale,
+            "quick.selection",
+            &[
+                ("app", &results[index].1),
+                ("position", &(index + 1).to_string()),
+                ("total", &results.len().to_string()),
+            ],
+        ))
+    }
+
+    fn quick_open(&mut self, id: &AppId, cx: &mut Context<Self>) {
+        if self.quick_pending.is_some() || !crate::favorites::can_open(self.model.read(cx), id) {
+            return;
+        }
+        self.quick_request = self.quick_request.wrapping_add(1);
+        let request = self.quick_request;
+        if self
+            .commands
+            .try_send(Command::QuickOpen {
+                id: id.clone(),
+                request,
+            })
+            .is_err()
+        {
+            self.background_notice("quick.open_failed", cx);
+            return;
+        }
+        self.quick_pending = Some(request);
+        cx.spawn(async move |root, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(35))
+                .await;
+            let _ = root.update(cx, |root, cx| {
+                if root.quick_pending == Some(request) {
+                    root.quick_pending = None;
+                    root.background_notice("quick.open_failed", cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     pub(super) fn render_quick_launch(&self, cx: &mut Context<Self>) -> AnyElement {
         let results = self.quick_results(cx);
-        let selected = self.quick_index.min(results.len().saturating_sub(1));
+        let selection = self.quick_accessibility_selection(cx);
+        let enabled = self.quick_pending.is_none();
         let th = self.theme;
         let locale = self.locale;
         div()
@@ -104,8 +155,17 @@ impl RootView {
                     .when(results.is_empty(), |panel| {
                         panel.child(t(locale, "quick.empty"))
                     })
-                    .children(results.into_iter().enumerate().map(|(index, (id, name))| {
+                    .when_some(selection, |panel, selection| {
+                        panel.child(
+                            div()
+                                .id("quick-selection")
+                                .role(Role::Status)
+                                .child(selection),
+                        )
+                    })
+                    .children(results.into_iter().map(|(id, name)| {
                         let detail = id.clone();
+                        let selected = self.quick_selected.as_ref() == Some(&id);
                         div()
                             .flex()
                             .items_center()
@@ -116,18 +176,21 @@ impl RootView {
                                 button(
                                     SharedString::from(format!("quick-open-{id}")),
                                     tf(locale, "favorites.open", &[("app", &name)]),
-                                    if index == selected {
+                                    if selected {
                                         ButtonKind::Primary
                                     } else {
                                         ButtonKind::Plain
                                     },
-                                    true,
+                                    enabled,
                                     36.0,
                                     &th,
                                 )
-                                .on_click(cx.listener(
-                                    move |root, _, window, cx| root.quick_open(&id, window, cx),
-                                )),
+                                .aria_selected(selected)
+                                .when(enabled, |button| {
+                                    button.on_click(
+                                        cx.listener(move |root, _, _, cx| root.quick_open(&id, cx)),
+                                    )
+                                }),
                             )
                             .child(
                                 button(

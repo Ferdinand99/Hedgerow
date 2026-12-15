@@ -3,7 +3,8 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use hedgerow_catalog::AppId;
+use hedgerow_catalog::{AppEntry, AppId, License, Platforms};
+use hedgerow_core::Target;
 use semver::Version;
 
 use crate::engine::{Busy, Ctx, ReservationKind};
@@ -15,6 +16,73 @@ use crate::Event;
 pub struct AppUpdate {
     pub id: AppId,
     pub version: Version,
+}
+
+/// The reviewed install target and the measurement available when it was displayed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallApproval {
+    pub update: AppUpdate,
+    pub download_bytes: Option<u64>,
+    target: Target,
+    platform: Platforms,
+    key: String,
+    source: url::Url,
+    min_version: Version,
+    min_launcher_version: Version,
+    license: License,
+}
+
+impl InstallApproval {
+    pub fn from_entry(entry: &AppEntry, target: Target) -> Option<Self> {
+        let mut platform = Platforms::default();
+        let download_bytes = match target {
+            Target::WindowsX64 => {
+                let mut config = entry.platforms.windows_x86_64.clone()?;
+                let size = config.download_bytes.take();
+                platform.windows_x86_64 = Some(config);
+                size
+            }
+            Target::MacUniversal => {
+                let mut config = entry.platforms.darwin_universal.clone()?;
+                let size = config.download_bytes.take();
+                platform.darwin_universal = Some(config);
+                size
+            }
+        };
+        Some(Self {
+            update: AppUpdate {
+                id: entry.id.clone(),
+                version: entry.latest_version.clone(),
+            },
+            download_bytes,
+            target,
+            platform,
+            key: entry.update_pubkey.clone(),
+            source: entry.latest_json_url.clone(),
+            min_version: entry.min_version.clone(),
+            min_launcher_version: entry.min_launcher_version.clone(),
+            license: entry.license,
+        })
+    }
+
+    pub(crate) fn matches(
+        &self,
+        entry: &AppEntry,
+        target: Option<Target>,
+        manifest: Option<&Result<hedgerow_core::LatestManifest, hedgerow_core::ArtifactError>>,
+    ) -> bool {
+        let display =
+            crate::state::entry_for_display(entry, target, manifest, std::env::consts::ARCH);
+        target
+            .and_then(|target| Self::from_entry(&display, target))
+            .as_ref()
+            == Some(self)
+    }
+}
+
+pub(crate) enum QueuePlan {
+    Updates(Vec<AppUpdate>),
+    Installs(Vec<InstallApproval>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,7 +198,7 @@ impl Ctx {
     }
 
     /// Reserve the whole sequence on the command loop, before starting any asynchronous work.
-    pub(crate) fn start_updates(self: &Arc<Self>, updates: Option<(bool, Vec<AppUpdate>)>) {
+    pub(crate) fn start_updates(self: &Arc<Self>, updates: Option<QueuePlan>) {
         {
             let mut busy = self.lock_busy();
             if busy.queue.active || busy.has_app_work() || busy.self_work_pending() {
@@ -142,15 +210,25 @@ impl Ctx {
                 return;
             }
             busy.queue_catalog_stop = None;
-            let queue = &mut busy.queue;
-            if let Some((new_installs, updates)) = updates {
+            if let Some(plan) = updates {
+                let (updates, approvals) = match plan {
+                    QueuePlan::Updates(updates) => (updates, Vec::new()),
+                    QueuePlan::Installs(approvals) => (
+                        approvals
+                            .iter()
+                            .map(|approval| approval.update.clone())
+                            .collect(),
+                        approvals,
+                    ),
+                };
                 let mut seen = HashSet::new();
                 if updates.is_empty() || updates.iter().any(|update| !seen.insert(&update.id)) {
                     self.send(Event::UpdateQueueRejected(OpErrorKind::NotAvailable));
                     return;
                 }
-                queue.new_installs = new_installs;
-                queue.items = updates
+                busy.queue.new_installs = !approvals.is_empty();
+                busy.install_approvals = approvals;
+                busy.queue.items = updates
                     .into_iter()
                     .map(|update| QueueItem {
                         update,
@@ -158,6 +236,7 @@ impl Ctx {
                     })
                     .collect();
             } else {
+                let queue = &mut busy.queue;
                 for row in &mut queue.items {
                     if row.status.can_retry() {
                         row.status = QueueItemStatus::Waiting;
@@ -172,9 +251,9 @@ impl Ctx {
                     return;
                 }
             }
-            queue.active = true;
-            queue.stopping = false;
-            self.send(Event::UpdateQueue(queue.clone()));
+            busy.queue.active = true;
+            busy.queue.stopping = false;
+            self.send(Event::UpdateQueue(busy.queue.clone()));
         }
         let ctx = self.clone();
         tokio::spawn(async move { ctx.run_updates().await });
@@ -192,7 +271,7 @@ impl Ctx {
 
     async fn run_updates(self: Arc<Self>) {
         loop {
-            let (index, update, new_installs) = {
+            let (index, update, install) = {
                 let mut busy = self.lock_busy();
                 let queue = &mut busy.queue;
                 if *self.shutdown.borrow() {
@@ -210,10 +289,12 @@ impl Ctx {
                 };
                 queue.items[index].status = QueueItemStatus::Running;
                 self.send(Event::UpdateQueue(queue.clone()));
-                (index, queue.items[index].update.clone(), queue.new_installs)
+                let update = queue.items[index].update.clone();
+                (index, update, busy.install_approvals.get(index).cloned())
             };
             let ctx = self.clone();
             let approved = update.clone();
+            let new_installs = install.is_some();
             let result = tokio::spawn(async move {
                 let update = approved;
                 let (guard, cancel) = ctx.acquire(&update.id, ReservationKind::Install, true)?;
@@ -222,7 +303,7 @@ impl Ctx {
                     guard,
                     cancel,
                     Some(&update.version),
-                    new_installs,
+                    install.as_ref(),
                     false,
                 )
                 .await

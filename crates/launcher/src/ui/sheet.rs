@@ -89,6 +89,8 @@ impl RootView {
                     .install_location
                     .as_ref()
                     .is_some_and(|path| !path.as_os_str().is_empty())
+                    && (target != Some(hedgerow_core::Target::MacUniversal)
+                        || source.view.actions.uninstall)
                     && !matches!(
                         source.view.status,
                         hedgerow_core::AppStatus::Installed {
@@ -420,7 +422,13 @@ impl RootView {
                 let model = self.model.read(cx);
                 let list = apps
                     .iter()
-                    .map(|app| div().child(format!("{} {}", model.app_name(&app.id), app.version)))
+                    .map(|app| {
+                        div().child(format!(
+                            "{} {}",
+                            model.app_name(&app.update.id),
+                            app.update.version
+                        ))
+                    })
                     .collect::<Vec<_>>();
                 let ring = th.brand;
                 body = Some(

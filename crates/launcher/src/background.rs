@@ -354,6 +354,11 @@ pub fn queue_test_open(page: Option<Page>, cx: &mut App) {
 }
 
 #[cfg(all(test, not(any(windows, target_os = "macos"))))]
+pub fn show_quick_for_test(cx: &mut App) {
+    show_page(Some(Page::QuickLaunch), cx);
+}
+
+#[cfg(all(test, not(any(windows, target_os = "macos"))))]
 pub fn queue_test_quit(cx: &mut App) {
     cx.default_global::<TestFaults>().menu_action = Some(MenuAction::Quit);
 }

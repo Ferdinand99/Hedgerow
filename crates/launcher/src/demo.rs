@@ -732,6 +732,47 @@ pub fn start(scenario: &str) -> BackendHandle {
                     continue;
                 }
                 match &command {
+                    Command::QuickOpen { id, request } => {
+                        let result = if current
+                            .apps
+                            .iter()
+                            .any(|app| app.entry.id == *id && app.view.actions.open)
+                        {
+                            let _ = event_tx.try_send(Event::AppOpened(id.clone()));
+                            Ok(())
+                        } else {
+                            Err(OpError::new(
+                                OpErrorKind::NotAvailable,
+                                "the demo app is not installed",
+                            ))
+                        };
+                        let _ = event_tx.try_send(Event::QuickOpenFinished {
+                            id: id.clone(),
+                            request: *request,
+                            result,
+                        });
+                        continue;
+                    }
+                    Command::Open(id) => {
+                        if current
+                            .apps
+                            .iter()
+                            .any(|app| app.entry.id == *id && app.view.actions.open)
+                        {
+                            let _ = event_tx.try_send(Event::AppOpened(id.clone()));
+                        }
+                        continue;
+                    }
+                    Command::Repair(update) => {
+                        let _ = event_tx.try_send(Event::Failed {
+                            id: Some(update.id.clone()),
+                            err: OpError::new(
+                                OpErrorKind::RepairUnavailable,
+                                "the demo has no signed repair payload",
+                            ),
+                        });
+                        continue;
+                    }
                     Command::Refresh => {
                         current.update_check.generation += 1;
                         let mut checking = current.clone();
@@ -862,11 +903,18 @@ impl DemoQueue {
                 let _ = tx.try_send(Event::UpdateQueueRejected(OpErrorKind::Busy));
                 return true;
             }
-            Command::StartUpdates(updates) | Command::StartInstalls(updates) => {
+            Command::StartUpdates(_) | Command::StartInstalls(_) => {
+                let updates = match command {
+                    Command::StartUpdates(updates) => updates.clone(),
+                    Command::StartInstalls(apps) => apps
+                        .iter()
+                        .map(|approval| approval.update.clone())
+                        .collect(),
+                    _ => unreachable!(),
+                };
                 self.state.new_installs = matches!(command, Command::StartInstalls(_));
                 self.state.items = updates
-                    .iter()
-                    .cloned()
+                    .into_iter()
                     .map(|update: AppUpdate| QueueItem {
                         update,
                         status: Status::Waiting,
@@ -892,7 +940,16 @@ impl DemoQueue {
                 }
                 return true;
             }
+            Command::QuickOpen { id, request } if self.state.active => {
+                let _ = tx.try_send(Event::QuickOpenFinished {
+                    id: id.clone(),
+                    request: *request,
+                    result: Err(OpError::new(OpErrorKind::Busy, "the demo queue is running")),
+                });
+                return true;
+            }
             Command::Install(id)
+            | Command::Repair(AppUpdate { id, .. })
             | Command::Update(AppUpdate { id, .. })
             | Command::Uninstall(id)
             | Command::Open(id)
@@ -947,6 +1004,8 @@ impl DemoQueue {
                                 version: Some(row.update.version.clone()),
                                 managed: Managed::ByLauncher,
                             };
+                            card.install_location =
+                                Some(std::path::PathBuf::from(format!("demo/{}", card.entry.id)));
                             card.view.actions.install = false;
                             card.view.actions.open = true;
                             card.view.actions.uninstall = true;

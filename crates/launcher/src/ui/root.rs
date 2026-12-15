@@ -108,14 +108,16 @@ pub struct RootView {
     pub(crate) locale: Locale,
     pub(crate) theme: Theme,
     pub(crate) model: Entity<LauncherModel>,
-    commands: async_channel::Sender<Command>,
+    pub(super) commands: async_channel::Sender<Command>,
     restart: Option<BackendRestart>,
     pub(crate) page: Page,
     /// Where the page of an app goes back to.
     pub(crate) back_to: Page,
     pub(crate) view_mode: ViewMode,
     pub(crate) install_selection: std::collections::BTreeSet<AppId>,
-    pub(crate) quick_index: usize,
+    pub(crate) quick_selected: Option<AppId>,
+    pub(crate) quick_request: u64,
+    pub(crate) quick_pending: Option<u64>,
     pub(crate) quick_return_hidden: bool,
     quick_previous: Option<(Page, hedgerow_ui_model::search::Search)>,
     pub(crate) query: hedgerow_ui_model::search::Search,
@@ -194,12 +196,24 @@ impl RootView {
             this.theme = crate::preferences::theme(window.appearance(), cx);
             cx.notify();
         });
-        let observed = cx.observe(&model, |this, model, cx| {
+        let observed = cx.observe_in(&model, window, |this, model, window, cx| {
             // What the model has found out that only the window can act on: the restart that the
             // user asked for is due, or the new program is running and this one ends.
-            let (restart, quit) = model.update(cx, |model, _| {
-                (model.take_restart_due(), model.quit_requested)
+            let (restart, quit, opened) = model.update(cx, |model, _| {
+                (
+                    model.take_restart_due(),
+                    model.quit_requested,
+                    model.quick_open_finished.take(),
+                )
             });
+            if let Some((request, succeeded)) = opened {
+                if this.quick_pending == Some(request) && this.page == Page::QuickLaunch {
+                    this.quick_pending = None;
+                    if succeeded {
+                        this.close_quick_launch(window, cx);
+                    }
+                }
+            }
             if restart {
                 this.send(Command::Relaunch, cx);
             }
@@ -254,7 +268,9 @@ impl RootView {
             back_to: Page::AllApps,
             view_mode: ViewMode::Grid,
             install_selection: Default::default(),
-            quick_index: 0,
+            quick_selected: None,
+            quick_request: 0,
+            quick_pending: None,
             quick_return_hidden: false,
             quick_previous: None,
             query: Default::default(),
@@ -431,6 +447,7 @@ impl RootView {
         self.menu = None;
         if self.page == Page::QuickLaunch && page != Page::QuickLaunch {
             self.quick_return_hidden = false;
+            self.quick_pending = None;
             if let Some((previous_page, query)) = self.quick_previous.take() {
                 self.page = previous_page;
                 self.query = query;
@@ -463,8 +480,8 @@ impl RootView {
             }
             if self.page != Page::QuickLaunch {
                 self.quick_previous = Some((self.page.clone(), std::mem::take(&mut self.query)));
-                self.quick_index = 0;
                 self.go(Page::QuickLaunch, cx);
+                self.reset_quick_selection(cx);
                 self.overlay = None;
             }
             window.focus(&self.search_focus, cx);
@@ -641,6 +658,7 @@ impl RootView {
     }
 
     pub(super) fn close_quick_launch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.quick_pending = None;
         if let Some((page, query)) = self.quick_previous.take() {
             self.page = page;
             self.query = query;

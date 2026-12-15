@@ -67,7 +67,7 @@ pub use fsutil::{read_limited, write_atomic};
 
 pub use hedgerow_catalog::AppId;
 mod update_queue;
-pub use update_queue::{AppUpdate, QueueItem, QueueItemStatus, UpdateQueue};
+pub use update_queue::{AppUpdate, InstallApproval, QueueItem, QueueItemStatus, UpdateQueue};
 use url::Url;
 
 /// The user's automatic catalog check cadence. A manual check is always available.
@@ -105,7 +105,7 @@ pub enum Command {
     /// Process this exact sequence of versions with one app install at a time.
     StartUpdates(Vec<AppUpdate>),
     /// Process only fresh installations at the approved catalog versions.
-    StartInstalls(Vec<AppUpdate>),
+    StartInstalls(Vec<InstallApproval>),
     /// Allow the current operation to settle, then leave the remaining items waiting for a retry.
     StopUpdates,
     /// Try the remaining eligible items again, keeping their previously approved versions.
@@ -114,6 +114,10 @@ pub enum Command {
     Reveal(AppId),
     Uninstall(AppId),
     Open(AppId),
+    QuickOpen {
+        id: AppId,
+        request: u64,
+    },
     /// Open the page of the app on `hedgerow.tools` in the browser.
     OpenHomepage(AppId),
     /// Open an address from the news of the catalog in the browser. Only a link that the current
@@ -205,6 +209,11 @@ pub enum Event {
     },
     AppOfferChanged(AppId),
     AppOpened(AppId),
+    QuickOpenFinished {
+        request: u64,
+        id: AppId,
+        result: Result<(), OpError>,
+    },
     UpdateQueue(UpdateQueue),
     UpdateQueueRejected(OpErrorKind),
 }

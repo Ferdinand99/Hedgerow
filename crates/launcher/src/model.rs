@@ -58,7 +58,7 @@ pub enum Sheet {
     },
     ConfirmRepair(hedgerow_backend::AppUpdate),
     ConfirmInstalls {
-        apps: Vec<hedgerow_backend::AppUpdate>,
+        apps: Vec<hedgerow_backend::InstallApproval>,
         size: String,
     },
     /// What is new in the version of Hedgerow that is on offer: the notes of the release, as plain
@@ -108,6 +108,7 @@ pub struct LauncherModel {
     pub self_update: SelfUpdateTracker,
     /// The window is to close: the new program has been started.
     pub quit_requested: bool,
+    pub quick_open_finished: Option<(u64, bool)>,
     /// The user has asked for "Update and restart": the new version is started when it is in place
     /// and no app is being installed or removed (it waits for the last one to end).
     restart_when_ready: bool,
@@ -177,6 +178,7 @@ impl LauncherModel {
             startup_error: None,
             self_update: SelfUpdateTracker::new(),
             quit_requested: false,
+            quick_open_finished: None,
             restart_when_ready: false,
             restart_due: false,
             self_generation: 0,
@@ -394,9 +396,12 @@ impl LauncherModel {
                 self.uninstalling.insert(id.clone());
             }
             Command::Refresh => self.pending_refreshes += 1,
-            Command::StartUpdates(updates) | Command::StartInstalls(updates) => {
+            Command::StartUpdates(updates) => {
                 self.queue_requested =
                     Some(updates.iter().map(|update| update.id.clone()).collect());
+            }
+            Command::StartInstalls(apps) => {
+                self.queue_requested = Some(apps.iter().map(|app| app.update.id.clone()).collect());
             }
             Command::RetryUpdates => {
                 self.queue_requested = Some(
@@ -497,6 +502,17 @@ impl LauncherModel {
                 self.record_individual_result(&id, outcome, None, cx);
                 self.finish(&id);
                 self.restart_if_free();
+            }
+            Event::QuickOpenFinished {
+                request,
+                id,
+                result,
+            } => {
+                self.quick_open_finished = Some((request, result.is_ok()));
+                if let Err(error) = result {
+                    let name = self.app_name(&id);
+                    self.push_toast(message_for(&error, Some(&name), self.locale), cx);
+                }
             }
             Event::AppOpened(id) => crate::personal_home::opened(id, cx),
             Event::AppOfferChanged(id) => {

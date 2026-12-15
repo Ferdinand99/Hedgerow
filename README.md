@@ -49,11 +49,17 @@ installs these versions in order and stops the sequence after a trust, storage, 
 versions. A changed offer needs a new confirmation.
 
 The app menu opens the app, checks for updates, shows its installation in Finder or File Explorer,
-or removes a launcher-managed copy with confirmation. Repair is available for a closed,
-launcher-managed macOS app at the current signed version. Hedgerow verifies and stages the same
-release, then exchanges the bundles on a filesystem that supports atomic replacement. App data
-outside the bundle stays in place. Windows installers do not provide the rollback guarantee repair
-requires, so repair is unavailable there.
+or removes a launcher-managed copy with confirmation. Repair uses the same signed release and
+requires the app and its helpers to be closed. macOS checks the replacement bundle before and after
+the exchange. Windows repair supports per-user Nimble Newt and Patient Partridge releases that
+provide a separate signed repair payload. It replaces the listed app files without running setup
+or uninstall, and preserves the existing file permissions. Older releases without the package
+remain unavailable for repair. App data stays in place.
+
+If Windows repair is interrupted, choose Repair again for that same release. Hedgerow checks the
+signed payload and the saved repair journal before settling the old operation. It retains recovery
+files if the original or the replacement cannot be identified. If macOS cannot restore its original
+bundle safely, it retains that bundle in a recovery folder beside the app.
 
 ## Updating apps
 

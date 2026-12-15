@@ -370,5 +370,10 @@
   "quick.conflict": "Systemet kunne ikke registrere hurtigtasten. En annen app kan allerede bruke den.",
   "quick.empty": "Ingen installerte apper passer med søket.",
   "quick.details": "Vis detaljer om {app}",
-  "repair.bundle_missing": "Den installerte versjonen har ingen kompatibel signert reparasjonspakke. Installer en tilgjengelig oppdatering for å bruke reparasjon."
+  "repair.bundle_missing": "Den installerte versjonen har ingen kompatibel signert reparasjonspakke. Installer en tilgjengelig oppdatering for å bruke reparasjon.",
+  "favorites.earlier_short": "Frem",
+  "favorites.later_short": "Tilbake",
+  "favorites.remove_short": "Fjern",
+  "quick.selection": "{app}, treff {position} av {total}",
+  "quick.open_failed": "Hedgerow kunne ikke sende forespørselen om å åpne appen."
 }

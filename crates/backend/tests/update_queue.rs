@@ -1079,14 +1079,23 @@ async fn a_pending_relaunch_excludes_a_new_app_queue() {
 #[tokio::test]
 async fn a_batch_install_does_not_replace_an_app_installed_while_waiting() {
     let w = World::start(Options::default()).await;
-    wait_state(&w.handle, |state| {
+    let state = wait_state(&w.handle, |state| {
         state.catalog.is_some() && state.apps.len() >= 2
     })
     .await;
+    let approved = [NEWT, PARTRIDGE]
+        .into_iter()
+        .map(|id| {
+            let card = state
+                .apps
+                .iter()
+                .find(|app| app.entry.id.as_str() == id)
+                .unwrap();
+            hedgerow_backend::InstallApproval::from_entry(&card.entry, state.target.unwrap())
+                .unwrap()
+        })
+        .collect();
     let (started, release, order) = hold_first(&w);
-    let Command::StartUpdates(approved) = updates() else {
-        unreachable!()
-    };
     w.send(Command::StartInstalls(approved));
     wait_started(&started).await;
     let mut independent = nsis_user("1.2.4");
@@ -1098,4 +1107,83 @@ async fn a_batch_install_does_not_replace_an_app_installed_while_waiting() {
     let complete = queue_event(&w, |queue| queue.new_installs && !queue.active).await;
     assert_eq!(statuses(&complete), [Status::Updated, Status::OfferChanged]);
     assert_eq!(&*order.lock().unwrap(), &[NEWT]);
+}
+
+#[tokio::test]
+async fn an_identity_failure_stops_the_batch_before_a_second_platform_call() {
+    let w = World::start(Options::default()).await;
+    let state = wait_state(&w.handle, |state| {
+        state.catalog.is_some() && state.apps.len() >= 2
+    })
+    .await;
+    let approved = [NEWT, PARTRIDGE]
+        .into_iter()
+        .map(|id| {
+            let card = state
+                .apps
+                .iter()
+                .find(|app| app.entry.id.as_str() == id)
+                .unwrap();
+            hedgerow_backend::InstallApproval::from_entry(&card.entry, state.target.unwrap())
+                .unwrap()
+        })
+        .collect();
+    let reached = Arc::new(Mutex::new(Vec::new()));
+    *w.fake.0.install_hook.lock().unwrap() = Some(Arc::new({
+        let reached = Arc::clone(&reached);
+        move |id, _| {
+            reached.lock().unwrap().push(id.clone());
+            Err(PlatformError::IdentityMismatch {
+                expected: "fixture target".into(),
+                found: "other".into(),
+            })
+        }
+    }));
+    w.send(Command::StartInstalls(approved));
+    let complete = queue_event(&w, |queue| queue.new_installs && !queue.active).await;
+    assert_eq!(
+        statuses(&complete),
+        [
+            Status::Failed(OpErrorKind::SignatureInvalid),
+            Status::Stopped
+        ]
+    );
+    assert_eq!(&*reached.lock().unwrap(), &[id(NEWT)]);
+}
+
+#[tokio::test]
+async fn a_batch_rechecks_known_size_and_target_after_approval() {
+    let w = World::start(Options::default()).await;
+    let state = wait_state(&w.handle, |state| {
+        state.catalog.is_some() && state.apps.len() >= 2
+    })
+    .await;
+    let target = state.target.unwrap();
+    let first = state
+        .apps
+        .iter()
+        .find(|app| app.entry.id.as_str() == NEWT)
+        .unwrap();
+    for change in 0..3 {
+        let mut displayed = first.entry.clone();
+        let expected = hedgerow_backend::InstallApproval::from_entry(&displayed, target).unwrap();
+        let windows = displayed.platforms.windows_x86_64.as_mut().unwrap();
+        match change {
+            0 => windows.download_bytes = Some(windows.download_bytes.unwrap_or_default() + 1),
+            1 => windows.exe_name = "different.exe".into(),
+            _ => {
+                displayed.name = "Harmless display change".into();
+                assert_eq!(
+                    hedgerow_backend::InstallApproval::from_entry(&displayed, target),
+                    Some(expected)
+                );
+                continue;
+            }
+        }
+        let changed = hedgerow_backend::InstallApproval::from_entry(&displayed, target).unwrap();
+        w.send(Command::StartInstalls(vec![changed]));
+        let complete = queue_event(&w, |queue| queue.new_installs && !queue.active).await;
+        assert_eq!(statuses(&complete), [Status::OfferChanged]);
+        assert!(w.fake.installed_versions().is_empty());
+    }
 }

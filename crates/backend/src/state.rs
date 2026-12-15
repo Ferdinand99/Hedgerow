@@ -145,7 +145,7 @@ pub(crate) fn measured_asset(target: Target, key: &str) -> bool {
 
 /// The published macOS byte count describes a universal file. Keep the catalog entry intact
 /// in the backend and remove that size only from a card without a matching installer.
-fn entry_for_display(
+pub(crate) fn entry_for_display(
     app: &AppEntry,
     target: Option<Target>,
     manifest: Option<&Result<LatestManifest, ArtifactError>>,

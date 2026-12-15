@@ -370,5 +370,10 @@
   "quick.conflict": "The system could not register this shortcut. Another app may already be using it.",
   "quick.empty": "No installed apps match.",
   "quick.details": "Show details for {app}",
-  "repair.bundle_missing": "This installed version has no compatible signed repair package. Install an available update to use repair."
+  "repair.bundle_missing": "This installed version has no compatible signed repair package. Install an available update to use repair.",
+  "favorites.earlier_short": "Earlier",
+  "favorites.later_short": "Later",
+  "favorites.remove_short": "Remove",
+  "quick.selection": "{app}, result {position} of {total}",
+  "quick.open_failed": "Hedgerow could not send the open request."
 }

@@ -150,6 +150,7 @@ impl From<NetError> for OpError {
             }
             NetError::Offline | NetError::Timeout => OpErrorKind::Offline,
             NetError::DiskFull => OpErrorKind::DiskFull,
+            NetError::DownloadStorage(_) => OpErrorKind::NotWritable,
             NetError::TooManyRedirects
             | NetError::TooLarge
             | NetError::InvalidSignatureText
@@ -219,8 +220,8 @@ impl From<PlatformError> for OpError {
             PlatformError::Archive(inner) if says_disk_full(&inner.to_string()) => {
                 OpErrorKind::DiskFull
             }
-            PlatformError::IdentityMismatch { .. }
-            | PlatformError::InstallerFailed(_)
+            PlatformError::IdentityMismatch { .. } => OpErrorKind::SignatureInvalid,
+            PlatformError::InstallerFailed(_)
             | PlatformError::Archive(_)
             | PlatformError::Io(_) => OpErrorKind::Other,
         };

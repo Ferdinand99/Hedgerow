@@ -761,5 +761,8 @@ fn io_errors_are_told_apart() {
     let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
     assert_eq!(net_error_from_io(&full), NetError::DiskFull);
     let other = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
-    assert!(matches!(net_error_from_io(&other), NetError::Io(_)));
+    assert!(matches!(
+        net_error_from_io(&other),
+        NetError::DownloadStorage(_)
+    ));
 }
