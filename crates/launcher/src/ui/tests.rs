@@ -1061,6 +1061,104 @@ fn status_menu_navigation_keeps_an_open_dialog_focused_until_escape(cx: &mut Tes
     assert!(h.sent().is_empty());
 }
 
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn notification_acceptance_retries_after_refusal_and_only_opens_updates(cx: &mut TestAppContext) {
+    use crate::notifications::{self, tests::Fake};
+    use gpui::SystemNotificationResponse;
+
+    let mut h = Harness::new(cx, Locale::En);
+    let profile = tempfile::tempdir().unwrap();
+    let mut fake = h.cx.update(|window, cx| {
+        let window = window.window_handle().downcast::<RootView>().unwrap();
+        crate::background::fake_status_menu(window, profile.path().to_owned(), true, cx);
+        Fake::setup(profile.path(), false, cx)
+    });
+    let poll = |h: &mut Harness| {
+        h.cx.update(|window, cx| {
+            let handle = window.window_handle().downcast::<RootView>().unwrap();
+            cx.defer(move |cx| notifications::poll(handle, cx));
+        });
+        h.cx.run_until_parked();
+    };
+    let mut checked = state();
+    checked.apps[1].entry.latest_version = ver("0.4.0");
+    checked.update_check.last_success = Some(fixture_now());
+    h.push(Event::State(checked.clone()));
+    poll(&mut h);
+    fake.assert_no_post();
+
+    h.cx.update(|_, cx| notifications::set_enabled(true, cx));
+    let mut incomplete = checked.clone();
+    incomplete.update_check.status = UpdateCheckStatus::Incomplete;
+    h.push(Event::State(incomplete));
+    poll(&mut h);
+    let mut expired = checked.clone();
+    expired.catalog.as_mut().unwrap().expires_at = "2026-12-13T13:00:00Z".parse().unwrap();
+    h.push(Event::State(expired));
+    poll(&mut h);
+    let mut unsigned = checked.clone();
+    unsigned.apps[1].entry.latest_version = ver("0.3.5");
+    unsigned.update_check.last_success = Some("2026-12-14T11:59:00Z".parse().unwrap());
+    h.push(Event::State(unsigned));
+    poll(&mut h);
+    fake.assert_no_post();
+
+    let tag = "patient-partridge@0.4.0";
+    h.push(Event::State(checked.clone()));
+    poll(&mut h);
+    fake.take_post(tag);
+    poll(&mut h);
+    fake.assert_no_post();
+    assert!(Fake::saved(profile.path()).is_empty());
+    fake.result(false);
+    poll(&mut h);
+    poll(&mut h);
+    fake.assert_no_post();
+    assert!(Fake::saved(profile.path()).is_empty());
+
+    checked.update_check.last_success = Some("2026-12-14T12:01:00Z".parse().unwrap());
+    h.push(Event::State(checked.clone()));
+    poll(&mut h);
+    fake.take_post(tag);
+    fake.result(true);
+    poll(&mut h);
+    assert_eq!(Fake::saved(profile.path()), [tag.to_owned()].into());
+
+    // Windows can report a failure asynchronously, even after Show accepted the request.
+    fake.result(false);
+    poll(&mut h);
+    fake.assert_no_post();
+    assert!(Fake::saved(profile.path()).is_empty());
+    checked.update_check.last_success = Some("2026-12-14T12:02:00Z".parse().unwrap());
+    h.push(Event::State(checked.clone()));
+    poll(&mut h);
+    fake.take_post(tag);
+    fake.result(true);
+    poll(&mut h);
+    checked.update_check.last_success = Some("2026-12-14T12:03:00Z".parse().unwrap());
+    h.push(Event::State(checked));
+    poll(&mut h);
+    fake.assert_no_post();
+
+    let click = |key: &str| SystemNotificationResponse {
+        tag: key.to_owned().into(),
+        action_id: None,
+    };
+    cx.simulate_system_notification_response(click("unknown@0.4.0"));
+    h.cx.run_until_parked();
+    assert!(h.root(|root, _| matches!(root.page, Page::Home)));
+    h.cx.update(|_, cx| notifications::set_enabled(false, cx));
+    cx.simulate_system_notification_response(click(tag));
+    h.cx.run_until_parked();
+    assert!(h.root(|root, _| matches!(root.page, Page::Home)));
+    h.cx.update(|_, cx| notifications::set_enabled(true, cx));
+    cx.simulate_system_notification_response(click(tag));
+    h.cx.run_until_parked();
+    assert!(h.root(|root, _| matches!(root.page, Page::Updates)));
+    assert!(h.sent().is_empty());
+}
+
 #[gpui::test]
 fn library_favorites_open_installed_apps_without_offering_install(cx: &mut TestAppContext) {
     let mut h = Harness::new(cx, Locale::En);

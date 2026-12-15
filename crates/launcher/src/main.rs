@@ -15,6 +15,10 @@ mod favorites;
 mod history;
 mod model;
 mod motion;
+#[cfg(any(windows, target_os = "macos", test))]
+mod notifications;
+#[cfg(not(any(windows, target_os = "macos", test)))]
+#[path = "notifications/unsupported.rs"]
 mod notifications;
 mod preferences;
 #[cfg(feature = "smoke")]
@@ -81,6 +85,9 @@ fn main() {
     app.on_reopen(background::reopen);
     app.run(move |cx: &mut App| {
         let mut locale = locale;
+        if background_dir.is_some() {
+            cx.set_app_identity("net.opland.hedgerow.desktop", "Hedgerow");
+        }
         let retry_profile = if startup_error.is_some() {
             background_dir
         } else {
@@ -141,7 +148,6 @@ fn report_reopen_failure(locale: Locale) {
 }
 
 fn setup_production_services(directory: PathBuf, system_locale: Locale, cx: &mut App) -> Locale {
-    cx.set_app_identity("net.opland.hedgerow.desktop", "Hedgerow");
     let preferences = preferences::setup(&directory, system_locale, cx);
     let locale = preferences.locale(system_locale);
     favorites::setup(&directory, cx);

@@ -53,10 +53,12 @@ language. Starting at sign-in and starting hidden at sign-in are separate option
 default. Starting hidden requires a working status icon. On macOS, login changes take effect at the
 next sign-in. If the icon cannot be created, closing the window quits normally.
 
-Update notifications are off by default. When enabled and allowed by the operating system,
-Hedgerow can notify you once per app and version named by a confirmed catalog. Selecting a
-notification opens Updates in the running launcher. The local history used to avoid repeating
-notifications contains app IDs and versions.
+Update notifications are off by default. When enabled, Hedgerow requests a notification for each
+app and version named by a confirmed catalog. Once the operating system accepts the request,
+Hedgerow remembers the app ID and version locally to avoid repeats. A rejected or failed request
+can be retried on the next successful check. macOS asks for permission only when it has no saved
+choice. The operating system controls presentation, including Focus and other quiet modes.
+Selecting a notification opens Updates in the running launcher.
 
 Settings shows the latest 100 update results, with version information and the local time.
 Recent results and favorite app IDs are stored on this device. Add favorites on an app's details
