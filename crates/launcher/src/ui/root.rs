@@ -213,8 +213,12 @@ impl RootView {
         });
         // The system can change the wish for less movement while the program runs; gpui is told
         // again whenever the window is activated.
-        let activation = cx.observe_window_activation(window, |_, _, cx| {
+        let activation = cx.observe_window_activation(window, |root, _, cx| {
             cx.set_reduce_motion(motion::os_reduces_motion());
+            if root.page == Page::Settings {
+                crate::preferences::refresh_login_status(cx);
+                cx.notify();
+            }
         });
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
@@ -391,6 +395,9 @@ impl RootView {
             self.back_to = self.page.clone();
         }
         self.page = page;
+        if self.page == Page::Settings {
+            crate::preferences::refresh_login_status(cx);
+        }
         // The banner is gone from the screen, and with it the hover that it would have ended.
         if self.page != Page::Home {
             self.carousel.hover = false;

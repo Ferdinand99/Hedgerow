@@ -57,6 +57,14 @@ fn main() {
     let locale = system_locale();
     // The lock comes before anything else: a second launcher must not touch the data folder.
     let background_dir = production_data_dir();
+    if is_login_start()
+        && !is_relaunched()
+        && background_dir
+            .as_deref()
+            .is_some_and(|dir| !preferences::permits_login(dir))
+    {
+        return;
+    }
     let backend = start_backend();
     let (backend, startup_error) = match backend {
         Started::Running(handle) => (handle, None),
@@ -247,6 +255,10 @@ fn take_lock(data_dir: &std::path::Path) -> Result<InstanceLock, OpError> {
     }
 }
 
+fn is_login_start() -> bool {
+    std::env::args().any(|arg| arg == preferences::LOGIN_ARG)
+}
+
 fn is_relaunched() -> bool {
     std::env::args().any(|arg| arg == RELAUNCHED_ARG)
 }
@@ -319,8 +331,8 @@ fn start(
 
     let BackendHandle { commands, events } = backend;
     let mut options = window_options(locale, cx);
-    let login = std::env::args().any(|arg| arg == preferences::LOGIN_ARG);
-    let start_hidden = login
+    let start_hidden = is_login_start()
+        && !is_relaunched()
         && preferences::current(cx)
             .is_some_and(|preferences| preferences.login && preferences.start_minimized)
         && background::status_menu_ready(cx);

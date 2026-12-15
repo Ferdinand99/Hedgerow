@@ -4,7 +4,7 @@ use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, IntoElement, Ro
 use hedgerow_backend::{CatalogInterval, CatalogSource, Command};
 use hedgerow_ui_model::{format, settings_status, sidebar_status, t};
 
-use crate::preferences::{self, Appearance, Language, Preferences};
+use crate::preferences::{self, Appearance, ChangeError, Language, LoginStatus, Preferences};
 
 use super::components::{button, ButtonKind};
 use super::root::RootView;
@@ -13,10 +13,11 @@ impl RootView {
     fn change_preferences(
         &mut self,
         update: impl FnOnce(&mut Preferences),
+        explicit_login: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match preferences::change(cx, update) {
+        match preferences::change(cx, update, explicit_login) {
             Ok((preferences, locale)) => {
                 self.locale = locale;
                 self.theme = preferences::theme(window.appearance(), cx);
@@ -35,9 +36,15 @@ impl RootView {
             }
             Err(error) => {
                 eprintln!("hedgerow: {error}");
+                let key = match error {
+                    ChangeError::Write(_) => "preferences.error",
+                    ChangeError::Registration(_) => "preferences.login_error",
+                    ChangeError::Restore { .. } => "preferences.login_restore",
+                };
                 self.model.update(cx, |model, cx| {
-                    model.push_toast(t(self.locale, "preferences.error").into(), cx);
+                    model.push_toast(t(self.locale, key).into(), cx);
                 });
+                cx.notify();
             }
         }
     }
@@ -78,9 +85,81 @@ impl RootView {
                             button.on_click(cx.listener(move |root, _, window, cx| {
                                 root.change_preferences(
                                     |preferences| apply(preferences, choice),
+                                    false,
                                     window,
                                     cx,
                                 );
+                            }))
+                        })
+                    })),
+            )
+    }
+
+    fn login_row(&self, saved: bool, cx: &mut Context<Self>) -> gpui::Div {
+        let (status, restoration_failed) =
+            preferences::login_status(cx).unwrap_or((LoginStatus::Unavailable, false));
+        let message = if restoration_failed {
+            "preferences.login_restore"
+        } else {
+            match (saved, status) {
+                (true, LoginStatus::Off) => "preferences.login_missing",
+                (false, LoginStatus::On) => "preferences.login_unexpected",
+                (_, LoginStatus::Moved) => "preferences.login_moved",
+                (_, LoginStatus::Disabled) => "preferences.login_disabled",
+                (_, LoginStatus::Conflict) => "preferences.login_conflict",
+                (_, LoginStatus::Unavailable) => "preferences.login_unavailable",
+                _ => {
+                    if saved {
+                        "preferences.login_on"
+                    } else {
+                        "preferences.login_off"
+                    }
+                }
+            }
+        };
+        let choices = [
+            (false, "preferences.login_off"),
+            (true, "preferences.login_on"),
+        ];
+        div()
+            .py(px(10.0))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(t(self.locale, "preferences.login"))
+            .child(
+                div()
+                    .id("settings-login-status")
+                    .child(t(self.locale, message)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .children(choices.map(|(on, key)| {
+                        let matches_os = matches!(
+                            (on, status),
+                            (true, LoginStatus::On) | (false, LoginStatus::Off)
+                        );
+                        let enabled = !(saved == on && matches_os)
+                            && status != LoginStatus::Unavailable
+                            && (!on
+                                || !matches!(
+                                    status,
+                                    LoginStatus::Conflict | LoginStatus::Disabled
+                                ));
+                        button(
+                            key,
+                            t(self.locale, key),
+                            ButtonKind::Plain,
+                            enabled,
+                            32.0,
+                            &self.theme,
+                        )
+                        .when(enabled, |button| {
+                            button.on_click(cx.listener(move |root, _, window, cx| {
+                                root.change_preferences(|prefs| prefs.login = on, true, window, cx);
                             }))
                         })
                     })),
@@ -247,16 +326,7 @@ impl RootView {
                             |prefs, next| prefs.interval = next,
                             cx,
                         ),
-                        self.preference_row(
-                            "preferences.login",
-                            preferences.login,
-                            [
-                                (false, "preferences.login_off"),
-                                (true, "preferences.login_on"),
-                            ],
-                            |prefs, next| prefs.login = next,
-                            cx,
-                        ),
+                        self.login_row(preferences.login, cx),
                         self.preference_row(
                             "preferences.minimized",
                             preferences.start_minimized,
