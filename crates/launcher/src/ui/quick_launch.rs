@@ -51,6 +51,7 @@ impl RootView {
     }
 
     pub(super) fn reset_quick_selection(&mut self, cx: &gpui::App) {
+        self.quick_selection_text = self.query.text().into();
         self.quick_selected = self.quick_results(cx).into_iter().next().map(|(id, _)| id);
     }
 

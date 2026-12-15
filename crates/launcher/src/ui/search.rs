@@ -172,7 +172,9 @@ impl RootView {
     }
 
     pub(super) fn search_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.page == super::root::Page::QuickLaunch {
+        if self.page == super::root::Page::QuickLaunch
+            && self.query.text() != self.quick_selection_text
+        {
             self.reset_quick_selection(cx);
         }
         window.notify_text_input_changed(&self.search_focus);

@@ -273,6 +273,7 @@ pub struct FakeInner {
     pub running: AtomicBool,
     pub uninstalls: AtomicUsize,
     pub opens: AtomicUsize,
+    pub repairs_recovered: Mutex<Vec<Version>>,
     pub fail_install: AtomicBool,
     pub keep_after_uninstall: AtomicBool,
     pub sweeps: Mutex<Vec<Vec<(String, String)>>>,
@@ -463,6 +464,20 @@ impl Platform for Fake {
         }
         self.set_app_installation(&app.id, Some(observed));
         Ok(inst)
+    }
+
+    fn recover_windows_repair(
+        &self,
+        _app: &hedgerow_catalog::AppEntry,
+        installed: &Installation,
+    ) -> Result<(), PlatformError> {
+        self.0.repairs_recovered.lock().unwrap().push(
+            installed
+                .version
+                .clone()
+                .ok_or(PlatformError::NotSupported)?,
+        );
+        Ok(())
     }
 
     fn uninstall(

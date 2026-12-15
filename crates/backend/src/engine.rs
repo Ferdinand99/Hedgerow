@@ -1079,6 +1079,7 @@ impl Ctx {
             Command::RetryUpdates => ctx.start_updates(None),
             Command::StopUpdates => ctx.stop_updates(),
             Command::Repair(app) => Self::run_op(ctx, app.id, Op::Repair(app.version)),
+            Command::RecoverWindowsRepair(id) => Self::run_op(ctx, id, Op::RecoverWindowsRepair),
             Command::Reveal(id) => Self::run_op(ctx, id, Op::Reveal),
             Command::Uninstall(id) => Self::run_op(ctx, id, Op::Uninstall),
             Command::Open(id) => Self::run_op(ctx, id, Op::Open),
@@ -1108,7 +1109,10 @@ impl Ctx {
     /// Runs an operation in a task of its own, so that one that panics still ends with a
     /// `Failed` and not with a window that waits for ever.
     fn run_op(ctx: Arc<Ctx>, id: AppId, op: Op) {
-        let report_done = matches!(op, Op::Install(_) | Op::Repair(_) | Op::Uninstall);
+        let report_done = matches!(
+            op,
+            Op::Install(_) | Op::Repair(_) | Op::RecoverWindowsRepair | Op::Uninstall
+        );
         let opening_link = matches!(op, Op::OpenHomepage);
         let opening_app = matches!(op, Op::Open | Op::QuickOpen(_));
         let request = match &op {
@@ -1117,7 +1121,9 @@ impl Ctx {
         };
         let revealing_app = matches!(op, Op::Reveal);
         let kind = match op {
-            Op::Install(_) | Op::Repair(_) => Some(ReservationKind::Install),
+            Op::Install(_) | Op::Repair(_) | Op::RecoverWindowsRepair => {
+                Some(ReservationKind::Install)
+            }
             Op::Uninstall => Some(ReservationKind::Uninstall),
             Op::Open | Op::QuickOpen(_) | Op::Reveal => Some(ReservationKind::Open),
             Op::OpenHomepage => None,
@@ -1179,6 +1185,9 @@ impl Ctx {
                             .install(&id, guard, cancel, Some(&version), None, true)
                             .await
                             .map(|outcome| matches!(outcome, InstallOutcome::OfferChanged)),
+                        (Op::RecoverWindowsRepair, Some((guard, _))) => {
+                            ctx.recover_windows_repair(&id, guard).await.map(|()| false)
+                        }
                         (Op::Reveal, Some((guard, _))) => {
                             ctx.reveal(&id, guard).await.map(|()| false)
                         }
@@ -1269,6 +1278,7 @@ impl From<AdmissionError> for OpError {
 enum Op {
     Install(Option<Version>),
     Repair(Version),
+    RecoverWindowsRepair,
     Reveal,
     Uninstall,
     Open,

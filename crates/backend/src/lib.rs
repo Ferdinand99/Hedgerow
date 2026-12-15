@@ -111,6 +111,7 @@ pub enum Command {
     /// Try the remaining eligible items again, keeping their previously approved versions.
     RetryUpdates,
     Repair(AppUpdate),
+    RecoverWindowsRepair(AppId),
     Reveal(AppId),
     Uninstall(AppId),
     Open(AppId),

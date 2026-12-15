@@ -4186,3 +4186,30 @@ fn a_hidden_quick_launcher_stays_visible_until_a_confirmed_open(cx: &mut TestApp
         h.draw();
     }
 }
+
+#[gpui::test]
+fn caret_only_navigation_keeps_the_quick_launch_selection(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    let mut known = state();
+    known.apps = ["app-a", "app-b"]
+        .into_iter()
+        .map(|id| card(id, id, Some("1.0.0"), "1.0.0"))
+        .collect();
+    h.push(Event::State(known));
+    let root = h.root.clone();
+    h.cx.update(|window, cx| {
+        root.update(cx, |root, cx| {
+            root.go_from_status_menu(Page::QuickLaunch, window, cx)
+        })
+    });
+    h.draw();
+    let initial = h.root(|root, _| root.quick_selected.clone());
+    h.cx.simulate_keystrokes("down");
+    let selected = h.root(|root, _| root.quick_selected.clone());
+    assert_ne!(initial, selected);
+    h.cx.simulate_keystrokes("left enter");
+    let commands = h.sent();
+    assert!(
+        matches!(commands.as_slice(), [Command::QuickOpen { id, .. }] if Some(id) == selected.as_ref())
+    );
+}

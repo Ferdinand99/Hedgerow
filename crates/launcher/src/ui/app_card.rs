@@ -421,6 +421,7 @@ pub fn menu_panel(
                         MenuAction::Uninstall => root.on_uninstall_requested(&id, cx),
                         MenuAction::CheckUpdates => root.on_app_check_requested(cx),
                         MenuAction::Repair => root.on_repair_requested(&id, cx),
+                        MenuAction::RepairRecovery => root.on_repair_recovery_requested(&id, cx),
                         MenuAction::Reveal => {
                             root.menu = None;
                             root.send(hedgerow_backend::Command::Reveal(id.clone()), cx);

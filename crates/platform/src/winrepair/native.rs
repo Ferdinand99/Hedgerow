@@ -32,6 +32,9 @@ use crate::{InstallKind, Installation, Managed, PlatformError};
 const WORK: &str = ".hedgerow-repair-v1";
 const JOURNAL: &str = "journal.json";
 const COMPLETE: &str = "complete";
+const COMPLETE_PENDING: &str = "complete.pending";
+const SIGNATURE: &str = "repair.sig";
+const COMPLETION: &[u8] = b"completed\n";
 const GENERIC_READ: u32 = 0x8000_0000;
 const DELETE: u32 = 0x0001_0000;
 const SHARE_READ: u32 = 1;
@@ -66,6 +69,7 @@ struct Journal {
     app: String,
     version: String,
     directory: Identity,
+    directory_access: Option<String>,
     items: Vec<Item>,
 }
 
@@ -148,6 +152,16 @@ fn open_slot(path: &Path, movable: bool) -> io::Result<Option<File>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+fn verify_directory_access(root: &Path, journal: &Journal) -> Result<(), PlatformError> {
+    if let Some(expected) = &journal.directory_access {
+        let access = Access::read(root)?;
+        if !access.partridge || &access.hash != expected {
+            return Err(PlatformError::NotManagedByLauncher);
+        }
+    }
+    Ok(())
 }
 
 fn hash(file: &mut File) -> io::Result<String> {
@@ -429,6 +443,22 @@ fn cleanup(
     Ok(())
 }
 
+fn commit_marker(work: &Path) -> Result<(), PlatformError> {
+    let pending = work.join(COMPLETE_PENDING);
+    write_new(&pending, COMPLETION)?;
+    let marker = open_slot(&pending, true)?.ok_or_else(uncertain)?;
+    rename(&marker, &work.join(COMPLETE))?;
+    Ok(())
+}
+
+fn check_pending_marker(work: &Path) -> Result<(), PlatformError> {
+    let pending = work.join(COMPLETE_PENDING);
+    if live_id(&pending)?.is_some() && !COMPLETION.starts_with(&read_small(&pending, 16)?) {
+        return Err(uncertain());
+    }
+    Ok(())
+}
+
 /// Retire the active name before removing terminal records. A crash at this point
 /// cannot make a completed operation look uncommitted.
 fn retire(root: &Path, pinned: File) -> Result<(), PlatformError> {
@@ -439,7 +469,7 @@ fn retire(root: &Path, pinned: File) -> Result<(), PlatformError> {
     rename(&pinned, &archive)?;
     let settled = settled.keep();
     drop(pinned);
-    for name in [COMPLETE, JOURNAL] {
+    for name in [COMPLETE, COMPLETE_PENDING, JOURNAL, SIGNATURE, super::ASSET] {
         if let Some(file) = open_slot(&archive.join(name), true)? {
             remove_by_handle(&file)?;
         }
@@ -465,10 +495,12 @@ fn remove_by_handle(file: &File) -> io::Result<()> {
 }
 
 fn recover(root: &Path, work: &Path, journal: &Journal) -> Result<(), PlatformError> {
+    check_pending_marker(work)?;
     if live_id(&work.join(COMPLETE))?.is_some() {
-        if read_small(&work.join(COMPLETE), 16)? != b"completed\n" {
+        if read_small(&work.join(COMPLETE), 16)? != COMPLETION {
             return Err(uncertain());
         }
+        verify_directory_access(root, journal)?;
         return cleanup(root, work, journal, true);
     }
     // Detect an ambiguity in any row before restoring another row.
@@ -556,21 +588,7 @@ fn recover(root: &Path, work: &Path, journal: &Journal) -> Result<(), PlatformEr
     cleanup(root, work, journal, false)
 }
 
-pub(crate) fn repair(
-    app: &AppEntry,
-    mut artifact: VerifiedArtifact,
-    existing: &Installation,
-    check_install: impl Fn() -> Result<(), PlatformError>,
-) -> Result<Installation, PlatformError> {
-    let recipe = recipe(app).ok_or(PlatformError::NotSupported)?;
-    if existing.kind != InstallKind::NsisUser
-        || existing.managed != Managed::ByLauncher
-        || artifact.kind() != ArtifactKind::WindowsRepair
-        || existing.version.as_ref() != Some(artifact.version())
-    {
-        return Err(PlatformError::NotSupported);
-    }
-    let root = &existing.location;
+fn pin_installation(root: &Path) -> Result<Vec<File>, PlatformError> {
     let private = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .ok_or(PlatformError::NotSupported)?;
@@ -589,6 +607,92 @@ pub(crate) fn repair(
         .filter(|path| path.has_root())
         .map(pin_directory)
         .collect::<io::Result<_>>()?;
+    Ok(parents)
+}
+
+pub(crate) fn recover_installation(
+    app: &AppEntry,
+    existing: &Installation,
+    check_install: impl Fn() -> Result<(), PlatformError>,
+) -> Result<(), PlatformError> {
+    let recipe = recipe(app).ok_or(PlatformError::NotSupported)?;
+    if existing.kind != InstallKind::NsisUser || existing.managed != Managed::ByLauncher {
+        return Err(PlatformError::NotSupported);
+    }
+    let version = existing
+        .version
+        .as_ref()
+        .ok_or(PlatformError::NotSupported)?;
+    let root = &existing.location;
+    let parents = pin_installation(root)?;
+    let directory = identity(parents.first().ok_or(PlatformError::NotSupported)?, true)?;
+    let work = root.join(WORK);
+    check_install()?;
+    if !pending(root) {
+        return Err(PlatformError::NotSupported);
+    }
+    let pinned = lock_directory(&work, true)?;
+    let journal: Journal = serde_json::from_slice(&read_small(&work.join(JOURNAL), 24_000)?)
+        .map_err(|_| uncertain())?;
+    if journal.directory != directory
+        || journal.app != app.id.as_str()
+        || journal.version != version.to_string()
+        || journal.items.len() != recipe.replaced
+        || (journal.directory_access.is_some() != (app.id.as_str() == "patient-partridge"))
+    {
+        return Err(uncertain());
+    }
+    let bytes = read_small(&work.join(SIGNATURE), 4096)?;
+    let signature = std::str::from_utf8(&bytes).map_err(|_| uncertain())?;
+    let evidence_path = work.join(super::ASSET);
+    let evidence = open_slot(&evidence_path, false)?.ok_or_else(uncertain)?;
+    let mut artifact = hedgerow_core::verify_artifact(
+        &evidence_path,
+        signature,
+        &app.update_pubkey,
+        version,
+        ArtifactKind::WindowsRepair,
+    )
+    .map_err(|err| {
+        PlatformError::Io(format!("repair evidence could not be authenticated: {err}"))
+    })?;
+    if artifact.file_name() != super::ASSET {
+        return Err(uncertain());
+    }
+    let files = payload::read(artifact.reader()?, &journal.app, &journal.version, recipe)?;
+    if journal
+        .items
+        .iter()
+        .zip(&files)
+        .any(|(item, file)| item.name != file.name || item.expected != file.expected)
+    {
+        return Err(uncertain());
+    }
+    check_install()?;
+    recover(root, &work, &journal)?;
+    drop(artifact);
+    drop(evidence);
+    retire(root, pinned)
+}
+
+pub(crate) fn repair(
+    app: &AppEntry,
+    mut artifact: VerifiedArtifact,
+    signature: &str,
+    existing: &Installation,
+    check_install: impl Fn() -> Result<(), PlatformError>,
+) -> Result<Installation, PlatformError> {
+    let recipe = recipe(app).ok_or(PlatformError::NotSupported)?;
+    if existing.kind != InstallKind::NsisUser
+        || existing.managed != Managed::ByLauncher
+        || artifact.kind() != ArtifactKind::WindowsRepair
+        || artifact.file_name() != super::ASSET
+        || existing.version.as_ref() != Some(artifact.version())
+    {
+        return Err(PlatformError::NotSupported);
+    }
+    let root = &existing.location;
+    let parents = pin_installation(root)?;
     let directory = identity(parents.first().ok_or(PlatformError::NotSupported)?, true)?;
     let version = artifact.version().to_string();
     let app_id = app.id.as_str();
@@ -596,30 +700,20 @@ pub(crate) fn repair(
     let work = root.join(WORK);
     check_install()?;
     if pending(root) {
-        let pinned = lock_directory(&work, true)?;
-        let journal: Journal = serde_json::from_slice(&read_small(&work.join(JOURNAL), 24_000)?)
-            .map_err(|_| uncertain())?;
-        if journal.directory != directory
-            || journal.app != app_id
-            || journal.version != version
-            || journal.items.len() != recipe.replaced
-            || journal
-                .items
-                .iter()
-                .zip(&files)
-                .any(|(item, file)| item.name != file.name || item.expected != file.expected)
-        {
-            return Err(uncertain());
-        }
-        recover(root, &work, &journal)?;
-        retire(root, pinned)?;
         return Err(PlatformError::Io(
-            "interrupted Windows repair settled; review the app before trying again".into(),
+            "settle the interrupted repair before starting a new repair".into(),
         ));
     }
+    // PDFium notices are verified in place and are never replaced. Pin the only
+    // permitted subdirectory rather than following a junction during these reads.
+    let _notices = if app_id == "patient-partridge" {
+        Some(pin_directory(&root.join("pdfium-licenses"))?)
+    } else {
+        None
+    };
     for file in files.iter().filter(|file| file.replacement.is_none()) {
         let mut installed =
-            open_slot(&root.join(file.name), false)?.ok_or(PlatformError::NotSupported)?;
+            open_slot(&root.join(&file.name), false)?.ok_or(PlatformError::NotSupported)?;
         if hash(&mut installed)? != file.expected {
             return Err(PlatformError::NotSupported);
         }
@@ -630,15 +724,26 @@ pub(crate) fn repair(
         .filter_map(|file| file.replacement.as_ref())
         .map(|b| b.len() as u64)
         .sum();
-    if bytes.saturating_add(1024 * 1024) > space {
+    let evidence_len = artifact.reader()?.metadata()?.len();
+    if bytes
+        .saturating_add(evidence_len)
+        .saturating_add(1024 * 1024)
+        > space
+    {
         return Err(PlatformError::Io(
             "not enough space for guarded repair".into(),
         ));
     }
     let partridge = app_id == "patient-partridge";
-    if partridge && !Access::read(root)?.partridge {
-        return Err(PlatformError::NotManagedByLauncher);
-    }
+    let directory_access = if partridge {
+        let access = Access::read(root)?;
+        if !access.partridge {
+            return Err(PlatformError::NotManagedByLauncher);
+        }
+        Some(access.hash)
+    } else {
+        None
+    };
     // Until the complete journal reaches the active name, nothing live has moved.
     let staging = tempfile::Builder::new()
         .prefix(".hedgerow-repair-stage-")
@@ -648,11 +753,12 @@ pub(crate) fn repair(
         app: app_id.into(),
         version,
         directory,
+        directory_access,
         items: Vec::new(),
     };
     for file in files.iter().take(recipe.replaced) {
         let bytes = file.replacement.as_ref().ok_or_else(uncertain)?;
-        let slots = Slots::new(root, staging_path, file.name);
+        let slots = Slots::new(root, staging_path, &file.name);
         let mut source = open_slot(&slots.live, true)?.ok_or(PlatformError::NotSupported)?;
         let mut access = Access::read(&slots.live)?;
         if partridge && file.name != recipe.executable && !access.partridge {
@@ -665,7 +771,7 @@ pub(crate) fn repair(
             return Err(uncertain());
         }
         journal.items.push(Item {
-            name: file.name.into(),
+            name: file.name.clone(),
             original: identity(&source, false)?,
             candidate: identity(&candidate, false)?,
             original_hash: hash(&mut source)?,
@@ -673,6 +779,16 @@ pub(crate) fn repair(
             dacl: access.hash,
         });
     }
+    write_new(&staging_path.join(SIGNATURE), signature.as_bytes())?;
+    let mut evidence = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(staging_path.join(super::ASSET))?;
+    if io::copy(&mut artifact.reader()?.take(MAX_BYTES + 1), &mut evidence)? != evidence_len {
+        return Err(uncertain());
+    }
+    evidence.sync_all()?;
+    drop(evidence);
     write_new(
         &staging_path.join(JOURNAL),
         &serde_json::to_vec(&journal).map_err(|_| uncertain())?,
@@ -694,6 +810,8 @@ pub(crate) fn repair(
             )?;
             staged.push((slots, source, candidate));
         }
+        check_install()?;
+        verify_directory_access(root, &journal)?;
         for (slots, source, candidate) in &staged {
             rename(source, &slots.original)?;
             rename(candidate, &slots.live)?;
@@ -704,7 +822,8 @@ pub(crate) fn repair(
             }
         }
         check_install()?;
-        write_new(&work.join(COMPLETE), b"completed\n")?;
+        verify_directory_access(root, &journal)?;
+        commit_marker(&work)?;
         Ok(())
     })();
     if let Err(error) = result {
@@ -713,6 +832,7 @@ pub(crate) fn repair(
         retire(root, pinned)?;
         return Err(error);
     }
+    verify_directory_access(root, &journal)?;
     cleanup(root, &work, &journal, true)?;
     retire(root, pinned)?;
     Ok(existing.clone())
@@ -721,6 +841,24 @@ pub(crate) fn repair(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completed_recovery_validates_the_recorded_directory_permissions() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let work = root.join(WORK);
+        fs::create_dir(&work).unwrap();
+        write_new(&work.join(COMPLETE), COMPLETION).unwrap();
+        let journal = Journal {
+            app: "patient-partridge".into(),
+            version: "1.2.3".into(),
+            directory: identity(&pin_directory(root).unwrap(), true).unwrap(),
+            directory_access: Some("a different directory ACL".into()),
+            items: Vec::new(),
+        };
+        assert!(recover(root, &work, &journal).is_err());
+        assert_eq!(fs::read(work.join(COMPLETE)).unwrap(), COMPLETION);
+    }
 
     #[test]
     fn recovers_an_interrupted_rename_and_refuses_an_unknown_replacement() {
@@ -748,9 +886,11 @@ mod tests {
                 app: "fixture".into(),
                 version: "1.2.3".into(),
                 directory: identity(&pin_directory(root).unwrap(), true).unwrap(),
+                directory_access: None,
                 items: vec![row],
             };
             write_new(&work.join(JOURNAL), &serde_json::to_vec(&journal).unwrap()).unwrap();
+            write_new(&work.join(COMPLETE_PENDING), b"compl").unwrap();
             rename(&original, &slots.original).unwrap();
             drop(original);
             drop(candidate);

@@ -46,6 +46,26 @@ pub trait Platform: Send + Sync {
     ) -> Result<Installation, PlatformError> {
         Err(PlatformError::NotSupported)
     }
+    /// Repairs a Windows app and retains signature evidence while the journal is active.
+    fn repair_windows(
+        &self,
+        _app: &AppEntry,
+        _artifact: VerifiedArtifact,
+        _signature: &str,
+        _existing: &Installation,
+    ) -> Result<Installation, PlatformError> {
+        Err(PlatformError::NotSupported)
+    }
+
+    /// Settles only an already admitted transaction, using on-disk signature evidence.
+    fn recover_windows_repair(
+        &self,
+        _app: &AppEntry,
+        _existing: &Installation,
+    ) -> Result<(), PlatformError> {
+        Err(PlatformError::NotSupported)
+    }
+
     /// Shows a detected installation in the system file browser.
     fn reveal(&self, _app: &AppEntry, _installed: &Installation) -> Result<(), PlatformError> {
         Err(PlatformError::NotSupported)

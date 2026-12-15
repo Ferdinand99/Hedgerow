@@ -391,6 +391,10 @@ impl LauncherModel {
                     started: Instant::now(),
                 });
             }
+            Command::RecoverWindowsRepair(id) => {
+                self.last_command.insert(id.clone(), command.clone());
+                self.progress.insert(id.clone(), OpEvent::Verifying);
+            }
             Command::Uninstall(id) => {
                 self.last_command.insert(id.clone(), command.clone());
                 self.uninstalling.insert(id.clone());

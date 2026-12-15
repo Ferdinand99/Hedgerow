@@ -375,5 +375,8 @@
   "favorites.later_short": "Tilbake",
   "favorites.remove_short": "Fjern",
   "quick.selection": "{app}, treff {position} av {total}",
-  "quick.open_failed": "Hedgerow kunne ikke sende forespørselen om å åpne appen."
+  "quick.open_failed": "Hedgerow kunne ikke sende forespørselen om å åpne appen.",
+  "repair.check_bundle": "Se etter signert reparasjon",
+  "repair.check_interrupted": "Gjenopprett avbrutt reparasjon",
+  "repair.older_offer": "Oppdater til versjonen i katalogen for å se etter en signert reparasjonspakke. En avbrutt reparasjon kan fortsatt gjenopprettes."
 }

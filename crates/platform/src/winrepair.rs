@@ -89,7 +89,7 @@ mod payload {
     }
 
     pub(super) struct File {
-        pub name: &'static str,
+        pub name: String,
         pub expected: String,
         pub replacement: Option<Vec<u8>>,
     }
@@ -120,14 +120,32 @@ mod payload {
         let header: Header = serde_json::from_slice(&header)?;
         if header.app != app
             || header.version != version
-            || header.files.len() != recipe.files.len()
+            || header.files.len() < recipe.files.len()
+            || header.files.len() > 64
+            || (app != "patient-partridge" && header.files.len() != recipe.files.len())
+        {
+            return Err(invalid());
+        }
+        let extra = &header.files[recipe.files.len()..];
+        if app == "patient-partridge"
+            && (extra.len() < 5
+                || !extra
+                    .iter()
+                    .any(|item| item.name == "pdfium-licenses/pdfium.txt")
+                || extra.windows(2).any(|pair| pair[0].name >= pair[1].name)
+                || extra.iter().any(|item| !notice_name(&item.name)))
         {
             return Err(invalid());
         }
         let mut total = 0u64;
         let mut files = Vec::with_capacity(header.files.len());
-        for (index, (item, &name)) in header.files.into_iter().zip(recipe.files).enumerate() {
-            if name != item.name || item.length == 0 {
+        for (index, item) in header.files.into_iter().enumerate() {
+            if recipe
+                .files
+                .get(index)
+                .is_some_and(|name| *name != item.name)
+                || item.length == 0
+            {
                 return Err(invalid());
             }
             total = total.checked_add(item.length).ok_or_else(invalid)?;
@@ -144,7 +162,7 @@ mod payload {
                 return Err(invalid());
             }
             files.push(File {
-                name,
+                name: item.name,
                 expected: item.sha256,
                 replacement: replace.then_some(bytes),
             });
@@ -153,6 +171,50 @@ mod payload {
             return Err(invalid());
         }
         Ok(files)
+    }
+
+    fn notice_name(path: &str) -> bool {
+        let Some(file) = path.strip_prefix("pdfium-licenses/") else {
+            return false;
+        };
+        let Some(stem) = file.strip_suffix(".txt") else {
+            return false;
+        };
+        stem.len() <= 51
+            && stem
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            && stem.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+            })
+            && !matches!(
+                stem.split('.').next(),
+                Some(
+                    "con"
+                        | "nul"
+                        | "prn"
+                        | "aux"
+                        | "com1"
+                        | "com2"
+                        | "com3"
+                        | "com4"
+                        | "com5"
+                        | "com6"
+                        | "com7"
+                        | "com8"
+                        | "com9"
+                        | "lpt1"
+                        | "lpt2"
+                        | "lpt3"
+                        | "lpt4"
+                        | "lpt5"
+                        | "lpt6"
+                        | "lpt7"
+                        | "lpt8"
+                        | "lpt9"
+                )
+            )
     }
 
     fn x64_pe(bytes: &[u8]) -> bool {

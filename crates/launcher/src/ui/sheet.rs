@@ -102,7 +102,17 @@ impl RootView {
                     push(MenuAction::Reveal, "menu.reveal");
                 }
                 if self.repair_candidate(&open.id, cx).is_some() {
-                    push(MenuAction::Repair, "menu.repair");
+                    push(
+                        MenuAction::Repair,
+                        if target == Some(hedgerow_core::Target::WindowsX64) {
+                            "repair.check_bundle"
+                        } else {
+                            "menu.repair"
+                        },
+                    );
+                }
+                if self.can_check_repair_recovery(&open.id, cx) {
+                    push(MenuAction::RepairRecovery, "repair.check_interrupted");
                 }
             }
         }

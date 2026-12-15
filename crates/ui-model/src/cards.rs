@@ -73,6 +73,7 @@ pub enum MenuAction {
     CheckUpdates,
     Reveal,
     Repair,
+    RepairRecovery,
 }
 
 /// An entry of the "..." menu of a card.

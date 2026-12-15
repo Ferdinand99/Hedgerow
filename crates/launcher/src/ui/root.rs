@@ -116,6 +116,7 @@ pub struct RootView {
     pub(crate) view_mode: ViewMode,
     pub(crate) install_selection: std::collections::BTreeSet<AppId>,
     pub(crate) quick_selected: Option<AppId>,
+    pub(crate) quick_selection_text: String,
     pub(crate) quick_request: u64,
     pub(crate) quick_pending: Option<u64>,
     pub(crate) quick_return_hidden: bool,
@@ -269,6 +270,7 @@ impl RootView {
             view_mode: ViewMode::Grid,
             install_selection: Default::default(),
             quick_selected: None,
+            quick_selection_text: String::new(),
             quick_request: 0,
             quick_pending: None,
             quick_return_hidden: false,
@@ -339,7 +341,10 @@ impl RootView {
             {
                 return
             }
-            Command::Install(_) | Command::Update(_) | Command::Repair(_)
+            Command::Install(_)
+            | Command::Update(_)
+            | Command::Repair(_)
+            | Command::RecoverWindowsRepair(_)
                 if model.install_blocked() =>
             {
                 return
@@ -532,6 +537,30 @@ impl RootView {
             id: id.clone(),
             version: version.clone(),
         })
+    }
+
+    /// An authenticated older installation can have a recoverable journal even when its
+    /// release is no longer on offer. The platform checks whether a journal actually exists.
+    pub(super) fn can_check_repair_recovery(&self, id: &AppId, cx: &App) -> bool {
+        let model = self.model.read(cx);
+        !model.install_blocked()
+            && model.state.as_ref().and_then(|state| state.target)
+                == Some(hedgerow_core::Target::WindowsX64)
+            && model.card(id).is_some_and(|card| {
+                card.install_location
+                    .as_ref()
+                    .is_some_and(|path| !path.as_os_str().is_empty())
+                    && card.view.actions.uninstall
+                    && hedgerow_backend::windows_repair_repository(&card.entry).is_some()
+            })
+    }
+
+    pub(crate) fn on_repair_recovery_requested(&mut self, id: &AppId, cx: &mut Context<Self>) {
+        self.menu = None;
+        if self.can_check_repair_recovery(id, cx) {
+            self.send(Command::RecoverWindowsRepair(id.clone()), cx);
+        }
+        cx.notify();
     }
 
     pub(crate) fn on_repair_requested(&mut self, id: &AppId, cx: &mut Context<Self>) {

@@ -2076,3 +2076,23 @@ async fn a_refused_homepage_has_its_own_failure_event() {
         if app == &missing && err.kind == OpErrorKind::NotAvailable)
     );
 }
+
+#[tokio::test]
+async fn recovery_command_uses_the_installed_release_even_when_the_catalog_is_expired() {
+    let w = World::start(Options {
+        installed: Some(nsis_user("1.2.2")),
+        latest: "1.2.3",
+        ..Options::default()
+    })
+    .await;
+    w.ready().await;
+    w.set_clock("2027-02-01T00:00:00Z");
+    w.send(Command::RecoverWindowsRepair(id(NN)));
+    let events = w.until_end(NN).await;
+    assert!(
+        matches!(events.last(), Some(Event::Done { id: app }) if *app == id(NN)),
+        "{events:?}"
+    );
+    assert_eq!(*w.fake.0.repairs_recovered.lock().unwrap(), [ver("1.2.2")]);
+    assert!(w.fake.installed_versions().is_empty());
+}

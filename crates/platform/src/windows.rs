@@ -1000,6 +1000,35 @@ fn start_target(target: OpenTarget) -> Result<(), PlatformError> {
 }
 
 #[cfg(windows)]
+impl WindowsPlatform {
+    fn check_repair_target(
+        &self,
+        target: &WindowsTarget,
+        existing: &Installation,
+    ) -> Result<(), PlatformError> {
+        let entries = self.registry.uninstall_entries();
+        if entries
+            .iter()
+            .filter(|entry| entry.display_name == target.display_name)
+            .count()
+            != 1
+        {
+            return Err(PlatformError::NotManagedByLauncher);
+        }
+        let found = self
+            .managed_now(target, Some(existing))?
+            .ok_or(PlatformError::NotSupported)?;
+        if &found.installation != existing {
+            return Err(PlatformError::NotManagedByLauncher);
+        }
+        if !processes_under(&existing.location).is_empty() {
+            return Err(PlatformError::AppRunning);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
 impl crate::types::Platform for WindowsPlatform {
     fn detect(&self, app: &AppEntry) -> Result<Option<Installation>, PlatformError> {
         self.detect_impl(app)
@@ -1035,33 +1064,27 @@ impl crate::types::Platform for WindowsPlatform {
         self.install_checked(app, artifact, None, &run_and_wait, true)
     }
 
-    fn repair(
+    fn repair_windows(
         &self,
         app: &AppEntry,
         artifact: VerifiedArtifact,
+        signature: &str,
         existing: &Installation,
     ) -> Result<Installation, PlatformError> {
         let target = Self::target(app)?;
-        crate::winrepair::native::repair(app, artifact, existing, || {
-            let entries = self.registry.uninstall_entries();
-            if entries
-                .iter()
-                .filter(|entry| entry.display_name == target.display_name)
-                .count()
-                != 1
-            {
-                return Err(PlatformError::NotManagedByLauncher);
-            }
-            let found = self
-                .managed_now(target, Some(existing))?
-                .ok_or(PlatformError::NotSupported)?;
-            if &found.installation != existing {
-                return Err(PlatformError::NotManagedByLauncher);
-            }
-            if !processes_under(&existing.location).is_empty() {
-                return Err(PlatformError::AppRunning);
-            }
-            Ok(())
+        crate::winrepair::native::repair(app, artifact, signature, existing, || {
+            self.check_repair_target(target, existing)
+        })
+    }
+
+    fn recover_windows_repair(
+        &self,
+        app: &AppEntry,
+        existing: &Installation,
+    ) -> Result<(), PlatformError> {
+        let target = Self::target(app)?;
+        crate::winrepair::native::recover_installation(app, existing, || {
+            self.check_repair_target(target, existing)
         })
     }
 

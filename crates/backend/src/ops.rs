@@ -356,7 +356,8 @@ impl Ctx {
         }
         if let Some(bytes) = download_bytes.filter(|_| new_install || repair) {
             self.blocking(OPEN_TIMEOUT, move || {
-                let available = hedgerow_platform::available_bytes(&downloads)?;
+                let available = hedgerow_platform::available_bytes(&downloads)
+                    .map_err(|error| shared_download_error(error.into()))?;
                 if available.is_some_and(|available| bytes > available) {
                     Err(OpError::new(
                         OpErrorKind::DiskFull,
@@ -366,7 +367,8 @@ impl Ctx {
                     Ok(())
                 }
             })
-            .await??;
+            .await
+            .map_err(shared_download_error)??;
         }
         {
             let mut busy = self.lock_busy();
@@ -394,7 +396,17 @@ impl Ctx {
                 },
             });
         }
-        self.download(id, &asset.url, &path, cancel).await?;
+        // The UI may show an unknown estimate. A signed byte count is binding only when
+        // it refers to this exact selected release and asset.
+        self.download_limited(
+            id,
+            &asset.url,
+            &path,
+            cancel,
+            MAX_ARTIFACT_BYTES,
+            install_approval.and(download_bytes),
+        )
+        .await?;
 
         self.send(Event::Progress {
             id: id.clone(),
@@ -573,6 +585,12 @@ impl Ctx {
             .to_owned();
         let kind = hedgerow_core::ArtifactKind::WindowsRepair;
         check_artifact_metadata(&signature, approved, kind)?;
+        if signed_file_name_hint(&signature, kind).as_deref() != Some(ASSET) {
+            return Err(OpError::new(
+                OpErrorKind::SignatureInvalid,
+                "the repair signature names a different file",
+            ));
+        }
         let downloads = self.downloads_dir();
         ensure_private_dir(&downloads)?;
         let directory = tempfile::Builder::new()
@@ -600,6 +618,7 @@ impl Ctx {
             &path,
             cancel,
             hedgerow_platform::winrepair::MAX_BYTES,
+            None,
         )
         .await
         .map_err(as_repair_error)?;
@@ -609,14 +628,19 @@ impl Ctx {
         });
         let version = approved.clone();
         let key = app.update_pubkey.clone();
+        let verification_signature = signature.clone();
         let verified = self
             .blocking(VERIFY_TIMEOUT, move || {
-                verify_artifact(&path, &signature, &key, &version, kind)
+                verify_artifact(&path, &verification_signature, &key, &version, kind)
             })
             .await??;
 
-        // An interrupted repair can leave a file parked. The platform uses its journal to
-        // recover only against this exact signed payload and the same registered install.
+        if verified.file_name() != ASSET {
+            return Err(OpError::new(
+                OpErrorKind::SignatureInvalid,
+                "the verified repair has another file name",
+            ));
+        }
         if self.detect_one(&app).await?.as_ref() != Some(&existing) {
             return Ok(InstallOutcome::OfferChanged);
         }
@@ -649,7 +673,9 @@ impl Ctx {
             move || {
                 let _guard = guard;
                 let _directory = directory;
-                platform.repair(&entry, verified, &existing).map(|_| ())
+                platform
+                    .repair_windows(&entry, verified, &signature, &existing)
+                    .map(|_| ())
             },
             |current| {
                 if current.as_ref() == Some(&expected) {
@@ -666,19 +692,73 @@ impl Ctx {
         Ok(InstallOutcome::Installed(approved.clone()))
     }
 
-    /// Downloads `url` to `path`, with progress events, a time limit and the possibility to
-    /// cancel. Nothing is left under `path` unless the whole file arrived.
-    async fn download(
+    pub(crate) async fn recover_windows_repair(
         self: &Arc<Self>,
         id: &AppId,
-        url: &Url,
-        path: &Path,
-        cancel: watch::Receiver<bool>,
+        guard: Arc<OpGuard>,
     ) -> Result<(), OpError> {
-        self.download_limited(id, url, path, cancel, MAX_ARTIFACT_BYTES)
-            .await
+        if self.target != Some(Target::WindowsX64) {
+            return Err(repair_unavailable());
+        }
+        // The catalog store has already cryptographically authenticated this entry. A stale
+        // but authenticated entry may identify the original app and key for local recovery.
+        // The normal catalog, version and download gates still apply to any new repair.
+        let (app, _) = self.app_entry(id)?;
+        if hedgerow_platform::winrepair::repository(&app).is_none() {
+            return Err(repair_unavailable());
+        }
+        let existing = self
+            .detect_one(&app)
+            .await?
+            .filter(|inst| {
+                inst.kind == hedgerow_core::InstallKind::NsisUser
+                    && inst.managed == Managed::ByLauncher
+                    && inst.version.is_some()
+            })
+            .ok_or_else(repair_unavailable)?;
+        if self.is_running(&existing).await {
+            return Err(app_running());
+        }
+        let revision = {
+            let mut busy = self.lock_busy();
+            let mut shared = self.lock_shared();
+            let (current, _) = self.install_entry_locked(&mut busy, &shared, id, false)?;
+            if !same_install_entry(&current, &app) {
+                return Err(repair_unavailable());
+            }
+            shared.reserve_mutation(&app, self.target)?
+        };
+        self.send(Event::Progress {
+            id: id.clone(),
+            ev: OpEvent::Installing,
+        });
+        let entry = app.clone();
+        let expected = existing.clone();
+        let platform = self.platform.clone();
+        self.mutate_app(
+            &app,
+            revision,
+            INSTALL_TIMEOUT,
+            move || {
+                let _guard = guard;
+                platform.recover_windows_repair(&entry, &existing)
+            },
+            |detected| {
+                if detected.as_ref() == Some(&expected) {
+                    Ok(())
+                } else {
+                    Err(OpError::new(
+                        OpErrorKind::VersionRejected,
+                        "the recovered installation changed",
+                    ))
+                }
+            },
+        )
+        .await
     }
 
+    /// Downloads `url` to `path`, with progress events, a time limit and the possibility to
+    /// cancel. Nothing is left under `path` unless the whole file arrived.
     async fn download_limited(
         self: &Arc<Self>,
         id: &AppId,
@@ -686,6 +766,7 @@ impl Ctx {
         path: &Path,
         cancel: watch::Receiver<bool>,
         limit: u64,
+        expected_bytes: Option<u64>,
     ) -> Result<(), OpError> {
         let events = self.events.clone();
         let progress_id = id.clone();
@@ -702,12 +783,18 @@ impl Ctx {
                 ev: OpEvent::Downloading { received, total },
             });
         };
-        let download = self
-            .net_releases
-            .download_to(url, path, limit, &mut progress);
+        let download = self.net_releases.download_to(
+            url,
+            path,
+            expected_bytes.map_or(limit, |size| size.min(limit)),
+            &mut progress,
+        );
         let written = tokio::select! {
             result = tokio::time::timeout(DOWNLOAD_DEADLINE, download) => match result {
                 Ok(Ok(written)) => written,
+                Ok(Err(hedgerow_core::NetError::TooLarge)) if expected_bytes.is_some() => {
+                    return Err(wrong_download_length());
+                }
                 Ok(Err(e)) => return Err(OpError::from_release_net(e)),
                 Err(_) => {
                     return Err(OpError::new(
@@ -723,6 +810,9 @@ impl Ctx {
                 ));
             }
         };
+        if expected_bytes.is_some_and(|expected| expected != written) {
+            return Err(wrong_download_length());
+        }
         // The last piece may have been left out above: the window should see the end.
         self.send(Event::Progress {
             id: id.clone(),
@@ -867,6 +957,13 @@ fn same_install_entry(a: &hedgerow_catalog::AppEntry, b: &hedgerow_catalog::AppE
         && a.license == b.license
 }
 
+fn wrong_download_length() -> OpError {
+    OpError::new(
+        OpErrorKind::SignatureInvalid,
+        "download size differs from the approved signed measurement",
+    )
+}
+
 fn shared_download_error(error: OpError) -> OpError {
     match error.kind {
         OpErrorKind::PermissionDenied | OpErrorKind::Other => {
@@ -913,6 +1010,19 @@ fn app_running() -> OpError {
 mod install_position_tests {
     use super::*;
     use hedgerow_core::InstallKind;
+
+    #[test]
+    fn shared_volume_errors_stop_admission_without_claiming_an_identity_failure() {
+        let error = shared_download_error(
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied).into(),
+        );
+        assert_eq!(error.kind, OpErrorKind::NotWritable);
+        assert_eq!(wrong_download_length().kind, OpErrorKind::SignatureInvalid);
+        assert_eq!(
+            shared_download_error(OpError::new(OpErrorKind::DiskFull, "fixture")).kind,
+            OpErrorKind::DiskFull
+        );
+    }
 
     #[test]
     fn repair_requires_the_installed_release_and_launcher_management() {

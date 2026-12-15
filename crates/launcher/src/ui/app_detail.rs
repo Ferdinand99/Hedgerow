@@ -54,7 +54,7 @@ impl RootView {
                 {
                     detail.info_rows.push((
                         t(locale, "menu.repair").into(),
-                        t(locale, "repair.bundle_missing").into(),
+                        t(locale, "repair.older_offer").into(),
                     ));
                 }
                 if model.progress.contains_key(id) || model.install_release(id).is_some() {
