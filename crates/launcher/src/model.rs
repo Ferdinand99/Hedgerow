@@ -84,7 +84,7 @@ pub struct LauncherModel {
     /// Apps that are being removed.
     pub uninstalling: HashSet<AppId>,
     pub update_queue: UpdateQueue,
-    queue_requested: bool,
+    queue_requested: Option<HashSet<AppId>>,
     pub restart_requested: bool,
     pub toasts: Vec<Toast>,
     pub sheet: Option<Sheet>,
@@ -139,7 +139,7 @@ impl LauncherModel {
             requested_updates: HashMap::new(),
             uninstalling: HashSet::new(),
             update_queue: UpdateQueue::default(),
-            queue_requested: false,
+            queue_requested: None,
             restart_requested: false,
             toasts: Vec::new(),
             sheet: None,
@@ -249,7 +249,7 @@ impl LauncherModel {
     }
 
     pub fn queue_busy(&self) -> bool {
-        self.queue_requested || self.update_queue.active
+        self.queue_requested.is_some() || self.update_queue.active
     }
 
     pub fn app_commands_blocked(&self) -> bool {
@@ -262,6 +262,10 @@ impl LauncherModel {
 
     pub(crate) fn app_has_work(&self, id: &AppId) -> bool {
         self.installing_slot.as_ref() == Some(id)
+            || self
+                .queue_requested
+                .as_ref()
+                .is_some_and(|apps| apps.contains(id))
             || self.update_queue.items.iter().any(|item| {
                 self.update_queue.active
                     && &item.update.id == id
@@ -346,7 +350,23 @@ impl LauncherModel {
                 self.uninstalling.insert(id.clone());
             }
             Command::Refresh => self.refreshing = true,
-            Command::StartUpdates(_) | Command::RetryUpdates => self.queue_requested = true,
+            Command::StartUpdates(updates) => {
+                self.queue_requested =
+                    Some(updates.iter().map(|update| update.id.clone()).collect());
+            }
+            Command::RetryUpdates => {
+                self.queue_requested = Some(
+                    self.update_queue
+                        .items
+                        .iter()
+                        .filter(|item| {
+                            item.status.can_retry()
+                                || item.status == hedgerow_backend::QueueItemStatus::Waiting
+                        })
+                        .map(|item| item.update.id.clone())
+                        .collect(),
+                );
+            }
             Command::Relaunch => self.restart_requested = true,
             Command::InstallSelfUpdate => {
                 self.restart_when_ready = true;
@@ -457,7 +477,9 @@ impl LauncherModel {
             }
             Event::UpdateQueue(queue) => {
                 self.record_queue_results(&queue, cx);
-                self.queue_requested = false;
+                if queue.active {
+                    self.queue_requested = None;
+                }
                 if let Some(previous) = self.update_queue.running().cloned() {
                     if queue.running() != Some(&previous) {
                         self.finish(&previous);
@@ -470,7 +492,7 @@ impl LauncherModel {
                 self.update_queue = queue;
             }
             Event::UpdateQueueRejected(kind) => {
-                self.queue_requested = false;
+                self.queue_requested = None;
                 let key = match kind {
                     OpErrorKind::Busy => "queue.busy",
                     OpErrorKind::NotAvailable => "queue.no_items",
@@ -558,7 +580,7 @@ impl LauncherModel {
         !self.apps_busy() && !self.self_update.is_busy() && !self.restart_requested
     }
 
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "macos", all(test, not(windows))))]
     pub(crate) fn permits_native_termination(&self) -> bool {
         self.quit_requested || self.can_quit()
     }

@@ -1,5 +1,5 @@
 use std::ptr::NonNull;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use async_channel::Sender;
@@ -40,9 +40,11 @@ pub(super) fn start(_: &App) -> Adapter {
                         );
                         submit(center, post, &mut prompt, &responses);
                     }
-                    Request::Dismiss(key) => {
+                    Request::Dismiss(ticket) => {
                         if let Some(center) = &center {
-                            let ids = NSArray::from_retained_slice(&[NSString::from_str(&key)]);
+                            let ids = NSArray::from_retained_slice(&[NSString::from_str(
+                                &ticket.mac_identifier(),
+                            )]);
                             center.removePendingNotificationRequestsWithIdentifiers(&ids);
                             center.removeDeliveredNotificationsWithIdentifiers(&ids);
                         }
@@ -70,14 +72,16 @@ fn submit(
     content.setTitle(&NSString::from_str(&post.title));
     content.setBody(&NSString::from_str(&post.body));
     let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
-        &NSString::from_str(&post.ticket.key),
+        &NSString::from_str(&post.ticket.mac_identifier()),
         &content,
         None,
     );
     let reply = responses.clone();
     let ticket = post.ticket.clone();
+    let delivery = Arc::clone(&post.delivery);
     let completion = RcBlock::new(move |error: *mut NSError| {
         let result = if error.is_null() {
+            delivery.accept();
             Response::Accepted(ticket.clone())
         } else {
             Response::Failed(ticket.clone())

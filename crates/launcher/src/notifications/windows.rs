@@ -1,5 +1,4 @@
-use std::collections::{hash_map::DefaultHasher, BTreeMap};
-use std::hash::{Hash, Hasher};
+use std::collections::BTreeMap;
 
 use async_channel::Sender;
 use gpui::App;
@@ -38,7 +37,7 @@ pub(super) fn start(cx: &App) -> Adapter {
                         };
                         match result {
                             Ok(Some(toast)) => {
-                                active.insert(post.ticket.key.clone(), toast);
+                                active.insert(post.ticket.clone(), toast);
                                 let _ = responses.try_send(Response::Accepted(post.ticket));
                             }
                             Ok(None) => {
@@ -50,9 +49,9 @@ pub(super) fn start(cx: &App) -> Adapter {
                             }
                         }
                     }
-                    Request::Dismiss(key) => {
+                    Request::Dismiss(ticket) => {
                         if let (Some(notifier), Some(toast)) =
-                            (notifier.as_ref(), active.remove(&key))
+                            (notifier.as_ref(), active.remove(&ticket))
                         {
                             let _ = notifier.Hide(&toast);
                         }
@@ -89,15 +88,13 @@ fn show(
     text.Item(1)?.SetInnerText(&post.body.as_str().into())?;
 
     let toast = ToastNotification::CreateToastNotification(&document)?;
-    let mut hasher = DefaultHasher::new();
-    post.ticket.key.hash(&mut hasher);
-    toast.SetTag(&format!("{:016x}", hasher.finish()).into())?;
+    toast.SetTag(&post.ticket.native_tag().into())?;
 
     let activation = responses.clone();
-    let key = post.ticket.key.clone();
+    let activated = post.ticket.clone();
     toast.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(
         move |_, _| {
-            let _ = activation.try_send(Response::Activated(key.clone()));
+            let _ = activation.try_send(Response::Activated(activated.clone()));
             Ok(())
         },
     ))?;
@@ -113,5 +110,6 @@ fn show(
         return Ok(None);
     }
     notifier.Show(&toast)?;
+    post.delivery.accept();
     Ok(Some(toast))
 }

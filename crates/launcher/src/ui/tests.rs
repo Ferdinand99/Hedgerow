@@ -1347,6 +1347,7 @@ fn pending_notifications_are_cancelled_when_the_verified_offer_stops_qualifying(
                 );
                 newer.entry.latest_version = ver("0.5.0");
                 checked.apps[1] = newer;
+                checked.update_check.checked.clear();
                 h.push(Event::State(checked));
             }
             Change::Reject => {
@@ -1441,6 +1442,236 @@ fn assert_notification_shutdown(cx: &mut TestAppContext, late_failure: bool) {
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
+fn assert_notification_refresh_order(cx: &mut TestAppContext, accept_first: bool, shutdown: bool) {
+    use crate::notifications::tests::Fake;
+    let mut h = Harness::new(cx, Locale::En);
+    let profile = tempfile::tempdir().unwrap();
+    let mut fake = h.cx.update(|_, cx| Fake::setup(profile.path(), true, cx));
+    h.root(|root, cx| {
+        root.send(
+            Command::SetCatalogInterval(hedgerow_backend::CatalogInterval::Off),
+            cx,
+        )
+    });
+    let mut checked = checked_notification_offer();
+    let tag = "patient-partridge@0.4.0";
+    h.push(Event::State(checked.clone()));
+    poll_notification_adapter(&mut h);
+    fake.take_post(tag);
+    fake.begin_submit();
+
+    if accept_first {
+        fake.result(true); // OS acceptance is queued but the launcher has not polled it.
+    }
+    h.root(|root, cx| root.send(Command::Refresh, cx));
+    if !accept_first {
+        fake.result(true);
+    }
+
+    if shutdown {
+        cx.quit();
+    } else {
+        poll_notification_adapter(&mut h);
+        if accept_first {
+            assert!(fake.dismissals().is_empty());
+        } else {
+            assert_eq!(fake.dismissals(), [fake.identifier()]);
+        }
+        checked.update_check.last_success = Some("2026-12-14T12:02:00Z".parse().unwrap());
+        h.push(Event::State(checked));
+        poll_notification_adapter(&mut h);
+        if accept_first {
+            assert!(fake.dismissals().is_empty());
+        } else {
+            fake.take_post(tag);
+        }
+    }
+    assert_eq!(
+        Fake::saved(profile.path()),
+        if accept_first {
+            [tag.to_owned()].into()
+        } else {
+            Default::default()
+        }
+    );
+    if !shutdown {
+        assert_eq!(
+            h.sent(),
+            [
+                Command::SetCatalogInterval(hedgerow_backend::CatalogInterval::Off),
+                Command::Refresh,
+            ]
+        );
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn a_queued_notification_acceptance_survives_the_next_refresh(cx: &mut TestAppContext) {
+    assert_notification_refresh_order(cx, true, false);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn refresh_cancellation_precedes_a_late_acceptance(cx: &mut TestAppContext) {
+    assert_notification_refresh_order(cx, false, false);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn shutdown_persists_an_acceptance_that_preceded_refresh(cx: &mut TestAppContext) {
+    assert_notification_refresh_order(cx, true, true);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn shutdown_ignores_an_acceptance_that_followed_refresh_cancellation(cx: &mut TestAppContext) {
+    assert_notification_refresh_order(cx, false, true);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn assert_late_notification_reply_isolated(cx: &mut TestAppContext, accepted_late: bool) {
+    use crate::notifications::tests::Fake;
+    let mut h = Harness::new(cx, Locale::En);
+    let profile = tempfile::tempdir().unwrap();
+    let mut fake = h.cx.update(|_, cx| Fake::setup(profile.path(), true, cx));
+    h.root(|root, cx| {
+        root.send(
+            Command::SetCatalogInterval(hedgerow_backend::CatalogInterval::Off),
+            cx,
+        )
+    });
+    let mut checked = checked_notification_offer();
+    let tag = "patient-partridge@0.4.0";
+    h.push(Event::State(checked.clone()));
+    poll_notification_adapter(&mut h);
+    fake.take_post(tag);
+    fake.begin_submit();
+    let old = fake.hold();
+    h.root(|root, cx| root.send(Command::Refresh, cx));
+    checked.update_check.last_success = Some("2026-12-14T12:02:00Z".parse().unwrap());
+    h.push(Event::State(checked));
+    poll_notification_adapter(&mut h);
+    fake.take_post(tag); // The older request is still waiting for an OS reply.
+    let newer = fake.identifier();
+    assert_ne!(newer, old.identifier());
+    assert_eq!(fake.dismissals(), [old.identifier()]);
+    fake.result(true);
+    fake.result_for(&old, accepted_late);
+    poll_notification_adapter(&mut h);
+    assert_eq!(fake.dismissals(), [old.identifier()]);
+    poll_notification_adapter(&mut h);
+    assert!(fake.dismissals().is_empty());
+    assert_eq!(Fake::saved(profile.path()), [tag.to_owned()].into());
+    assert_eq!(
+        h.sent(),
+        [
+            Command::SetCatalogInterval(hedgerow_backend::CatalogInterval::Off),
+            Command::Refresh,
+        ]
+    );
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn a_late_notification_acceptance_dismisses_only_the_superseded_ticket(cx: &mut TestAppContext) {
+    assert_late_notification_reply_isolated(cx, true);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn a_late_notification_failure_cannot_remove_the_replacement(cx: &mut TestAppContext) {
+    assert_late_notification_reply_isolated(cx, false);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn assert_requested_queue_apps_are_ineligible(cx: &mut TestAppContext, retry: bool) {
+    use crate::notifications::tests::Fake;
+    let mut h = Harness::new(cx, Locale::En);
+    let profile = tempfile::tempdir().unwrap();
+    let mut fake = h.cx.update(|_, cx| Fake::setup(profile.path(), true, cx));
+    let mut checked = checked_notification_offer();
+    checked.apps[0] = card("nimble-newt", "Nimble Newt", Some("0.3.0"), "0.4.0");
+    checked.apps[0].entry.latest_version = ver("0.4.0");
+    checked.update_check.checked.insert(id("nimble-newt"));
+    h.push(Event::State(checked));
+    let update = |app| AppUpdate {
+        id: id(app),
+        version: ver("0.4.0"),
+    };
+    if retry {
+        h.push(Event::UpdateQueue(UpdateQueue {
+            items: vec![
+                QueueItem {
+                    update: update("patient-partridge"),
+                    status: QueueItemStatus::Stopped,
+                },
+                QueueItem {
+                    update: update("nimble-newt"),
+                    status: QueueItemStatus::Updated,
+                },
+            ],
+            ..UpdateQueue::default()
+        }));
+    }
+    poll_notification_adapter(&mut h);
+    fake.take_post("nimble-newt@0.4.0");
+    let peer = fake.hold();
+    let selected = "patient-partridge@0.4.0";
+    fake.take_post(selected);
+    let prior = fake.hold();
+
+    let command = if retry {
+        Command::RetryUpdates
+    } else {
+        Command::StartUpdates(vec![update("patient-partridge")])
+    };
+    h.root(|root, cx| root.send(command.clone(), cx));
+    assert_eq!(h.sent(), [command.clone()]);
+    assert!(!prior.can_submit());
+    assert!(peer.can_submit());
+    poll_notification_adapter(&mut h);
+    fake.assert_no_post();
+    // No request was submitted, so a rejection releases the same checked offer.
+    h.push(Event::UpdateQueueRejected(OpErrorKind::Busy));
+    poll_notification_adapter(&mut h);
+    fake.take_post(selected);
+    assert_eq!(fake.dismissals(), [prior.identifier()]);
+    assert!(peer.can_submit());
+    poll_notification_adapter(&mut h);
+    assert!(fake.dismissals().is_empty());
+
+    let replacement = fake.hold();
+    h.root(|root, cx| root.send(command.clone(), cx));
+    assert_eq!(h.sent(), [command]);
+    assert!(!replacement.can_submit());
+    h.push(Event::UpdateQueue(UpdateQueue {
+        active: true,
+        items: vec![QueueItem {
+            update: update("patient-partridge"),
+            status: QueueItemStatus::Waiting,
+        }],
+        ..UpdateQueue::default()
+    }));
+    assert!(!replacement.can_submit());
+    assert!(peer.can_submit());
+    poll_notification_adapter(&mut h);
+    fake.assert_no_post();
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn starting_a_queue_holds_only_the_selected_notification_offers(cx: &mut TestAppContext) {
+    assert_requested_queue_apps_are_ineligible(cx, false);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn retrying_a_queue_holds_only_retryable_notification_offers(cx: &mut TestAppContext) {
+    assert_requested_queue_apps_are_ineligible(cx, true);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 #[gpui::test]
 fn notification_acceptance_retries_after_refusal_and_only_opens_updates(cx: &mut TestAppContext) {
     use crate::notifications::{self, tests::Fake};
@@ -1511,6 +1742,7 @@ fn notification_acceptance_retries_after_refusal_and_only_opens_updates(cx: &mut
     poll_notification_adapter(&mut h);
     fake.assert_no_post();
 
+    let known = fake.identifier();
     let click = |key: &str| SystemNotificationResponse {
         tag: key.to_owned().into(),
         action_id: None,
@@ -1519,11 +1751,11 @@ fn notification_acceptance_retries_after_refusal_and_only_opens_updates(cx: &mut
     h.cx.run_until_parked();
     assert!(h.root(|root, _| matches!(root.page, Page::Home)));
     h.cx.update(|_, cx| notifications::set_enabled(false, cx));
-    cx.simulate_system_notification_response(click(tag));
+    cx.simulate_system_notification_response(click(&known));
     h.cx.run_until_parked();
     assert!(h.root(|root, _| matches!(root.page, Page::Home)));
     h.cx.update(|_, cx| notifications::set_enabled(true, cx));
-    cx.simulate_system_notification_response(click(tag));
+    cx.simulate_system_notification_response(click(&known));
     h.cx.run_until_parked();
     assert!(h.root(|root, _| matches!(root.page, Page::Updates)));
     assert!(h.sent().is_empty());

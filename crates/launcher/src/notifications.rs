@@ -29,24 +29,38 @@ mod native;
 #[path = "notifications/windows.rs"]
 mod native;
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Ticket {
     key: String,
-    number: u64,
+    id: u128,
+}
+
+impl Ticket {
+    #[cfg(any(windows, target_os = "macos", test))]
+    fn native_tag(&self) -> String {
+        format!("{:032x}", self.id)
+    }
+
+    #[cfg(any(target_os = "macos", all(test, not(windows))))]
+    fn mac_identifier(&self) -> String {
+        format!("{}:{}", self.native_tag(), self.key)
+    }
 }
 
 struct Post {
     ticket: Ticket,
     title: String,
     body: String,
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "macos", all(test, not(windows))))]
     checked_at: Timestamp,
     delivery: Arc<Delivery>,
 }
 
 const OPEN: u8 = 0;
 const SUBMITTED: u8 = 1;
-const CANCELLED: u8 = 2;
+const ACCEPTED: u8 = 2;
+const CANCELLED_OPEN: u8 = 3;
+const CANCELLED_SUBMITTED: u8 = 4;
 
 struct Delivery {
     state: AtomicU8,
@@ -69,31 +83,56 @@ impl Delivery {
                 .is_ok()
     }
 
+    fn accept(&self) {
+        // Record acceptance at the native boundary before the reply is queued.
+        let _ =
+            self.state
+                .compare_exchange(SUBMITTED, ACCEPTED, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    fn accepted(&self) -> bool {
+        self.state.load(Ordering::Acquire) == ACCEPTED
+    }
+
     fn cancel(&self) {
-        self.state.store(CANCELLED, Ordering::Release);
+        // Native acceptance and model invalidation compete in one atomic order.
+        let _ = self
+            .state
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| match state {
+                OPEN => Some(CANCELLED_OPEN),
+                SUBMITTED => Some(CANCELLED_SUBMITTED),
+                _ => None,
+            });
     }
 
     fn cancelled(&self) -> bool {
-        self.state.load(Ordering::Acquire) == CANCELLED
+        matches!(
+            self.state.load(Ordering::Acquire),
+            CANCELLED_OPEN | CANCELLED_SUBMITTED
+        )
+    }
+
+    fn cancelled_before_submission(&self) -> bool {
+        self.state.load(Ordering::Acquire) == CANCELLED_OPEN
     }
 
     fn cancel_unsubmitted(&self) {
-        let _ = self
-            .state
-            .compare_exchange(OPEN, CANCELLED, Ordering::AcqRel, Ordering::Acquire);
+        let _ =
+            self.state
+                .compare_exchange(OPEN, CANCELLED_OPEN, Ordering::AcqRel, Ordering::Acquire);
     }
 }
 
 enum Request {
     Post(Post),
-    Dismiss(String),
+    Dismiss(Ticket),
 }
 
 enum Response {
     Accepted(Ticket),
     Failed(Ticket),
     #[cfg(windows)]
-    Activated(String),
+    Activated(Ticket),
 }
 
 struct Adapter {
@@ -115,15 +154,15 @@ impl Adapter {
         )
     }
 
-    fn dismiss(&self, key: String) {
-        let _ = self.requests.try_send(Request::Dismiss(key));
+    fn dismiss(&self, ticket: Ticket) {
+        let _ = self.requests.try_send(Request::Dismiss(ticket));
     }
 }
 
 struct Attempt {
-    number: u64,
+    ticket: Ticket,
     delivery: Arc<Delivery>,
-    accepted: bool,
+    checked_at: Timestamp,
 }
 
 struct Notifications {
@@ -131,8 +170,8 @@ struct Notifications {
     announced: BTreeSet<String>,
     enabled: bool,
     attempts: BTreeMap<String, Attempt>,
-    next: u64,
     checked_at: Option<Timestamp>,
+    attempted: BTreeSet<String>,
     adapter: Adapter,
 }
 
@@ -165,8 +204,8 @@ fn setup_adapter(directory: &Path, enabled: bool, adapter: Adapter, cx: &mut App
                 announced,
                 enabled: false,
                 attempts: BTreeMap::new(),
-                next: 0,
                 checked_at: None,
+                attempted: BTreeSet::new(),
                 adapter,
             });
             cx.on_app_quit(shutdown).detach();
@@ -193,25 +232,32 @@ pub fn set_enabled(enabled: bool, cx: &mut App) {
     }
     center.enabled = enabled;
     if enabled {
-        #[cfg(any(target_os = "macos", test))]
-        cx.on_system_notification_response(|response, cx| activate(response.tag.as_str(), cx));
+        #[cfg(any(target_os = "macos", all(test, not(windows))))]
+        cx.on_system_notification_response(|response, cx| match response.tag.split_once(':') {
+            Some((tag, key)) if tag.len() == 32 => {
+                if let Ok(id) = u128::from_str_radix(tag, 16) {
+                    activate(key, Some(id), cx);
+                }
+            }
+            None => activate(response.tag.as_str(), None, cx),
+            _ => {}
+        });
     } else {
-        for (key, attempt) in &center.attempts {
+        for attempt in center.attempts.values() {
             attempt.delivery.cancel();
-            center.adapter.dismiss(key.clone());
+            center.adapter.dismiss(attempt.ticket.clone());
         }
     }
 }
 
 #[cfg(any(windows, target_os = "macos", test))]
-fn activate(key: &str, cx: &mut App) {
+fn activate(key: &str, id: Option<u128>, cx: &mut App) {
     if cx.try_global::<Notifications>().is_some_and(|center| {
         center.enabled
-            && (center.announced.contains(key)
-                || center
-                    .attempts
-                    .get(key)
-                    .is_some_and(|attempt| !attempt.delivery.cancelled()))
+            && center.attempts.get(key).map_or_else(
+                || center.announced.contains(key),
+                |attempt| Some(attempt.ticket.id) == id && attempt.delivery.accepted(),
+            )
     }) {
         crate::background::open_updates(cx);
     }
@@ -270,7 +316,7 @@ pub(crate) fn invalidate(model: &LauncherModel, cx: &App) {
     if !center
         .attempts
         .values()
-        .any(|attempt| !attempt.accepted && !attempt.delivery.cancelled())
+        .any(|attempt| !attempt.delivery.accepted() && !attempt.delivery.cancelled())
     {
         return;
     }
@@ -279,7 +325,7 @@ pub(crate) fn invalidate(model: &LauncherModel, cx: &App) {
         .flat_map(|check| check.offers.into_iter().map(|(key, _)| key))
         .collect::<BTreeSet<_>>();
     for (key, attempt) in &center.attempts {
-        if !attempt.accepted && !available.contains(key) {
+        if !available.contains(key) {
             attempt.delivery.cancel();
         }
     }
@@ -302,11 +348,27 @@ impl Notifications {
         check: &ConfirmedOffers,
         clock: fn() -> Timestamp,
     ) {
-        if self.announced.contains(&key) || self.attempts.contains_key(&key) {
+        if self.announced.contains(&key) {
             return;
         }
-        let number = self.next;
-        self.next += 1;
+        let previous = self.attempts.get(&key);
+        if previous.is_some_and(|attempt| !attempt.delivery.cancelled()) {
+            return;
+        }
+        let cancelled_before_submission =
+            previous.is_some_and(|attempt| attempt.delivery.cancelled_before_submission());
+        if self.attempted.contains(&key) && !cancelled_before_submission {
+            return;
+        }
+        let mut bytes = [0; 16];
+        if let Err(error) = getrandom::fill(&mut bytes) {
+            eprintln!("hedgerow: could not identify notification: {error}");
+            return;
+        }
+        let ticket = Ticket {
+            key: key.clone(),
+            id: u128::from_be_bytes(bytes),
+        };
         let delivery = Arc::new(Delivery {
             state: AtomicU8::new(OPEN),
             expires_at: check.expires_at,
@@ -316,51 +378,56 @@ impl Notifications {
             .adapter
             .requests
             .try_send(Request::Post(Post {
-                ticket: Ticket {
-                    key: key.clone(),
-                    number,
-                },
+                ticket: ticket.clone(),
                 title: title.into(),
                 body,
-                #[cfg(any(target_os = "macos", test))]
+                #[cfg(any(target_os = "macos", all(test, not(windows))))]
                 checked_at: check.checked_at,
                 delivery: Arc::clone(&delivery),
             }))
             .is_ok()
         {
-            self.attempts.insert(
+            self.attempted.insert(key.clone());
+            if let Some(previous) = self.attempts.insert(
                 key,
                 Attempt {
-                    number,
+                    ticket,
                     delivery,
-                    accepted: false,
+                    checked_at: check.checked_at,
                 },
-            );
+            ) {
+                self.adapter.dismiss(previous.ticket);
+            }
         }
     }
 
     fn complete(&mut self, ticket: Ticket, accepted: bool) -> bool {
-        let Some(attempt) = self.attempts.get_mut(&ticket.key) else {
+        let key = &ticket.key;
+        let Some(attempt) = self
+            .attempts
+            .get(key)
+            .filter(|attempt| attempt.ticket == ticket)
+        else {
+            // A reply from a superseded attempt may still have left a native notification.
+            self.adapter.dismiss(ticket);
             return false;
         };
-        if attempt.number != ticket.number {
-            return false;
+        if accepted && attempt.delivery.accepted() {
+            return self.announced.insert(key.clone());
         }
-        if !accepted {
-            let was_accepted = attempt.accepted;
-            self.attempts.remove(&ticket.key);
-            if was_accepted {
-                self.adapter.dismiss(ticket.key.clone());
-            }
-            was_accepted && self.announced.remove(&ticket.key)
-        } else if attempt.delivery.cancelled() {
-            self.adapter.dismiss(ticket.key.clone());
-            self.attempts.remove(&ticket.key);
-            false
-        } else {
-            attempt.accepted = true;
-            self.announced.insert(ticket.key)
+
+        let was_accepted = attempt.delivery.accepted();
+        let cancelled_before_submission = attempt.delivery.cancelled_before_submission();
+        if cancelled_before_submission && self.checked_at == Some(attempt.checked_at) {
+            // Admission may have been refused without any native submission for this check.
+            self.attempted.remove(key);
         }
+        let changed = was_accepted && self.announced.remove(key);
+        self.attempts.remove(key);
+        if accepted || was_accepted {
+            self.adapter.dismiss(ticket);
+        }
+        changed
     }
 }
 
@@ -383,9 +450,9 @@ fn consume_responses(allow_activation: bool, cx: &mut App) -> bool {
                 changed |= cx.global_mut::<Notifications>().complete(ticket, false);
             }
             #[cfg(windows)]
-            Response::Activated(key) => {
+            Response::Activated(ticket) => {
                 if allow_activation {
-                    activate(&key, cx);
+                    activate(&ticket.key, Some(ticket.id), cx);
                 }
             }
         }
@@ -417,10 +484,23 @@ fn shutdown(cx: &mut App) -> Task<()> {
             attempt.delivery.cancel_unsubmitted();
         }
     }
-    if !consume_responses(false, cx) {
+    let mut changed = consume_responses(false, cx);
+    let Some(center) = cx.try_global::<Notifications>() else {
+        return Task::ready(());
+    };
+    let accepted = center
+        .attempts
+        .values()
+        .filter(|attempt| attempt.delivery.accepted())
+        .map(|attempt| attempt.ticket.key.clone())
+        .collect::<Vec<_>>();
+    let center = cx.global_mut::<Notifications>();
+    for key in accepted {
+        changed |= center.announced.insert(key);
+    }
+    if !changed {
         return Task::ready(());
     }
-    let center = cx.global::<Notifications>();
     let path = center.path.clone();
     let announced = center.announced.clone();
     // GPUI bounds the time available for quit tasks. Do not wait for new native replies,
@@ -442,28 +522,24 @@ pub fn poll(window: WindowHandle<RootView>, cx: &mut App) {
         persist_after_poll(window, cx);
     }
 
-    let Some(center) = cx
+    if !cx
         .try_global::<Notifications>()
-        .filter(|center| center.enabled)
-    else {
-        return;
-    };
-    let Ok(root) = window.read(cx) else { return };
-    let model = root.model.read(cx);
-    let seen = model
-        .state
-        .as_ref()
-        .and_then(|state| state.update_check.last_success);
-    if seen.is_none() || seen == center.checked_at {
+        .is_some_and(|center| center.enabled)
+    {
         return;
     }
+    let Ok(root) = window.read(cx) else { return };
+    let model = root.model.read(cx);
     let title = t(root.locale, "notifications.title");
     let clock = model.notification_clock();
     let Some(mut check) = confirmed_offers(model) else {
         return;
     };
     let center = cx.global_mut::<Notifications>();
-    center.checked_at = Some(check.checked_at);
+    if center.checked_at != Some(check.checked_at) {
+        center.checked_at = Some(check.checked_at);
+        center.attempted.clear();
+    }
     for (key, body) in std::mem::take(&mut check.offers) {
         center.post(key, title, body, &check, clock);
     }
@@ -472,6 +548,18 @@ pub fn poll(window: WindowHandle<RootView>, cx: &mut App) {
 #[cfg(all(test, not(any(windows, target_os = "macos"))))]
 pub(crate) mod tests {
     use super::*;
+
+    pub(crate) struct HeldPost(Post);
+
+    impl HeldPost {
+        pub(crate) fn can_submit(&self) -> bool {
+            self.0.delivery.eligible()
+        }
+
+        pub(crate) fn identifier(&self) -> String {
+            self.0.ticket.mac_identifier()
+        }
+    }
 
     pub(crate) struct Fake {
         requests: Receiver<Request>,
@@ -509,10 +597,27 @@ pub(crate) mod tests {
             assert!(self.post.as_ref().unwrap().delivery.claim());
         }
 
+        pub(crate) fn identifier(&self) -> String {
+            self.post.as_ref().unwrap().ticket.mac_identifier()
+        }
+
+        pub(crate) fn hold(&mut self) -> HeldPost {
+            HeldPost(self.post.take().unwrap())
+        }
+
         pub(crate) fn result(&self, accepted: bool) {
-            let ticket = self.post.as_ref().unwrap().ticket.clone();
+            self.respond(self.post.as_ref().unwrap(), accepted);
+        }
+
+        pub(crate) fn result_for(&self, held: &HeldPost, accepted: bool) {
+            self.respond(&held.0, accepted);
+        }
+
+        fn respond(&self, post: &Post, accepted: bool) {
+            let ticket = post.ticket.clone();
             let result = if accepted {
-                let _ = self.post.as_ref().unwrap().delivery.claim();
+                let _ = post.delivery.claim();
+                post.delivery.accept();
                 Response::Accepted(ticket)
             } else {
                 Response::Failed(ticket)
@@ -520,15 +625,21 @@ pub(crate) mod tests {
             assert!(self.responses.try_send(result).is_ok());
         }
 
-        pub(crate) fn assert_no_post(&self) {
+        pub(crate) fn dismissals(&self) -> Vec<String> {
+            let mut ids = Vec::new();
             while let Ok(request) = self.requests.try_recv() {
                 match request {
                     Request::Post(post) => {
                         panic!("unexpected notification for {}", post.ticket.key)
                     }
-                    Request::Dismiss(key) => assert!(!key.is_empty()),
+                    Request::Dismiss(ticket) => ids.push(ticket.mac_identifier()),
                 }
             }
+            ids
+        }
+
+        pub(crate) fn assert_no_post(&self) {
+            let _ = self.dismissals();
         }
 
         pub(crate) fn saved(profile: &Path) -> BTreeSet<String> {
