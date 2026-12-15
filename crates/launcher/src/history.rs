@@ -8,6 +8,8 @@ use gpui::{App, Global};
 use hedgerow_backend::{read_limited, write_atomic, AppId};
 use serde::{Deserialize, Serialize};
 
+use crate::local_storage::{self, Problem, Store};
+
 const LIMIT: usize = 100;
 const MAX_BYTES: u64 = 1024 * 1024;
 
@@ -72,8 +74,14 @@ impl History {
 
 pub fn setup(directory: &Path, cx: &mut App) {
     match History::load(directory.join("update-history.json")) {
-        Ok(store) => cx.set_global(store),
-        Err(error) => eprintln!("hedgerow: could not read update history: {error}"),
+        Ok(store) => {
+            local_storage::report(Store::History, None, cx);
+            cx.set_global(store);
+        }
+        Err(error) => {
+            local_storage::report(Store::History, Some(Problem::Read), cx);
+            eprintln!("hedgerow: could not read update history: {error}");
+        }
     }
 }
 
@@ -83,7 +91,13 @@ pub fn entries(cx: &App) -> Option<&VecDeque<Entry>> {
 
 pub fn record(entry: Entry, cx: &mut App) {
     if cx.try_global::<History>().is_some() {
-        if let Err(error) = cx.global_mut::<History>().append(entry) {
+        let result = cx.global_mut::<History>().append(entry);
+        local_storage::report(
+            Store::History,
+            result.as_ref().err().map(|_| Problem::Write),
+            cx,
+        );
+        if let Err(error) = result {
             eprintln!("hedgerow: could not record update result: {error}");
         }
     }

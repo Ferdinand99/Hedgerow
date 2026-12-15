@@ -13,6 +13,7 @@ mod background;
 mod demo;
 mod favorites;
 mod history;
+mod local_storage;
 mod model;
 mod motion;
 #[cfg(any(windows, target_os = "macos", test))]

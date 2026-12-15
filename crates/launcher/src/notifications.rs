@@ -15,6 +15,7 @@ use hedgerow_core::AppStatus;
 use hedgerow_ui_model::{t, tf, UpdatesStatus};
 use jiff::Timestamp;
 
+use crate::local_storage::{self, Problem, Store};
 use crate::ui::root::RootView;
 
 #[cfg(target_os = "macos")]
@@ -111,16 +112,22 @@ pub fn setup(_directory: &Path, _enabled: bool, _cx: &mut App) {
 fn setup_adapter(directory: &Path, enabled: bool, adapter: Adapter, cx: &mut App) {
     let path = directory.join(LOG);
     match read_log(&path) {
-        Ok(announced) => cx.set_global(Notifications {
-            path,
-            announced,
-            enabled: false,
-            attempts: BTreeMap::new(),
-            next: 0,
-            checked_at: None,
-            adapter,
-        }),
-        Err(error) => eprintln!("hedgerow: could not read notification history: {error}"),
+        Ok(announced) => {
+            local_storage::report(Store::Notifications, None, cx);
+            cx.set_global(Notifications {
+                path,
+                announced,
+                enabled: false,
+                attempts: BTreeMap::new(),
+                next: 0,
+                checked_at: None,
+                adapter,
+            });
+        }
+        Err(error) => {
+            local_storage::report(Store::Notifications, Some(Problem::Read), cx);
+            eprintln!("hedgerow: could not read notification history: {error}");
+        }
     }
     set_enabled(enabled, cx);
 }
@@ -235,12 +242,10 @@ impl Notifications {
         }
     }
 
-    fn complete(&mut self, ticket: Ticket, accepted: bool) {
-        let Some(attempt) = self.attempts.get_mut(&ticket.key) else {
-            return;
-        };
+    fn complete(&mut self, ticket: Ticket, accepted: bool) -> Option<io::Result<()>> {
+        let attempt = self.attempts.get_mut(&ticket.key)?;
         if attempt.number != ticket.number {
-            return;
+            return None;
         }
         let changed = if !accepted {
             let was_accepted = attempt.accepted;
@@ -257,11 +262,7 @@ impl Notifications {
             attempt.accepted = true;
             self.announced.insert(ticket.key)
         };
-        if changed {
-            if let Err(error) = save_log(&self.path, &self.announced) {
-                eprintln!("hedgerow: could not record notification result: {error}");
-            }
-        }
+        changed.then(|| save_log(&self.path, &self.announced))
     }
 }
 
@@ -272,11 +273,26 @@ pub fn poll(window: WindowHandle<RootView>, cx: &mut App) {
     };
     let responses = center.adapter.responses.clone();
     while let Ok(response) = responses.try_recv() {
-        match response {
+        let result = match response {
             Response::Accepted(ticket) => cx.global_mut::<Notifications>().complete(ticket, true),
             Response::Failed(ticket) => cx.global_mut::<Notifications>().complete(ticket, false),
             #[cfg(windows)]
-            Response::Activated(key) => activate(&key, cx),
+            Response::Activated(key) => {
+                activate(&key, cx);
+                None
+            }
+        };
+        if let Some(result) = result {
+            if local_storage::report(
+                Store::Notifications,
+                result.as_ref().err().map(|_| Problem::Write),
+                cx,
+            ) {
+                let _ = window.update(cx, |_, _, cx| cx.notify());
+            }
+            if let Err(error) = result {
+                eprintln!("hedgerow: could not record notification result: {error}");
+            }
         }
     }
 

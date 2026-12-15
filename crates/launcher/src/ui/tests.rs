@@ -1159,6 +1159,86 @@ fn notification_acceptance_retries_after_refusal_and_only_opens_updates(cx: &mut
     assert!(h.sent().is_empty());
 }
 
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn unreadable_local_stores_stay_untouched_and_show_separate_settings_rows(cx: &mut TestAppContext) {
+    use crate::local_storage::{self, Problem, Store};
+    let mut h = Harness::new(cx, Locale::Nb);
+    let profile = tempfile::tempdir().unwrap();
+    let path = profile.path();
+    std::fs::write(path.join("launcher-preferences.json"), "invalid json").unwrap();
+    std::fs::write(path.join("favorite-apps.json"), vec![b' '; 16 * 1024 + 1]).unwrap();
+    std::fs::create_dir(path.join("update-history.json")).unwrap();
+    std::fs::write(path.join("accepted-notifications.json"), "[] broken").unwrap();
+    h.cx.update(|_, cx| {
+        crate::preferences::setup(path, Locale::Nb, cx);
+        crate::favorites::setup(path, cx);
+        crate::history::setup(path, cx);
+        crate::notifications::tests::Fake::setup(path, true, cx);
+        assert_eq!(
+            local_storage::problems(cx).collect::<Vec<_>>(),
+            [
+                (Store::Preferences, Problem::Read),
+                (Store::Favorites, Problem::Read),
+                (Store::History, Problem::Read),
+                (Store::Notifications, Problem::Read),
+            ]
+        );
+    });
+    h.root(|root, cx| root.go(Page::Settings, cx));
+    h.draw();
+    for selector in [
+        "preferences.title",
+        "favorites.title",
+        "history.title",
+        "notifications.title",
+    ] {
+        assert!(h.cx.debug_bounds(&format!("storage-{selector}")).is_some());
+    }
+    assert_eq!(
+        std::fs::read(path.join("launcher-preferences.json")).unwrap(),
+        b"invalid json"
+    );
+    assert_eq!(
+        std::fs::metadata(path.join("favorite-apps.json"))
+            .unwrap()
+            .len(),
+        16 * 1024 + 1
+    );
+    assert!(path.join("update-history.json").is_dir());
+    assert_eq!(
+        std::fs::read(path.join("accepted-notifications.json")).unwrap(),
+        b"[] broken"
+    );
+}
+
+#[gpui::test]
+fn unwritable_history_is_reported_without_keeping_the_update_busy(cx: &mut TestAppContext) {
+    use crate::local_storage::{self, Problem, Store};
+    let mut h = Harness::new(cx, Locale::En);
+    let profile = tempfile::tempdir().unwrap();
+    let entry = profile.path().join("update-history.json");
+    let app = id("patient-partridge");
+    h.cx.update(|_, cx| crate::history::setup(profile.path(), cx));
+    std::fs::create_dir(&entry).unwrap();
+    h.push(Event::State(state()));
+    h.root(|root, cx| root.on_primary(&app, cx));
+    h.push(Event::Done { id: app });
+    h.model
+        .read_with(h.cx, |model, _| assert!(!model.apps_busy()));
+    h.cx.update(|_, cx| {
+        assert_eq!(
+            local_storage::problems(cx).collect::<Vec<_>>(),
+            [(Store::History, Problem::Write)]
+        );
+        assert!(crate::history::entries(cx).unwrap().is_empty());
+    });
+    h.root(|root, cx| root.go(Page::Settings, cx));
+    h.draw();
+    assert!(h.cx.debug_bounds("storage-history.title").is_some());
+    assert!(entry.is_dir());
+}
+
 #[gpui::test]
 fn update_failure_history_writes_versions_without_raw_error_details(cx: &mut TestAppContext) {
     let mut h = Harness::new(cx, Locale::En);

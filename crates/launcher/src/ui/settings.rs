@@ -211,6 +211,23 @@ impl RootView {
                 )
         };
 
+        let storage_rows = crate::local_storage::problems(cx)
+            .map(|(store, problem)| {
+                let id = format!("storage-{}", store.label());
+                div().child(
+                    div()
+                        .id(gpui::SharedString::from(id.clone()))
+                        .debug_selector(move || id.clone())
+                        .child(row_labelled(
+                            t(locale, store.label()),
+                            t(locale, problem.label()).into(),
+                            false,
+                            &th,
+                        )),
+                )
+            })
+            .collect::<Vec<_>>();
+
         let mut catalog_rows = Vec::new();
         catalog_rows.push(row_labelled(
             t(locale, "settings.catalog_state"),
@@ -288,6 +305,9 @@ impl RootView {
                     &th,
                 )],
             ))
+            .when(!storage_rows.is_empty(), |page| {
+                page.child(section(t(locale, "storage.title"), storage_rows))
+            })
             .when_some(preferences::current(cx), |page, preferences| {
                 page.child(section(
                     t(locale, "preferences.title"),

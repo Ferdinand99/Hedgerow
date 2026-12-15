@@ -8,6 +8,7 @@ use hedgerow_backend::{read_limited, write_atomic, CatalogInterval};
 use hedgerow_ui_model::Locale;
 use serde::{Deserialize, Serialize};
 
+use crate::local_storage::{self, Problem, Store as LocalStore};
 use crate::theme::{Mode, Theme};
 
 mod login;
@@ -101,6 +102,7 @@ pub fn setup(directory: &Path, system_locale: Locale, cx: &mut App) -> Preferenc
     let path = directory.join(FILE);
     match load(&path) {
         Ok(current) => {
+            local_storage::report(LocalStore::Preferences, None, cx);
             cx.set_global(Store {
                 path,
                 current,
@@ -112,6 +114,7 @@ pub fn setup(directory: &Path, system_locale: Locale, cx: &mut App) -> Preferenc
         }
         Err(error) => {
             eprintln!("hedgerow: preferences could not be read: {error}");
+            local_storage::report(LocalStore::Preferences, Some(Problem::Read), cx);
             Preferences::default()
         }
     }
@@ -171,6 +174,15 @@ pub fn change(
         refresh_login_status(cx);
         cx.global_mut::<Store>().login_restore_failed =
             matches!(&result, Err(ChangeError::Restore { .. }));
+    }
+    match &result {
+        Ok(()) => {
+            local_storage::report(LocalStore::Preferences, None, cx);
+        }
+        Err(ChangeError::Write(_) | ChangeError::Restore { .. }) => {
+            local_storage::report(LocalStore::Preferences, Some(Problem::Write), cx);
+        }
+        Err(ChangeError::Registration(_)) => {}
     }
     result?;
     let store = cx.global_mut::<Store>();

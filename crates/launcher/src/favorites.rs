@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use gpui::{App, Global};
 use hedgerow_backend::{read_limited, write_atomic, AppId};
 
+use crate::local_storage::{self, Problem, Store as LocalStore};
 use crate::model::LauncherModel;
 
 const LIMIT: usize = 50;
@@ -54,8 +55,14 @@ impl Favorites {
 
 pub fn setup(directory: &Path, cx: &mut App) {
     match Favorites::load(directory.join("favorite-apps.json")) {
-        Ok(store) => cx.set_global(store),
-        Err(error) => eprintln!("hedgerow: favorites could not be read: {error}"),
+        Ok(store) => {
+            local_storage::report(LocalStore::Favorites, None, cx);
+            cx.set_global(store);
+        }
+        Err(error) => {
+            local_storage::report(LocalStore::Favorites, Some(Problem::Read), cx);
+            eprintln!("hedgerow: favorites could not be read: {error}");
+        }
     }
 }
 
@@ -88,7 +95,13 @@ pub fn toggle(id: &AppId, cx: &mut App) -> io::Result<()> {
     if cx.try_global::<Favorites>().is_none() {
         return Err(io::Error::other("favorites unavailable"));
     }
-    cx.global_mut::<Favorites>().toggle(id)
+    let result = cx.global_mut::<Favorites>().toggle(id);
+    local_storage::report(
+        LocalStore::Favorites,
+        result.as_ref().err().map(|_| Problem::Write),
+        cx,
+    );
+    result
 }
 
 #[cfg(test)]
