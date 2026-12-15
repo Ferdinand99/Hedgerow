@@ -35,6 +35,19 @@ Open **Updates**, choose **Check now**, and review the offered versions. Choose 
 
 The Updates page shows the result for each app. **Stop after this app** lets the current operation finish and leaves the waiting apps for later. If an app is open, close it yourself and choose **Try remaining updates again**. Other eligible updates can continue after an app-specific failure. A catalog, signature, or disk-space failure stops the sequence so you can resolve the problem before retrying. Closing Hedgerow clears the sequence. Restarting Hedgerow for its own update is a separate action.
 
+
+### Background mode
+
+Turn on Background mode in Settings to keep Hedgerow running when you close its window. The
+setting starts off. When enabled, use the Windows notification area or the macOS menu bar to
+open Hedgerow, view available updates, check now, open Settings or quit. Starting Hedgerow again
+also opens the existing window. Closing the window keeps any active app update running. Quit is
+available once active installation or restart work has settled.
+
+Background mode uses the launcher's existing periodic catalog check. Installing an update
+requires an explicit choice. If the system status icon cannot be created, closing the window
+quits normally.
+
 ## Privacy
 
 Hedgerow has no telemetry and no account. It makes network requests only to `hedgerow.tools` (the catalog and its signature, icons, screenshots and drawings) and to GitHub (the releases of the apps and of Hedgerow itself), over HTTPS.

@@ -8,6 +8,7 @@ compile_error!("the demo feature must never be in a release build");
 
 mod actions;
 mod assets;
+mod background;
 #[cfg(feature = "demo")]
 mod demo;
 mod model;
@@ -46,11 +47,18 @@ const DEMO_SIZE: (f32, f32) = (1280.0, 800.0);
 fn main() {
     let locale = system_locale();
     // The lock comes before anything else: a second launcher must not touch the data folder.
+    let background_dir = production_data_dir();
     let backend = start_backend();
     let (backend, startup_error) = match backend {
         Started::Running(handle) => (handle, None),
         Started::AlreadyRunning => {
-            eprintln!("hedgerow: another Hedgerow is already running");
+            if !is_relaunched() {
+                if let Some(directory) = &background_dir {
+                    if let Err(error) = background::request_reopen(directory) {
+                        eprintln!("hedgerow: another Hedgerow is running, but its window could not be opened: {error}");
+                    }
+                }
+            }
             return;
         }
         Started::Failed(err) => {
@@ -63,9 +71,16 @@ fn main() {
             (BackendHandle { commands, events }, Some(err))
         }
     };
-    gpui_platform::application()
-        .with_assets(assets::Assets)
-        .run(move |cx: &mut App| start(locale, backend, startup_error, cx));
+    let app = gpui_platform::application().with_assets(assets::Assets);
+    app.on_reopen(background::reopen);
+    app.run(move |cx: &mut App| {
+        if startup_error.is_none() {
+            if let Some(directory) = background_dir {
+                background::setup(directory, locale, cx);
+            }
+        }
+        start(locale, backend, startup_error, cx);
+    });
 }
 
 /// Norwegian when the system language is Norwegian, else English.
@@ -78,6 +93,18 @@ fn system_locale() -> Locale {
     sys_locale::get_locale()
         .map(|tag| match_locale(&tag))
         .unwrap_or(Locale::En)
+}
+
+fn production_data_dir() -> Option<std::path::PathBuf> {
+    #[cfg(feature = "demo")]
+    if demo::requested().is_some() {
+        return None;
+    }
+    #[cfg(feature = "smoke")]
+    if smoke::requested().is_some() {
+        return None;
+    }
+    default_data_dir()
 }
 
 enum Started {
@@ -133,11 +160,15 @@ fn start_backend() -> Started {
 /// Takes the lock of the instance. A program that an update has just started (`--relaunched`)
 /// waits for a while, because the old one is still closing; any other start gives up at once.
 fn take_lock(data_dir: &std::path::Path) -> Result<InstanceLock, OpError> {
-    if std::env::args().any(|arg| arg == RELAUNCHED_ARG) {
+    if is_relaunched() {
         acquire_instance_lock_waiting(data_dir, RELAUNCH_LOCK_WAIT)
     } else {
         acquire_instance_lock(data_dir)
     }
+}
+
+fn is_relaunched() -> bool {
+    std::env::args().any(|arg| arg == RELAUNCHED_ARG)
 }
 
 /// Starts the backend again, for the "Try again" of a window that opened without one.
@@ -193,7 +224,7 @@ fn start(locale: Locale, backend: BackendHandle, startup_error: Option<OpError>,
         }
     })
     .detach();
-    cx.on_action(|_: &actions::Quit, cx| cx.quit());
+    cx.on_action(|_: &actions::Quit, cx| background::quit(cx));
     cx.on_action(|_: &actions::Hide, cx| cx.hide());
     cx.on_action(|_: &actions::HideOthers, cx| cx.hide_other_apps());
     // The menu bar of a Mac has the check for updates; Windows has the settings page only.
@@ -203,6 +234,7 @@ fn start(locale: Locale, backend: BackendHandle, startup_error: Option<OpError>,
     let BackendHandle { commands, events } = backend;
     let options = window_options(locale, cx);
     let opening = cx.open_window(options, move |window, cx| {
+        window.on_window_should_close(cx, background::should_close);
         let model = cx.new(|_| {
             let model = LauncherModel::new(locale);
             #[cfg(feature = "demo")]
@@ -238,6 +270,7 @@ fn start(locale: Locale, backend: BackendHandle, startup_error: Option<OpError>,
 /// `smoke` feature and HEDGEROW_SMOKE_SCREENSHOT set: drawing the window into the file and
 /// exiting.
 async fn after_open(cx: &mut AsyncApp, handle: WindowHandle<RootView>) {
+    cx.update(|cx| background::attach(handle, cx));
     #[cfg(feature = "demo")]
     if let Some(request) = demo::requested() {
         ui::demo_setup(

@@ -1,0 +1,176 @@
+//! Status menus use the same main-thread event loop as GPUI.
+
+use std::io::{self, Cursor};
+
+use gpui::Window;
+use hedgerow_ui_model::{t, tf, Locale};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use tray_icon::{
+    menu::{Menu, MenuEvent, MenuItem},
+    Icon, TrayIcon, TrayIconBuilder,
+};
+
+use super::MenuAction;
+
+pub(super) struct Tray {
+    icon: TrayIcon,
+    items: [(MenuAction, MenuItem); 5],
+    locale: Locale,
+    menu_state: Option<(usize, bool, bool)>,
+}
+
+fn io_error(error: impl std::fmt::Display) -> io::Error {
+    io::Error::other(error.to_string())
+}
+
+impl Tray {
+    pub(super) fn new(locale: Locale) -> io::Result<Self> {
+        let menu = Menu::new();
+        let items = [
+            (
+                MenuAction::Open,
+                MenuItem::new(t(locale, "background.open"), true, None),
+            ),
+            (
+                MenuAction::Updates,
+                MenuItem::new(updates_label(locale, 0), true, None),
+            ),
+            (
+                MenuAction::Check,
+                MenuItem::new(t(locale, "updates.check_now"), false, None),
+            ),
+            (
+                MenuAction::Settings,
+                MenuItem::new(t(locale, "settings.title"), true, None),
+            ),
+            (
+                MenuAction::Quit,
+                MenuItem::new(t(locale, "background.quit"), false, None),
+            ),
+        ];
+        for (_, item) in &items {
+            menu.append(item).map_err(io_error)?;
+        }
+
+        let image = include_bytes!("../../../../assets/icons/app/icon-32.png");
+        let mut reader = png::Decoder::new(Cursor::new(image))
+            .read_info()
+            .map_err(io_error)?;
+        let mut pixels = vec![
+            0;
+            reader
+                .output_buffer_size()
+                .ok_or_else(|| io::Error::other("invalid icon size"))?
+        ];
+        let info = reader.next_frame(&mut pixels).map_err(io_error)?;
+        pixels.truncate(info.buffer_size());
+        let icon = Icon::from_rgba(pixels, info.width, info.height).map_err(io_error)?;
+        let icon = TrayIconBuilder::new()
+            .with_icon(icon)
+            .with_tooltip("Hedgerow")
+            .with_menu_on_left_click(true)
+            .with_menu(Box::new(menu))
+            .build()
+            .map_err(io_error)?;
+        let tray = Self {
+            icon,
+            items,
+            locale,
+            menu_state: None,
+        };
+        if !tray.reachable() {
+            return Err(io::Error::other(
+                "the system did not register the status icon",
+            ));
+        }
+        Ok(tray)
+    }
+
+    pub(super) fn action(&self) -> Option<MenuAction> {
+        while let Ok(event) = MenuEvent::receiver().try_recv() {
+            if let Some((action, _)) = self.items.iter().find(|(_, item)| item.id() == event.id()) {
+                return Some(*action);
+            }
+        }
+        None
+    }
+
+    pub(super) fn update(&mut self, count: usize, check: bool, quit: bool) {
+        let state = (count, check, quit);
+        if self.menu_state == Some(state) {
+            return;
+        }
+        self.menu_state = Some(state);
+        for (action, item) in &self.items {
+            match action {
+                MenuAction::Updates => item.set_text(updates_label(self.locale, count)),
+                MenuAction::Check => item.set_enabled(check),
+                MenuAction::Quit => item.set_enabled(quit),
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn reachable(&self) -> bool {
+        // On Windows the constructor can succeed before Explorer registers the icon.
+        // Modifying the tooltip requires an existing registration, even inside the overflow.
+        self.icon.set_tooltip(Some("Hedgerow")).is_ok()
+    }
+}
+
+fn updates_label(locale: Locale, count: usize) -> String {
+    tf(
+        locale,
+        "background.updates_count",
+        &[("count", &count.to_string())],
+    )
+}
+
+pub(super) fn set_visible(window: &Window, visible: bool) -> bool {
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return false;
+    };
+    set_native_visible(handle.as_raw(), visible)
+}
+
+#[cfg(windows)]
+fn set_native_visible(handle: RawWindowHandle, visible: bool) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsIconic, IsWindowVisible, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW,
+    };
+    let RawWindowHandle::Win32(handle) = handle else {
+        return false;
+    };
+    let hwnd = HWND(handle.hwnd.get() as _);
+    // The handle belongs to the still-live GPUI window on this thread.
+    unsafe {
+        let command = if !visible {
+            SW_HIDE
+        } else if IsIconic(hwnd).as_bool() {
+            SW_RESTORE
+        } else {
+            SW_SHOW
+        };
+        let _ = ShowWindow(hwnd, command);
+        IsWindowVisible(hwnd).as_bool() == visible
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn set_native_visible(handle: RawWindowHandle, visible: bool) -> bool {
+    let RawWindowHandle::AppKit(handle) = handle else {
+        return false;
+    };
+    // The AppKit raw window handle refers to its live NSView on the main thread.
+    let view = unsafe { handle.ns_view.cast::<objc2_app_kit::NSView>().as_ref() };
+    let Some(window) = view.window() else {
+        return false;
+    };
+    if visible {
+        window.makeKeyAndOrderFront(None);
+    } else {
+        window.orderOut(None);
+    }
+    window.isVisible() == visible
+}

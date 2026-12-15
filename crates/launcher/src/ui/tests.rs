@@ -781,6 +781,51 @@ fn removing_the_focused_menu_action_returns_focus_without_activating_another(
     assert!(h.root(|view, _| matches!(view.page, Page::Updates)));
 }
 
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn background_close_and_reopen_keep_the_same_live_queue(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    let app = show_overview_transfer(&mut h, None);
+    let transfer = OpEvent::Downloading {
+        received: 1024,
+        total: Some(4096),
+    };
+    let queue = UpdateQueue {
+        active: true,
+        items: vec![QueueItem {
+            update: AppUpdate {
+                id: app.clone(),
+                version: ver("0.4.0"),
+            },
+            status: QueueItemStatus::Running,
+        }],
+        ..UpdateQueue::default()
+    };
+    h.push(Event::UpdateQueue(queue.clone()));
+    let directory = tempfile::tempdir().unwrap();
+    let handle = h.cx.update(|window, cx| {
+        let handle = window.window_handle().downcast::<RootView>().unwrap();
+        crate::background::fake_status_menu(handle, directory.path().to_owned(), false, cx);
+        assert!(crate::background::should_close(window, cx));
+        crate::background::fake_status_menu(handle, directory.path().to_owned(), true, cx);
+        assert!(!crate::background::should_close(window, cx));
+        handle
+    });
+    h.cx.run_until_parked();
+    h.cx.update(|_, cx| assert!(crate::background::is_hidden(cx)));
+    h.cx.update(|_, cx| cx.defer(crate::background::reopen));
+    h.cx.run_until_parked();
+    h.cx.update(|window, cx| {
+        assert!(!crate::background::is_hidden(cx));
+        assert_eq!(window.window_handle(), gpui::AnyWindowHandle::from(handle));
+    });
+    h.model.read_with(h.cx, |model, _| {
+        assert_eq!(model.update_queue, queue);
+        assert_eq!(model.progress.get(&app), Some(&transfer));
+    });
+    assert!(h.sent().is_empty());
+}
+
 #[gpui::test]
 fn active_updates_show_check_status_on_the_page_and_in_the_sidebar(cx: &mut TestAppContext) {
     use hedgerow_ui_model::UpdatesStatus;

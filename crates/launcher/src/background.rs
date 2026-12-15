@@ -1,0 +1,422 @@
+//! Keeps the existing window and its backend alive while the user has opted in.
+
+use std::fs;
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use gpui::{App, Global, Window, WindowHandle};
+use hedgerow_ui_model::{t, Locale, UpdatesStatus};
+
+use crate::ui::root::{Page, RootView};
+
+#[cfg(any(windows, target_os = "macos"))]
+mod native;
+
+#[cfg(not(any(windows, target_os = "macos")))]
+mod native {
+    use super::*;
+    pub(super) struct Tray(pub(super) bool);
+    impl Tray {
+        pub(super) fn new(_: Locale) -> io::Result<Self> {
+            Err(io::Error::new(
+                ErrorKind::Unsupported,
+                "no desktop status menu",
+            ))
+        }
+        pub(super) fn action(&self) -> Option<MenuAction> {
+            None
+        }
+        pub(super) fn update(&mut self, _: usize, _: bool, _: bool) {}
+        pub(super) fn reachable(&self) -> bool {
+            self.0
+        }
+    }
+    pub(super) fn set_visible(_: &Window, _: bool) -> bool {
+        cfg!(test)
+    }
+}
+
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+#[derive(Clone, Copy)]
+enum MenuAction {
+    Open,
+    Updates,
+    Check,
+    Settings,
+    Quit,
+}
+
+const POLL: Duration = Duration::from_millis(250);
+const REOPEN_WAIT: Duration = Duration::from_secs(2);
+const PROBE_INTERVAL: Duration = Duration::from_secs(10);
+const PREFERENCE: &str = "background-mode";
+const REOPEN: &str = "reopen-window";
+
+struct Background {
+    directory: PathBuf,
+    preferred: bool,
+    hidden: bool,
+    tray: Option<native::Tray>,
+    window: Option<WindowHandle<RootView>>,
+    probe_at: Instant,
+    locale: Locale,
+}
+
+impl Global for Background {}
+
+fn marker(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => Ok(true),
+        Ok(_) => Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "expected a directory marker",
+        )),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn write_marker(path: &Path, enabled: bool) -> io::Result<()> {
+    if marker(path)? == enabled {
+        return Ok(());
+    }
+    if enabled {
+        match fs::create_dir(path) {
+            Err(error) if error.kind() == ErrorKind::AlreadyExists && marker(path)? => Ok(()),
+            result => result,
+        }
+    } else {
+        fs::remove_dir(path)
+    }
+}
+
+/// A second process can request only a window activation. It never opens the preferences
+/// or backend, and waits a bounded time for the running instance to consume the request.
+pub fn request_reopen(directory: &Path) -> io::Result<()> {
+    let path = directory.join(REOPEN);
+    write_marker(&path, true)?;
+    let until = Instant::now() + REOPEN_WAIT;
+    while marker(&path)? {
+        if Instant::now() >= until {
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                "the running launcher did not acknowledge reopening",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    Ok(())
+}
+
+fn take_reopen(directory: &Path) -> io::Result<bool> {
+    let path = directory.join(REOPEN);
+    if marker(&path)? {
+        match fs::remove_dir(path) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    } else {
+        Ok(false)
+    }
+}
+
+fn can_hide(preferred: bool, reachable: bool) -> bool {
+    preferred && reachable
+}
+
+pub fn setup(directory: PathBuf, locale: Locale, cx: &mut App) {
+    if !cfg!(any(windows, target_os = "macos")) {
+        return;
+    }
+    let preferred = marker(&directory.join(PREFERENCE)).unwrap_or(false);
+    let tray = preferred
+        .then(|| native::Tray::new(locale))
+        .and_then(Result::ok);
+    cx.set_global(Background {
+        directory,
+        preferred,
+        tray,
+        locale,
+        hidden: false,
+        window: None,
+        probe_at: Instant::now(),
+    });
+}
+
+pub fn attach(handle: WindowHandle<RootView>, cx: &mut App) {
+    let Some(background) = cx.try_global::<Background>() else {
+        return;
+    };
+    if background.window.is_some() {
+        return;
+    }
+    let startup_problem = background.preferred && background.tray.is_none();
+    cx.global_mut::<Background>().window = Some(handle);
+    if startup_problem {
+        show_status_error(cx);
+    }
+    cx.spawn(async move |cx| loop {
+        cx.background_executor().timer(POLL).await;
+        if !cx.update(tick) {
+            break;
+        }
+    })
+    .detach();
+}
+
+#[cfg(all(test, not(any(windows, target_os = "macos"))))]
+pub fn fake_status_menu(
+    window: WindowHandle<RootView>,
+    directory: PathBuf,
+    reachable: bool,
+    cx: &mut App,
+) {
+    cx.set_global(Background {
+        directory,
+        preferred: true,
+        hidden: false,
+        tray: Some(native::Tray(reachable)),
+        window: Some(window),
+        probe_at: Instant::now(),
+        locale: Locale::En,
+    });
+}
+
+#[cfg(all(test, not(any(windows, target_os = "macos"))))]
+pub fn is_hidden(cx: &App) -> bool {
+    cx.global::<Background>().hidden
+}
+
+pub fn status(cx: &App) -> Option<(bool, bool)> {
+    let background = cx.try_global::<Background>()?;
+    Some((background.preferred, background.tray.is_some()))
+}
+
+pub fn set_preferred(enabled: bool, cx: &mut App) -> io::Result<()> {
+    let Some(background) = cx.try_global::<Background>() else {
+        return Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "background mode unavailable",
+        ));
+    };
+    let path = background.directory.join(PREFERENCE);
+    if enabled {
+        if background.preferred && background.tray.is_some() {
+            return Ok(());
+        }
+        // Register the icon first. If registration or writing fails, never hide the window.
+        let tray = native::Tray::new(background.locale)?;
+        write_marker(&path, true)?;
+        let background = cx.global_mut::<Background>();
+        background.tray = Some(tray);
+        background.preferred = true;
+    } else {
+        write_marker(&path, false)?;
+        let background = cx.global_mut::<Background>();
+        background.tray = None;
+        background.preferred = false;
+    }
+    Ok(())
+}
+
+/// Intercept only the titlebar close. Explicit quit and the existing self-update restart
+/// still stop the process.
+pub fn should_close(window: &mut Window, cx: &mut App) -> bool {
+    let Some(background) = cx.try_global::<Background>() else {
+        return true;
+    };
+    if !can_hide(
+        background.preferred,
+        background
+            .tray
+            .as_ref()
+            .is_some_and(native::Tray::reachable),
+    ) {
+        return true;
+    }
+    let handle = window.window_handle().downcast::<RootView>();
+    cx.defer(move |cx| {
+        if let Some(handle) = handle {
+            let _ = handle.update(cx, |_, window, cx| {
+                if native::set_visible(window, false) {
+                    let background = cx.global_mut::<Background>();
+                    background.hidden = true;
+                    background.probe_at = Instant::now() + PROBE_INTERVAL;
+                } else {
+                    window.remove_window();
+                }
+            });
+        }
+    });
+    false
+}
+
+pub fn reopen(cx: &mut App) {
+    if let Some(handle) = cx
+        .try_global::<Background>()
+        .and_then(|background| background.window)
+    {
+        show(handle, None, cx);
+    }
+}
+
+pub fn quit(cx: &mut App) {
+    let ready = cx.try_global::<Background>().and_then(|background| {
+        let handle = background.window?;
+        background.tray.as_ref()?;
+        handle.read(cx).ok().map(|root| {
+            let model = root.model.read(cx);
+            may_quit(
+                model.apps_busy(),
+                model.self_update.is_busy(),
+                model.restart_requested,
+            )
+        })
+    });
+    if ready != Some(false) {
+        cx.quit();
+    }
+}
+
+fn may_quit(apps_busy: bool, self_busy: bool, restarting: bool) -> bool {
+    !apps_busy && !self_busy && !restarting
+}
+
+fn show(handle: WindowHandle<RootView>, page: Option<Page>, cx: &mut App) {
+    cx.activate(true);
+    let visible = handle
+        .update(cx, |root, window, cx| {
+            if let Some(page) = page {
+                root.go(page, cx);
+            }
+            let visible = native::set_visible(window, true);
+            window.activate_window();
+            visible
+        })
+        .unwrap_or(false);
+    if visible {
+        cx.global_mut::<Background>().hidden = false;
+    }
+}
+
+fn show_status_error(cx: &mut App) {
+    if let Some(handle) = cx
+        .try_global::<Background>()
+        .and_then(|background| background.window)
+    {
+        let _ = handle.update(cx, |root, _, cx| {
+            let message = t(root.locale, "background.unavailable");
+            root.model
+                .update(cx, |model, cx| model.push_toast(message.into(), cx));
+        });
+    }
+}
+
+fn tick(cx: &mut App) -> bool {
+    let Some(background) = cx.try_global::<Background>() else {
+        return false;
+    };
+    let Some(handle) = background.window else {
+        return false;
+    };
+    let reopen_requested = take_reopen(&background.directory).unwrap_or(false);
+    let now = Instant::now();
+    let probe = background.hidden && now >= background.probe_at;
+    let lost_icon = probe
+        && !background
+            .tray
+            .as_ref()
+            .is_some_and(native::Tray::reachable);
+    let action = background.tray.as_ref().and_then(native::Tray::action);
+    let Ok(root) = handle.read(cx) else {
+        return false;
+    };
+    let model = root.model.read(cx);
+    let updates = model.app_updates();
+    let count = updates.actionable_apps(&model.busy_for_updates()).count();
+    let can_check = model.startup_error.is_none() && updates.status != UpdatesStatus::Checking;
+    let can_quit = may_quit(
+        model.apps_busy(),
+        model.self_update.is_busy(),
+        model.restart_requested,
+    );
+    let background = cx.global_mut::<Background>();
+    if probe {
+        background.probe_at = now + PROBE_INTERVAL;
+    }
+    if lost_icon {
+        background.tray = None;
+    }
+    if let Some(tray) = &mut background.tray {
+        tray.update(count, can_check, can_quit);
+    }
+
+    if reopen_requested || lost_icon {
+        show(handle, None, cx);
+        if lost_icon {
+            show_status_error(cx);
+        }
+    }
+    match action {
+        Some(MenuAction::Open) => show(handle, None, cx),
+        Some(MenuAction::Updates) => show(handle, Some(Page::Updates), cx),
+        Some(MenuAction::Settings) => show(handle, Some(Page::Settings), cx),
+        Some(MenuAction::Check) if can_check => {
+            let _ = handle.update(cx, |root, _, cx| root.on_retry(cx));
+        }
+        Some(MenuAction::Quit) if can_quit => {
+            cx.quit();
+            return false;
+        }
+        _ => {}
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_opted_in_reachable_tray_may_hide_the_window() {
+        assert!(can_hide(true, true));
+        assert!(!can_hide(false, true));
+        assert!(!can_hide(true, false));
+        assert!(!can_hide(false, false));
+    }
+
+    #[test]
+    fn quitting_from_the_tray_waits_for_active_work_and_restart() {
+        assert!(may_quit(false, false, false));
+        assert!(!may_quit(true, false, false));
+        assert!(!may_quit(false, true, false));
+        assert!(!may_quit(false, false, true));
+    }
+
+    #[test]
+    fn a_second_launch_is_acknowledged_once_and_requests_coalesce() {
+        let profile = tempfile::tempdir().unwrap();
+        let path = profile.path().join(REOPEN);
+        write_marker(&path, true).unwrap();
+        write_marker(&path, true).unwrap();
+        assert!(take_reopen(profile.path()).unwrap());
+        assert!(!take_reopen(profile.path()).unwrap());
+    }
+
+    #[test]
+    fn preferences_default_off_roundtrip_and_keep_unexpected_files() {
+        let profile = tempfile::tempdir().unwrap();
+        let path = profile.path().join(PREFERENCE);
+        assert!(!marker(&path).unwrap());
+        write_marker(&path, true).unwrap();
+        assert!(marker(&path).unwrap());
+        write_marker(&path, false).unwrap();
+        assert!(!marker(&path).unwrap());
+        fs::write(&path, "unrelated").unwrap();
+        assert!(write_marker(&path, true).is_err());
+        assert!(write_marker(&path, false).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), "unrelated");
+    }
+}

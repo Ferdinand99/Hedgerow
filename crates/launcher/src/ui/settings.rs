@@ -1,5 +1,4 @@
-//! The settings page: what version this is and how the catalog stands. (The language follows
-//! the system; there is nothing to choose yet.)
+//! Preferences, launcher version and catalog status.
 
 use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, IntoElement, Role};
 use hedgerow_backend::CatalogSource;
@@ -132,6 +131,71 @@ impl RootView {
                 )],
             ))
             .child(section(t(locale, "settings.catalog"), catalog_rows))
+            .when_some(
+                crate::background::status(cx),
+                |page, (preferred, available)| {
+                    let status = match (preferred, available) {
+                        (true, true) => "background.on",
+                        (true, false) => "background.unavailable",
+                        _ => "background.off",
+                    };
+                    page.child(section(
+                        t(locale, "background.title"),
+                        vec![div()
+                            .py(px(12.0))
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(t(locale, "background.description"))
+                                    .child(
+                                        div()
+                                            .text_color(th.text_secondary)
+                                            .child(t(locale, status)),
+                                    ),
+                            )
+                            .child(
+                                button(
+                                    "settings-background",
+                                    t(
+                                        locale,
+                                        if preferred {
+                                            "background.disable"
+                                        } else {
+                                            "background.enable"
+                                        },
+                                    ),
+                                    ButtonKind::Plain,
+                                    true,
+                                    36.0,
+                                    &th,
+                                )
+                                .on_click(cx.listener(
+                                    move |root, _, _, cx| {
+                                        if let Err(error) =
+                                            crate::background::set_preferred(!preferred, cx)
+                                        {
+                                            eprintln!("hedgerow: {error}");
+                                            root.model.update(cx, |model, cx| {
+                                                model.push_toast(
+                                                    t(locale, "background.change_failed").into(),
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
+                            )],
+                    ))
+                },
+            )
             .child(
                 div()
                     .flex()
