@@ -630,6 +630,39 @@ fn repair_identity(path: &Path) -> Result<(u64, u64), PlatformError> {
 }
 
 #[cfg(any(target_os = "macos", all(test, unix)))]
+struct RepairTarget {
+    file: fs::File,
+    identity: (u64, u64),
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+impl RepairTarget {
+    fn open(path: &Path) -> Result<Self, PlatformError> {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)?;
+        let metadata = file.metadata()?;
+        let identity = (metadata.dev(), metadata.ino());
+        let target = Self { file, identity };
+        target.check(path)?;
+        Ok(target)
+    }
+
+    fn check(&self, path: &Path) -> Result<(), PlatformError> {
+        use std::os::unix::fs::MetadataExt;
+        let current = self.file.metadata()?;
+        if self.identity != (current.dev(), current.ino())
+            || repair_identity(path)? != self.identity
+        {
+            return Err(PlatformError::NotManagedByLauncher);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
 fn verify_repair_executable(bundle: &Path) -> Result<(), PlatformError> {
     use std::os::unix::fs::PermissionsExt;
     let contents = bundle.join("Contents");
@@ -674,11 +707,14 @@ fn verify_repair_executable(bundle: &Path) -> Result<(), PlatformError> {
 fn exchange_repair(
     staged: &Path,
     target: &Path,
+    original: &RepairTarget,
+    verify_original: impl Fn(&Path) -> Result<(), PlatformError>,
     swap: impl Fn(&Path, &Path) -> Result<(), PlatformError>,
     verify: impl Fn(&Path) -> Result<(), PlatformError>,
 ) -> Result<(), PlatformError> {
     verify_repair_executable(staged)?;
-    let prior = repair_identity(target)?;
+    original.check(target)?;
+    let prior = original.identity;
     let candidate = repair_identity(staged)?;
     let parent = target.parent().ok_or(PlatformError::NotSupported)?;
     let recovery = tempfile::Builder::new()
@@ -695,7 +731,14 @@ fn exchange_repair(
             recovery.display()
         ))
     };
-    if !matches(target, prior) || !matches(&parked, candidate) {
+    if let Err(error) = original
+        .check(target)
+        .and_then(|()| verify_original(target))
+        .and_then(|()| original.check(target))
+    {
+        return Err(retained(error));
+    }
+    if !matches(&parked, candidate) {
         return Err(retained(PlatformError::NotManagedByLauncher));
     }
     if let Err(error) = swap(&parked, target) {
@@ -712,7 +755,9 @@ fn exchange_repair(
     };
     if let Err(error) = result {
         if matches(target, candidate)
-            && matches(&parked, prior)
+            && original.check(&parked).is_ok()
+            && verify_original(&parked).is_ok()
+            && original.check(&parked).is_ok()
             && swap(&parked, target).is_ok()
             && matches(target, prior)
             && matches(&parked, candidate)
@@ -722,7 +767,11 @@ fn exchange_repair(
         }
         return Err(retained(error));
     }
-    if !matches(target, candidate) || !matches(&parked, prior) {
+    if !matches(target, candidate)
+        || original.check(&parked).is_err()
+        || verify_original(&parked).is_err()
+        || original.check(&parked).is_err()
+    {
         return Err(retained(PlatformError::NotManagedByLauncher));
     }
     let _ = fs::remove_dir_all(&recovery);
@@ -857,29 +906,29 @@ impl crate::types::Platform for MacPlatform {
             return Err(PlatformError::NotSupported);
         }
         let approved = artifact.version().clone();
+        let original = RepairTarget::open(&existing.location)?;
+        let verify_original = |path: &Path| {
+            if has_store_receipt(path) {
+                return Err(PlatformError::NotManagedByLauncher);
+            }
+            check_place(path, &mac.bundle_id)?;
+            let found = read_bundle_info(path)?;
+            if found.bundle_id != mac.bundle_id || !found.version.cmp_precedence(&approved).is_eq()
+            {
+                return Err(PlatformError::NotManagedByLauncher);
+            }
+            if bundle_running(path) {
+                return Err(PlatformError::AppRunning);
+            }
+            Ok(())
+        };
+        verify_original(&existing.location)?;
+        original.check(&existing.location)?;
         let info = place_bundle(
             artifact,
             &existing.location,
             &mac.bundle_id,
             |staged, target| {
-                let metadata = fs::symlink_metadata(target)?;
-                if !metadata.is_dir()
-                    || metadata.file_type().is_symlink()
-                    || has_store_receipt(target)
-                {
-                    return Err(PlatformError::NotManagedByLauncher);
-                }
-                check_place(target, &mac.bundle_id)?;
-                if !read_bundle_info(target)?
-                    .version
-                    .cmp_precedence(&approved)
-                    .is_eq()
-                {
-                    return Err(PlatformError::NotSupported);
-                }
-                if bundle_running(target) {
-                    return Err(PlatformError::AppRunning);
-                }
                 // A failed or unsupported exchange leaves the original at its place. There is
                 // no fallback to removing it first. Both entries are on the same volume.
                 verify_repair_signature(staged)?;
@@ -887,6 +936,8 @@ impl crate::types::Platform for MacPlatform {
                 exchange_repair(
                     staged,
                     target,
+                    &original,
+                    verify_original,
                     |from, to| rename_bundle(from, to, RENAME_SWAP),
                     |placed| {
                         verify_repair_signature(placed)?;
@@ -1005,6 +1056,31 @@ mod repair_tests {
     }
 
     #[test]
+    fn substituted_target_after_staged_check_is_never_exchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("new");
+        let target = dir.path().join("old");
+        let removed = dir.path().join("original");
+        bundle(&staged, true);
+        bundle(&target, true);
+        let original = RepairTarget::open(&target).unwrap();
+        fs::rename(&target, &removed).unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("sentinel"), b"unrelated").unwrap();
+        let result = exchange_repair(
+            &staged,
+            &target,
+            &original,
+            |_| Ok(()),
+            |_, _| panic!("changed target must never be exchanged"),
+            |_| Ok(()),
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(target.join("sentinel")).unwrap(), b"unrelated");
+        assert!(original.check(&removed).is_ok());
+    }
+
+    #[test]
     fn missing_executable_leaves_original_and_data_in_place() {
         let dir = tempfile::tempdir().unwrap();
         let staged = dir.path().join("new");
@@ -1013,9 +1089,12 @@ mod repair_tests {
         bundle(&target, true);
         fs::write(dir.path().join("data"), b"user").unwrap();
         let before = repair_identity(&target).unwrap();
+        let original = RepairTarget::open(&target).unwrap();
         assert!(exchange_repair(
             &staged,
             &target,
+            &original,
+            |_| Ok(()),
             |_, _| panic!("unexpected exchange"),
             |_| Ok(())
         )
@@ -1032,6 +1111,7 @@ mod repair_tests {
         bundle(&staged, true);
         bundle(&target, true);
         let before = repair_identity(&target).unwrap();
+        let original = RepairTarget::open(&target).unwrap();
         let swap = |from: &Path, to: &Path| {
             let temporary = dir.path().join("exchange");
             fs::rename(to, &temporary)?;
@@ -1040,7 +1120,14 @@ mod repair_tests {
             Ok(())
         };
         let interrupted = std::panic::catch_unwind(|| {
-            let _ = exchange_repair(&staged, &target, swap, |_| panic!("synthetic interruption"));
+            let _ = exchange_repair(
+                &staged,
+                &target,
+                &original,
+                |_| Ok(()),
+                swap,
+                |_| panic!("synthetic interruption"),
+            );
         });
         assert!(interrupted.is_err());
         let rescue = fs::read_dir(dir.path())
@@ -1068,6 +1155,7 @@ mod repair_tests {
             bundle(&staged, true);
             bundle(&target, true);
             let before = repair_identity(&target).unwrap();
+            let original = RepairTarget::open(&target).unwrap();
             let exchange_count = Cell::new(0);
             let swap = |from: &Path, to: &Path| {
                 if exchange_count.replace(exchange_count.get() + 1) == 1 && fail_rollback {
@@ -1079,12 +1167,15 @@ mod repair_tests {
                 fs::rename(temporary, from)?;
                 Ok(())
             };
-            assert!(
-                exchange_repair(&staged, &target, swap, |_| Err(PlatformError::Io(
-                    "synthetic final read failure".into()
-                )))
-                .is_err()
-            );
+            assert!(exchange_repair(
+                &staged,
+                &target,
+                &original,
+                |_| Ok(()),
+                swap,
+                |_| Err(PlatformError::Io("synthetic final read failure".into()))
+            )
+            .is_err());
             if fail_rollback {
                 let recovery = fs::read_dir(dir.path())
                     .unwrap()

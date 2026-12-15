@@ -55,11 +55,22 @@ pub fn repository(app: &AppEntry) -> Option<&'static str> {
 }
 
 #[cfg(any(windows, test))]
+fn lowercase_hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        output.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        output.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+    }
+    output
+}
+
+#[cfg(any(windows, test))]
 mod payload {
     use sha2::{Digest, Sha256};
     use std::io::{self, Read};
 
-    use super::Recipe;
+    use super::{lowercase_hex, Recipe};
 
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -125,7 +136,7 @@ mod payload {
             }
             let mut bytes = vec![0; item.length as usize];
             reader.read_exact(&mut bytes)?;
-            if format!("{:x}", Sha256::digest(&bytes)) != item.sha256 {
+            if lowercase_hex(&Sha256::digest(&bytes)) != item.sha256 {
                 return Err(invalid());
             }
             let replace = index < recipe.replaced;
@@ -169,6 +180,14 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     #[test]
+    fn lowercase_hex_preserves_every_digit() {
+        assert_eq!(
+            lowercase_hex(&[0, 9, 10, 15, 16, 128, 255]),
+            "00090a0f1080ff"
+        );
+    }
+
+    #[test]
     fn verifies_exact_inventory_version_and_bytes() {
         let mut exe = vec![0; 72];
         exe[..2].copy_from_slice(b"MZ");
@@ -178,7 +197,7 @@ mod tests {
         let header = serde_json::to_vec(&serde_json::json!({
             "app": "nimble-newt", "version": "1.2.3",
             "files": NEWT.files.iter().zip(files).map(|(name, bytes)| serde_json::json!({
-                "name": name, "length": bytes.len(), "sha256": format!("{:x}", Sha256::digest(bytes)),
+                "name": name, "length": bytes.len(), "sha256": lowercase_hex(&Sha256::digest(bytes)),
             })).collect::<Vec<_>>()
         })).unwrap();
         let mut bytes = b"HRPW1\n".to_vec();

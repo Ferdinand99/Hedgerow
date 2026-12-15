@@ -26,7 +26,7 @@ use hedgerow_core::{ArtifactKind, VerifiedArtifact};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{payload, recipe, MAX_BYTES};
+use super::{lowercase_hex, payload, recipe, MAX_BYTES};
 use crate::{InstallKind, Installation, Managed, PlatformError};
 
 const WORK: &str = ".hedgerow-repair-v1";
@@ -171,7 +171,7 @@ fn hash(file: &mut File) -> io::Result<String> {
         }
         digest.update(&buffer[..count]);
     }
-    Ok(format!("{:x}", digest.finalize()))
+    Ok(lowercase_hex(&digest.finalize()))
 }
 
 fn wide(path: &OsStr) -> Vec<u16> {
@@ -268,7 +268,7 @@ impl Access {
             digest.update(unsafe { std::slice::from_raw_parts(sid, sid_size) });
         }
         digest.update(bytes);
-        let digest = format!("{:x}:{protected}", digest.finalize());
+        let digest = format!("{}:{protected}", lowercase_hex(&digest.finalize()));
         Ok(Self {
             data,
             hash: digest,

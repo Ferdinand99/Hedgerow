@@ -537,7 +537,7 @@ async fn macos_update_to_a_bundle_with_another_id_is_refused() {
     let states = w.install().await;
     assert_eq!(
         states.last(),
-        Some(&SelfUpdateState::Failed(OpErrorKind::Other)),
+        Some(&SelfUpdateState::Failed(OpErrorKind::SignatureInvalid)),
         "{states:?}"
     );
     assert_eq!(read(&w.exe), OLD);
