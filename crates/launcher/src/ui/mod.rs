@@ -6,6 +6,7 @@ pub mod banner;
 pub mod catalog_list;
 pub mod components;
 pub mod news;
+mod quick_launch;
 pub mod root;
 mod search;
 pub mod self_update;

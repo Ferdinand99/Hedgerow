@@ -35,6 +35,7 @@ pub enum Page {
     AllApps,
     Updates,
     Settings,
+    QuickLaunch,
     /// The page of one app.
     App(AppId),
 }
@@ -114,6 +115,8 @@ pub struct RootView {
     pub(crate) back_to: Page,
     pub(crate) view_mode: ViewMode,
     pub(crate) install_selection: std::collections::BTreeSet<AppId>,
+    pub(crate) quick_index: usize,
+    quick_previous: Option<(Page, hedgerow_ui_model::search::Search)>,
     pub(crate) query: hedgerow_ui_model::search::Search,
     pub(crate) search_layout: Option<super::search::Layout>,
     pub(crate) search_drag_origin: Option<std::ops::Range<usize>>,
@@ -250,6 +253,8 @@ impl RootView {
             back_to: Page::AllApps,
             view_mode: ViewMode::Grid,
             install_selection: Default::default(),
+            quick_index: 0,
+            quick_previous: None,
             query: Default::default(),
             search_layout: None,
             search_drag_origin: None,
@@ -411,6 +416,12 @@ impl RootView {
 
     pub fn go(&mut self, page: Page, cx: &mut Context<Self>) {
         self.menu = None;
+        if self.page == Page::QuickLaunch && page != Page::QuickLaunch {
+            if let Some((previous_page, query)) = self.quick_previous.take() {
+                self.page = previous_page;
+                self.query = query;
+            }
+        }
         // The page of an app goes back to the page it was opened from.
         if matches!(page, Page::App(_)) && !matches!(self.page, Page::App(_)) {
             self.back_to = self.page.clone();
@@ -432,6 +443,18 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if page == Page::QuickLaunch {
+            if self.model.read(cx).sheet.is_some() {
+                return;
+            }
+            if self.page != Page::QuickLaunch {
+                self.quick_previous = Some((self.page.clone(), std::mem::take(&mut self.query)));
+                self.quick_index = 0;
+                self.go(Page::QuickLaunch, cx);
+            }
+            window.focus(&self.search_focus, cx);
+            return;
+        }
         if self.page == page {
             return;
         }
@@ -585,6 +608,17 @@ impl RootView {
         });
     }
 
+    pub(super) fn close_quick_launch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((page, query)) = self.quick_previous.take() {
+            self.page = page;
+            self.query = query;
+        } else {
+            self.page = Page::Home;
+        }
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
     fn on_close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // A sheet is on top of a menu (which is hidden under it): it goes first.
         if self.model.read(cx).sheet.is_some() {
@@ -595,6 +629,8 @@ impl RootView {
             // Escape during composition cancels the preedit, preserving the rest of the query.
             self.query.cancel_composition();
             self.search_changed(window, cx);
+        } else if self.page == Page::QuickLaunch {
+            self.close_quick_launch(window, cx);
         } else if !self.query.text().is_empty() {
             self.query = Default::default();
             self.search_changed(window, cx);
@@ -704,7 +740,8 @@ impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let th = self.theme;
         self.carousel.focus_within = self.news_focus.contains_focused(window, cx);
-        let sidebar = self.render_sidebar(window, cx);
+        let sidebar = (self.page != Page::QuickLaunch)
+            .then(|| self.render_sidebar(window, cx));
         let content = self.render_content(window, cx);
         let overlays = self.render_overlays(window, cx);
 
@@ -738,7 +775,7 @@ impl Render for RootView {
             .font_family(FONT_FAMILY)
             .font_weight(FontWeight::NORMAL)
             .text_size(px(14.0))
-            .child(sidebar)
+            .children(sidebar)
             .child(content)
             .children(overlays)
     }
@@ -753,6 +790,7 @@ impl RootView {
             Page::AllApps => self.render_all_apps(window, cx).into_any_element(),
             Page::Updates => self.render_updates(window, cx).into_any_element(),
             Page::Settings => self.render_settings(cx).into_any_element(),
+            Page::QuickLaunch => self.render_quick_launch(cx),
             Page::App(id) => self.render_app_page(&id, window, cx).into_any_element(),
         };
         let downloads = self.render_download_bar(cx);

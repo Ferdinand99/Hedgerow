@@ -4027,3 +4027,24 @@ fn detail_actions_fit_during_download_at_minimum_width(cx: &mut TestAppContext) 
     h.cx.run_until_parked();
     h.root(|v, _| assert_eq!(v.menu.as_ref().unwrap().id, id("nimble-newt")));
 }
+
+#[gpui::test]
+fn quick_launcher_opens_installed_apps_and_escape_restores_the_page(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::Nb);
+    h.push(Event::State(state()));
+    let root = h.root.clone();
+    h.cx.update(|window, cx| {
+        root.update(cx, |root, cx| root.go_from_status_menu(Page::QuickLaunch, window, cx));
+    });
+    h.draw();
+    h.cx.simulate_keystrokes("down enter");
+    assert_eq!(h.sent(), [Command::Open(id("patient-partridge"))]);
+    assert_eq!(h.root(|root, _| root.page.clone()), Page::Home);
+    h.cx.update(|window, cx| {
+        root.update(cx, |root, cx| root.go_from_status_menu(Page::QuickLaunch, window, cx));
+    });
+    h.draw();
+    h.cx.simulate_keystrokes("escape");
+    assert!(h.sent().is_empty());
+    assert_eq!(h.root(|root, _| root.page.clone()), Page::Home);
+}

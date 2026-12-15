@@ -362,5 +362,12 @@
   "menu.repair": "Repair",
   "repair.unavailable": "A safe repair is unavailable for this installation. macOS repairs require a managed copy of the current signed release.",
   "repair.title": "Repair {app} {version}?",
-  "repair.explain": "Hedgerow will verify and replace this version in place. App data outside the bundle stays where it is. Close the app before repairing it."
+  "repair.explain": "Hedgerow will verify and replace this version in place. App data outside the bundle stays where it is. Close the app before repairing it.",
+  "quick.title": "Quick launcher",
+  "quick.shortcut_hint": "Open the quick launcher with {shortcut} while Hedgerow is running.",
+  "quick.on": "Enable shortcut",
+  "quick.off": "Turn off shortcut",
+  "quick.conflict": "The system could not register this shortcut. Another app may already be using it.",
+  "quick.empty": "No installed apps match.",
+  "quick.details": "Show details for {app}"
 }

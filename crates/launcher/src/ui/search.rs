@@ -188,6 +188,14 @@ impl RootView {
         }
         let key = event.keystroke.key.as_str();
         let m = event.keystroke.modifiers;
+        if self.page == super::root::Page::QuickLaunch
+            && !m.platform && !m.control && !m.alt && !m.shift
+            && self.quick_key(key, window, cx)
+        {
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         let mac = cfg!(target_os = "macos");
         let shortcut = if mac { m.platform } else { m.control };
         let step = if mac && m.platform {

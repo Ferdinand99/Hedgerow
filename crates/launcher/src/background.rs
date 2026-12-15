@@ -618,6 +618,9 @@ fn tick_at(now: Instant, cx: &mut App) -> bool {
         }
         _ => {}
     }
+    if crate::quick_shortcut::take_press(cx) {
+        show_page(Some(Page::QuickLaunch), cx);
+    }
     crate::notifications::poll(handle, cx);
     true
 }

@@ -186,7 +186,7 @@ impl RootView {
             .when(with_search, |d| d.child(self.search_field(cx)))
     }
 
-    fn search_field(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn search_field(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let th = self.theme;
         let ring = th.brand;
         div()

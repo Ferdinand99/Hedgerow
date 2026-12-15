@@ -23,6 +23,7 @@ mod notifications;
 #[path = "notifications/unsupported.rs"]
 mod notifications;
 mod preferences;
+mod quick_shortcut;
 #[cfg(feature = "smoke")]
 mod smoke;
 mod theme;
@@ -139,6 +140,11 @@ fn setup_production_services(directory: PathBuf, system_locale: Locale, cx: &mut
     personal_home::setup(&directory, cx);
     history::setup(&directory, cx);
     notifications::setup(&directory, preferences.notifications, cx);
+    if crate::quick_shortcut::supported() && preferences.quick_shortcut {
+        if let Err(error) = crate::quick_shortcut::set(true, cx) {
+            eprintln!("hedgerow: global shortcut could not be registered: {error}");
+        }
+    }
     background::setup(directory, locale, cx);
     locale
 }
