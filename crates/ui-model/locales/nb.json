@@ -183,7 +183,7 @@
   "background.disable": "Slå av",
   "background.change_failed": "Kunne ikke endre bakgrunnsmodus.",
   "background.show_failed": "Hedgerow kunne ikke vise hovedvinduet. Lukk denne meldingen og prøv igjen fra systemmenyen.",
-  "background.reopen_failed": "Hedgerow kjører allerede, men vinduet kunne ikke åpnes igjen. Velg Åpne Hedgerow i systemmenyen hvis den er tilgjengelig.",
+  "background.reopen_failed": "Hedgerow kjører allerede, men vi fikk ingen bekreftelse på at vinduet ble åpnet igjen. Velg Åpne Hedgerow i systemmenyen hvis den er tilgjengelig.",
   "background.open": "Åpne Hedgerow",
   "background.updates_count": "Oppdateringer ({count})",
   "background.quit": "Avslutt",

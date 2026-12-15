@@ -183,7 +183,7 @@
   "background.disable": "Turn off",
   "background.change_failed": "Could not change background mode.",
   "background.show_failed": "Hedgerow could not show its main window. Close this message and try again from the status menu.",
-  "background.reopen_failed": "Hedgerow is already running, but its window could not be reopened. If the status menu is available, select Open Hedgerow there.",
+  "background.reopen_failed": "Hedgerow is already running, but reopening its window could not be confirmed. If the status menu is available, select Open Hedgerow there.",
   "background.open": "Open Hedgerow",
   "background.updates_count": "Updates ({count})",
   "background.quit": "Quit",

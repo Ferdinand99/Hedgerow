@@ -73,7 +73,7 @@ fn main() {
             if !is_relaunched() {
                 if let Some(directory) = &background_dir {
                     if let Err(error) = background::request_reopen(directory) {
-                        eprintln!("hedgerow: another Hedgerow is running, but its window could not be opened: {error}");
+                        eprintln!("hedgerow: another Hedgerow is running, but reopening could not be confirmed: {error}");
                         report_reopen_failure(locale);
                     }
                 }

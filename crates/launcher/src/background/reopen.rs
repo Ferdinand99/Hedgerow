@@ -69,6 +69,11 @@ fn wait(path: &Path, timeout: Duration) -> io::Result<()> {
 }
 
 pub(super) fn acknowledge(path: &Path) -> io::Result<()> {
+    let directory = path
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "missing reopen inbox"))?;
+    inbox(directory)?;
     if !marker(path)? {
         return Ok(());
     }
@@ -149,6 +154,13 @@ mod tests {
         let first = publish(profile.path()).unwrap();
         let second = publish(profile.path()).unwrap();
         assert_ne!(first, second);
+        let mut requests = Requests::default();
+        let pending = requests.pending(profile.path()).unwrap();
+        assert_eq!(pending.len(), 2);
+        assert!(pending.contains(&first) && pending.contains(&second));
+        requests.mark_shown(pending);
+        assert!(requests.pending(profile.path()).unwrap().is_empty());
+        assert_eq!(requests.acknowledgements().len(), 2);
         assert_eq!(
             wait(&first, Duration::ZERO).unwrap_err().kind(),
             ErrorKind::TimedOut
@@ -156,6 +168,22 @@ mod tests {
         acknowledge(&first).unwrap();
         wait(&first, Duration::ZERO).unwrap();
         assert!(marker(&second).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_inbox_replaced_by_a_symlink_cannot_acknowledge_unrelated_paths() {
+        let profile = tempfile::tempdir().unwrap();
+        let path = publish(profile.path()).unwrap();
+        let original = profile.path().join(INBOX);
+        let moved = profile.path().join("moved");
+        fs::rename(&original, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &original).unwrap();
+        assert_eq!(
+            acknowledge(&path).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        assert!(moved.join(path.file_name().unwrap()).is_dir());
     }
 
     #[test]
