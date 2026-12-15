@@ -88,8 +88,8 @@ pub struct LauncherModel {
     pub restart_requested: bool,
     pub toasts: Vec<Toast>,
     pub sheet: Option<Sheet>,
-    /// An app update check requested by the window or reported by the backend.
-    pub refreshing: bool,
+    /// Requests awaiting admission, independent of the last snapshot.
+    pending_refreshes: usize,
     /// Why the backend could not be started, until it has been started again. The window shows
     /// it as a banner and does not wait for a catalog that can not come.
     pub startup_error: Option<OpError>,
@@ -114,10 +114,18 @@ pub struct LauncherModel {
 }
 
 impl LauncherModel {
+    pub fn is_refreshing(&self) -> bool {
+        self.pending_refreshes != 0
+            || self
+                .state
+                .as_ref()
+                .is_some_and(|state| state.update_check.status == UpdateCheckStatus::Checking)
+    }
+
     pub fn app_updates(&self) -> UpdatesModel<'_> {
         updates_status(
             self.state.as_ref(),
-            self.refreshing,
+            self.is_refreshing(),
             self.startup_error.is_some(),
             (self.clock)(),
         )
@@ -143,7 +151,7 @@ impl LauncherModel {
             restart_requested: false,
             toasts: Vec::new(),
             sheet: None,
-            refreshing: false,
+            pending_refreshes: 0,
             startup_error: None,
             self_update: SelfUpdateTracker::new(),
             quit_requested: false,
@@ -174,9 +182,21 @@ impl LauncherModel {
             while let Ok(event) = events.recv().await {
                 let alive = model.update(cx, |model, cx| model.apply(event, cx));
                 if alive.is_err() {
-                    break;
+                    return;
                 }
             }
+            model
+                .update(cx, |model, cx| {
+                    if model.is_refreshing() {
+                        model.pending_refreshes = 0;
+                        if let Some(state) = &mut model.state {
+                            state.update_check.status =
+                                UpdateCheckStatus::Failed(OpErrorKind::Other);
+                        }
+                        cx.notify();
+                    }
+                })
+                .ok();
         })
         .detach();
     }
@@ -349,7 +369,7 @@ impl LauncherModel {
                 self.last_command.insert(id.clone(), command.clone());
                 self.uninstalling.insert(id.clone());
             }
-            Command::Refresh => self.refreshing = true,
+            Command::Refresh => self.pending_refreshes += 1,
             Command::StartUpdates(updates) => {
                 self.queue_requested =
                     Some(updates.iter().map(|update| update.id.clone()).collect());
@@ -427,9 +447,9 @@ impl LauncherModel {
     /// One event of the backend.
     pub fn apply(&mut self, event: Event, cx: &mut Context<Self>) {
         match event {
-            Event::State(state) => {
-                self.refreshing = state.update_check.status == UpdateCheckStatus::Checking;
-                self.state = Some(state);
+            Event::State(state) => self.state = Some(state),
+            Event::RefreshHandled => {
+                self.pending_refreshes = self.pending_refreshes.saturating_sub(1);
             }
             Event::InstallSlot(id) => {
                 self.installing_slot = id;
@@ -714,7 +734,6 @@ impl LauncherModel {
     fn failed(&mut self, id: Option<AppId>, err: OpError, cx: &mut Context<Self>) {
         // The detail is for whoever reads the log; the user gets the message of the kind.
         eprintln!("hedgerow: {err}");
-        self.refreshing = false;
         let name = id.as_ref().map(|id| self.app_name(id));
         if let Some(id) = &id {
             let outcome = if err.kind == OpErrorKind::Cancelled {

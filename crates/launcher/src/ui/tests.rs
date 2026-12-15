@@ -124,6 +124,7 @@ fn state() -> LauncherState {
         ],
         target: Some(Target::WindowsX64),
         update_check: hedgerow_backend::UpdateCheck {
+            generation: 1,
             status: hedgerow_backend::UpdateCheckStatus::Complete,
             checked: [id("patient-partridge")].into(),
             last_success: None,
@@ -216,6 +217,7 @@ fn check_now_refreshes_the_apps_and_waits_for_the_running_check(cx: &mut TestApp
     let mut checking = state();
     checking.update_check.status = hedgerow_backend::UpdateCheckStatus::Checking;
     h.push(Event::State(checking));
+    h.push(Event::RefreshHandled);
     h.draw();
     assert!(h.cx.debug_bounds("card-patient-partridge").is_none());
     assert!(h
@@ -1304,6 +1306,179 @@ fn checked_notification_offer() -> LauncherState {
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
+fn acknowledge_refresh(h: &mut Harness, complete: &LauncherState) {
+    let mut checking = complete.clone();
+    checking.update_check.status = UpdateCheckStatus::Checking;
+    h.push(Event::State(checking));
+    h.push(Event::RefreshHandled);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn assert_stale_state_during_refresh(cx: &mut TestAppContext, failure_first: bool) {
+    use crate::notifications::tests::Fake;
+    let mut h = Harness::new(cx, Locale::En);
+    let profile = tempfile::tempdir().unwrap();
+    let mut fake = h.cx.update(|_, cx| Fake::setup(profile.path(), true, cx));
+    let tag = "patient-partridge@0.4.0";
+    let mut checked = checked_notification_offer();
+    h.push(Event::State(checked.clone()));
+    poll_notification_adapter(&mut h);
+    fake.take_post(tag);
+    let stale = fake.hold();
+    h.root(|root, cx| root.send(Command::Refresh, cx));
+    assert!(!stale.can_submit()); // Never claimed by the native adapter.
+
+    let old_failure = |h: &mut Harness| {
+        fake.result_for(&stale, false);
+        h.push(Event::Failed {
+            id: None,
+            err: OpError::new(OpErrorKind::SignatureInvalid, "old check"),
+        });
+        poll_notification_adapter(h);
+        fake.assert_no_post();
+    };
+    if failure_first {
+        old_failure(&mut h);
+    }
+    h.push(Event::State(checked.clone()));
+    poll_notification_adapter(&mut h);
+    fake.assert_no_post();
+    if !failure_first {
+        old_failure(&mut h);
+    }
+    assert!(h.model.read_with(h.cx, |model, _| model.is_refreshing()));
+    assert!(Fake::saved(profile.path()).is_empty());
+
+    checked.update_check.generation += 1;
+    acknowledge_refresh(&mut h, &checked);
+    poll_notification_adapter(&mut h);
+    fake.assert_no_post();
+    let mut rejected = checked.clone();
+    rejected.update_check.status = UpdateCheckStatus::Failed(OpErrorKind::SignatureInvalid);
+    h.push(Event::State(rejected));
+    poll_notification_adapter(&mut h);
+    fake.assert_no_post();
+    assert!(!h.model.read_with(h.cx, |model, _| model.is_refreshing()));
+
+    h.root(|root, cx| root.send(Command::Refresh, cx));
+    checked.update_check.generation += 1;
+    acknowledge_refresh(&mut h, &checked);
+    h.push(Event::State(checked));
+    poll_notification_adapter(&mut h);
+    fake.take_post(tag);
+    assert!(Fake::saved(profile.path()).is_empty());
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn stale_refresh_state_after_old_notification_failure_cannot_rearm_it(cx: &mut TestAppContext) {
+    assert_stale_state_during_refresh(cx, true);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn stale_refresh_state_before_old_notification_failure_cannot_rearm_it(cx: &mut TestAppContext) {
+    assert_stale_state_during_refresh(cx, false);
+}
+
+#[gpui::test]
+fn refresh_with_a_closed_command_channel_does_not_leave_checking_active(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.commands.close();
+    h.root(|root, cx| root.send(Command::Refresh, cx));
+    assert!(!h.model.read_with(h.cx, |model, _| model.is_refreshing()));
+}
+
+#[gpui::test]
+fn an_automatic_check_that_finishes_before_manual_admission_cannot_clear_it(
+    cx: &mut TestAppContext,
+) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.root(|root, cx| root.send(Command::Refresh, cx));
+
+    let mut automatic = state();
+    automatic.update_check.generation += 1;
+    automatic.update_check.status = UpdateCheckStatus::Checking;
+    h.push(Event::State(automatic.clone()));
+    automatic.update_check.status = UpdateCheckStatus::Complete;
+    h.push(Event::State(automatic));
+    assert!(h.model.read_with(h.cx, |model, _| model.is_refreshing()));
+
+    let mut manual = state();
+    manual.update_check.generation += 2;
+    manual.update_check.status = UpdateCheckStatus::Checking;
+    h.push(Event::State(manual.clone()));
+    h.push(Event::RefreshHandled);
+    assert!(h.model.read_with(h.cx, |model, _| model.is_refreshing()));
+    manual.update_check.status = UpdateCheckStatus::Incomplete;
+    h.push(Event::State(manual));
+    assert!(!h.model.read_with(h.cx, |model, _| model.is_refreshing()));
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn assert_local_notification_failure_waits_for_the_next_check(
+    cx: &mut TestAppContext,
+    fail_id: bool,
+) {
+    use crate::notifications::tests::Fake;
+    let mut h = Harness::new(cx, Locale::En);
+    let profile = tempfile::tempdir().unwrap();
+    let mut fake = h.cx.update(|_, cx| Fake::setup(profile.path(), true, cx));
+    if fail_id {
+        h.cx.update(|_, cx| Fake::fail_id(true, cx));
+    } else {
+        fake.disconnect();
+    }
+    let mut checked = checked_notification_offer();
+    h.push(Event::State(checked.clone()));
+    for _ in 0..4 {
+        poll_notification_adapter(&mut h);
+    }
+    assert_eq!(h.cx.update(|_, cx| Fake::attempts(cx)), 1);
+    fake.assert_no_post();
+    assert!(Fake::saved(profile.path()).is_empty());
+
+    if fail_id {
+        h.cx.update(|_, cx| Fake::fail_id(false, cx));
+    } else {
+        h.cx.update(|_, cx| fake.reconnect(cx));
+    }
+    h.push(Event::State(checked.clone()));
+    poll_notification_adapter(&mut h);
+    assert_eq!(h.cx.update(|_, cx| Fake::attempts(cx)), 1);
+    fake.assert_no_post();
+
+    h.root(|root, cx| root.send(Command::Refresh, cx));
+    checked.update_check.generation += 1; // The clock deliberately has the same timestamp.
+    acknowledge_refresh(&mut h, &checked);
+    h.push(Event::State(checked));
+    poll_notification_adapter(&mut h);
+    assert_eq!(h.cx.update(|_, cx| Fake::attempts(cx)), 2);
+    fake.take_post("patient-partridge@0.4.0");
+    assert!(Fake::saved(profile.path()).is_empty());
+    fake.result(true);
+    poll_notification_adapter(&mut h);
+    assert_eq!(
+        Fake::saved(profile.path()),
+        ["patient-partridge@0.4.0".into()].into()
+    );
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn notification_channel_closure_limits_attempts_to_once_per_check(cx: &mut TestAppContext) {
+    assert_local_notification_failure_waits_for_the_next_check(cx, false);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn notification_id_failure_limits_attempts_to_once_per_check(cx: &mut TestAppContext) {
+    assert_local_notification_failure_waits_for_the_next_check(cx, true);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 #[gpui::test]
 fn pending_notifications_are_cancelled_when_the_verified_offer_stops_qualifying(
     cx: &mut TestAppContext,
@@ -1478,6 +1653,7 @@ fn assert_notification_refresh_order(cx: &mut TestAppContext, accept_first: bool
             assert_eq!(fake.dismissals(), [fake.identifier()]);
         }
         checked.update_check.last_success = Some("2026-12-14T12:02:00Z".parse().unwrap());
+        acknowledge_refresh(&mut h, &checked);
         h.push(Event::State(checked));
         poll_notification_adapter(&mut h);
         if accept_first {
@@ -1550,6 +1726,7 @@ fn assert_late_notification_reply_isolated(cx: &mut TestAppContext, accepted_lat
     let old = fake.hold();
     h.root(|root, cx| root.send(Command::Refresh, cx));
     checked.update_check.last_success = Some("2026-12-14T12:02:00Z".parse().unwrap());
+    acknowledge_refresh(&mut h, &checked);
     h.push(Event::State(checked));
     poll_notification_adapter(&mut h);
     fake.take_post(tag); // The older request is still waiting for an OS reply.

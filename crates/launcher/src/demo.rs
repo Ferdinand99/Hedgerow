@@ -582,6 +582,7 @@ fn state(scenario: &str, checked_at: Timestamp) -> LauncherState {
     }
     LauncherState {
         update_check: hedgerow_backend::UpdateCheck {
+            generation: 1,
             status: last_error.map_or(
                 hedgerow_backend::UpdateCheckStatus::Complete,
                 hedgerow_backend::UpdateCheckStatus::Failed,
@@ -732,10 +733,12 @@ pub fn start(scenario: &str) -> BackendHandle {
                 }
                 match &command {
                     Command::Refresh => {
+                        current.update_check.generation += 1;
                         let mut checking = current.clone();
                         checking.update_check.status =
                             hedgerow_backend::UpdateCheckStatus::Checking;
                         let _ = event_tx.try_send(Event::State(checking));
+                        let _ = event_tx.try_send(Event::RefreshHandled);
                         std::thread::sleep(Duration::from_millis(350));
                         if current.update_check.last_success.is_some() {
                             current.update_check.last_success = Some(clock());
@@ -1090,6 +1093,11 @@ mod tests {
             checking.update_check.last_success,
             initial.update_check.last_success
         );
+        assert_eq!(
+            checking.update_check.generation,
+            initial.update_check.generation + 1
+        );
+        assert_eq!(next_event(&handle.events), Event::RefreshHandled);
         let complete = next_state(&handle.events);
         assert_eq!(complete.update_check.status, UpdateCheckStatus::Complete);
         assert_eq!(complete.update_check.last_success, Some(clock()));

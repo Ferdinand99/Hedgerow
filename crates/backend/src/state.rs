@@ -66,6 +66,8 @@ pub enum UpdateCheckStatus {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UpdateCheck {
     pub status: UpdateCheckStatus,
+    /// Increases at admission, even when consecutive checks have the same wall time.
+    pub generation: u64,
     /// Installed, launcher-managed apps with a valid response in this check.
     pub checked: HashSet<AppId>,
     /// The most recent successful check in this process.
@@ -186,6 +188,7 @@ pub(crate) struct Inputs<'a> {
     pub checked_manifests: &'a HashSet<AppId>,
     pub last_success: Option<Timestamp>,
     pub check_succeeded: bool,
+    pub check_generation: u64,
     pub icons: &'a HashMap<Url, PathBuf>,
     /// Whether the releases are being asked for what they offer now.
     pub checking: bool,
@@ -201,6 +204,7 @@ pub(crate) fn build_state(i: &Inputs<'_>) -> LauncherState {
     };
     let mut update_check = UpdateCheck {
         status,
+        generation: i.check_generation,
         last_success: i.last_success,
         ..UpdateCheck::default()
     };

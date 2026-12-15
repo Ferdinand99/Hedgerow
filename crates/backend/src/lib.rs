@@ -154,6 +154,8 @@ pub struct InstallSelection {
 pub enum Event {
     /// The whole state, whenever something in it changed.
     State(LauncherState),
+    /// A manual refresh started or joined the check in the preceding state.
+    RefreshHandled,
     /// The app that holds the shared installation slot, if any.
     InstallSlot(Option<AppId>),
     InstallSelected {

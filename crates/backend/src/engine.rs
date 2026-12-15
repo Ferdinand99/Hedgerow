@@ -72,6 +72,7 @@ pub(crate) struct Shared {
     check_succeeded: bool,
     pub icons: HashMap<Url, PathBuf>,
     pub refreshing: bool,
+    check_generation: u64,
     /// False once the check of the folders at the start failed: nothing is installed or written
     /// to the cache until the program is started again.
     pub storage_ok: bool,
@@ -359,6 +360,7 @@ impl Ctx {
                 check_succeeded: false,
                 icons: HashMap::new(),
                 refreshing: false,
+                check_generation: 0,
                 storage_ok: true,
                 swept: false,
             }),
@@ -422,6 +424,7 @@ impl Ctx {
             check_succeeded,
             icons: &shared.icons,
             checking: shared.refreshing,
+            check_generation: shared.check_generation,
         })
     }
 
@@ -812,22 +815,38 @@ impl Ctx {
         self.send(Event::Failed { id: None, err });
     }
 
-    /// Fetches the catalog and what follows from it. Does nothing when a refresh is running.
-    pub(crate) async fn refresh(self: &Arc<Self>) {
-        {
+    /// Admit a new check, or attach a manual request to the active one. Publish admission
+    /// while holding the state lock, in order with artwork and terminal snapshots.
+    fn request_refresh(self: &Arc<Self>, manual: bool) {
+        let started = {
             let mut shared = self.lock_shared();
-            if shared.refreshing {
-                return;
+            let started = !shared.refreshing;
+            if started {
+                shared.refreshing = true;
+                shared.check_generation += 1;
+                shared.checked_manifests.clear();
             }
-            shared.refreshing = true;
-            shared.checked_manifests.clear();
+            if started || manual {
+                let state = self.state(&shared, self.now(), shared.check_succeeded);
+                self.send(Event::State(state));
+            }
+            if manual {
+                self.send(Event::RefreshHandled);
+            }
+            started
+        };
+        if started {
+            let ctx = self.clone();
+            tokio::spawn(async move { ctx.refresh().await });
         }
+    }
+
+    async fn refresh(self: &Arc<Self>) {
         let mut flag = RefreshGuard {
             ctx: self,
             finished: false,
         };
         self.stop_queue_for_expired_catalog();
-        self.emit_state();
         self.refresh_steps().await;
         flag.finished = true;
         // Artwork is separate from the update check and does not delay its result.
@@ -1042,9 +1061,7 @@ impl Ctx {
     fn dispatch(self: &Arc<Self>, command: Command) {
         let ctx = self.clone();
         match command {
-            Command::Refresh => {
-                tokio::spawn(async move { ctx.refresh().await });
-            }
+            Command::Refresh => ctx.request_refresh(true),
             Command::SetCatalogInterval(_) => {
                 unreachable!("cadence is handled by the backend loop")
             }
@@ -1254,10 +1271,7 @@ pub(crate) async fn run(deps: AppDeps, commands: Receiver<Command>, events: Send
     let mut freshness_ticker = tokio::time::interval(CHECK_FRESHNESS_EVERY);
     freshness_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_freshness = None;
-    {
-        let ctx = ctx.clone();
-        tokio::spawn(async move { ctx.refresh().await });
-    }
+    ctx.request_refresh(false);
     {
         let ctx = ctx.clone();
         tokio::spawn(async move { ctx.image_worker(requests).await });
@@ -1278,8 +1292,7 @@ pub(crate) async fn run(deps: AppDeps, commands: Receiver<Command>, events: Send
                 Err(_) => break,
             },
             _ = catalog_schedule.tick() => {
-                let ctx = ctx.clone();
-                tokio::spawn(async move { ctx.refresh().await });
+                ctx.request_refresh(false);
             }
             _ = freshness_ticker.tick() => {
                 ctx.stop_queue_for_expired_catalog();

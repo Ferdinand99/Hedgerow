@@ -321,9 +321,10 @@ impl RootView {
             }
             _ => {}
         }
-        self.model.update(cx, |model, cx| model.sent(&command, cx));
         // The channel has no limit; it only fails when the backend is gone.
-        let _ = self.commands.try_send(command);
+        if self.commands.try_send(command.clone()).is_ok() {
+            self.model.update(cx, |model, cx| model.sent(&command, cx));
+        }
     }
 
     fn current_primary(&self, id: &AppId, cx: &gpui::App) -> Option<ButtonModel> {
@@ -497,7 +498,6 @@ impl RootView {
                 self.model.update(cx, |model, cx| {
                     model.locale = self.locale;
                     model.startup_error = None;
-                    model.refreshing = true;
                     cx.notify();
                 });
                 LauncherModel::pump(&self.model, handle.events, cx);

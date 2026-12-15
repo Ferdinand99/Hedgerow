@@ -132,6 +132,7 @@ pub fn state(apps: Vec<AppCard>, news: Vec<NewsItem>) -> LauncherState {
     LauncherState {
         catalog: Some(catalog_info(Freshness::Fresh, CatalogSource::Network)),
         update_check: hedgerow_backend::UpdateCheck {
+            generation: 1,
             status: hedgerow_backend::UpdateCheckStatus::Complete,
             checked: apps
                 .iter()

@@ -162,7 +162,7 @@ impl Adapter {
 struct Attempt {
     ticket: Ticket,
     delivery: Arc<Delivery>,
-    checked_at: Timestamp,
+    check: CheckId,
 }
 
 struct Notifications {
@@ -170,9 +170,12 @@ struct Notifications {
     announced: BTreeSet<String>,
     enabled: bool,
     attempts: BTreeMap<String, Attempt>,
-    checked_at: Option<Timestamp>,
+    check: Option<CheckId>,
     attempted: BTreeSet<String>,
+    failed_to_post: BTreeSet<String>,
     adapter: Adapter,
+    #[cfg(all(test, not(any(windows, target_os = "macos"))))]
+    post_test: tests::PostTest,
 }
 
 impl Global for Notifications {}
@@ -204,9 +207,12 @@ fn setup_adapter(directory: &Path, enabled: bool, adapter: Adapter, cx: &mut App
                 announced,
                 enabled: false,
                 attempts: BTreeMap::new(),
-                checked_at: None,
+                check: None,
                 attempted: BTreeSet::new(),
+                failed_to_post: BTreeSet::new(),
                 adapter,
+                #[cfg(all(test, not(any(windows, target_os = "macos"))))]
+                post_test: tests::PostTest::default(),
             });
             cx.on_app_quit(shutdown).detach();
         }
@@ -263,8 +269,14 @@ fn activate(key: &str, id: Option<u128>, cx: &mut App) {
     }
 }
 
-struct ConfirmedOffers {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CheckId {
+    generation: u64,
     checked_at: Timestamp,
+}
+
+struct ConfirmedOffers {
+    id: CheckId,
     expires_at: Timestamp,
     offers: Vec<(String, String)>,
 }
@@ -303,7 +315,10 @@ fn confirmed_offers(model: &LauncherModel) -> Option<ConfirmedOffers> {
         })
         .collect();
     Some(ConfirmedOffers {
-        checked_at,
+        id: CheckId {
+            generation: state.update_check.generation,
+            checked_at,
+        },
         expires_at,
         offers,
     })
@@ -340,6 +355,19 @@ fn save_log(path: &Path, log: &BTreeSet<String>) -> io::Result<()> {
 }
 
 impl Notifications {
+    fn next_ticket_id(&mut self) -> io::Result<u128> {
+        #[cfg(all(test, not(any(windows, target_os = "macos"))))]
+        {
+            self.post_test.attempts += 1;
+            if self.post_test.fail_id {
+                return Err(io::Error::other("simulated notification ID failure"));
+            }
+        }
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes).map_err(|error| io::Error::other(error.to_string()))?;
+        Ok(u128::from_be_bytes(bytes))
+    }
+
     fn post(
         &mut self,
         key: String,
@@ -348,7 +376,7 @@ impl Notifications {
         check: &ConfirmedOffers,
         clock: fn() -> Timestamp,
     ) {
-        if self.announced.contains(&key) {
+        if self.announced.contains(&key) || self.failed_to_post.contains(&key) {
             return;
         }
         let previous = self.attempts.get(&key);
@@ -360,14 +388,17 @@ impl Notifications {
         if self.attempted.contains(&key) && !cancelled_before_submission {
             return;
         }
-        let mut bytes = [0; 16];
-        if let Err(error) = getrandom::fill(&mut bytes) {
-            eprintln!("hedgerow: could not identify notification: {error}");
-            return;
-        }
+        let id = match self.next_ticket_id() {
+            Ok(id) => id,
+            Err(error) => {
+                self.failed_to_post.insert(key);
+                eprintln!("hedgerow: could not identify notification: {error}");
+                return;
+            }
+        };
         let ticket = Ticket {
             key: key.clone(),
-            id: u128::from_be_bytes(bytes),
+            id,
         };
         let delivery = Arc::new(Delivery {
             state: AtomicU8::new(OPEN),
@@ -382,7 +413,7 @@ impl Notifications {
                 title: title.into(),
                 body,
                 #[cfg(any(target_os = "macos", all(test, not(windows))))]
-                checked_at: check.checked_at,
+                checked_at: check.id.checked_at,
                 delivery: Arc::clone(&delivery),
             }))
             .is_ok()
@@ -393,11 +424,13 @@ impl Notifications {
                 Attempt {
                     ticket,
                     delivery,
-                    checked_at: check.checked_at,
+                    check: check.id,
                 },
             ) {
                 self.adapter.dismiss(previous.ticket);
             }
+        } else {
+            self.failed_to_post.insert(key);
         }
     }
 
@@ -418,7 +451,7 @@ impl Notifications {
 
         let was_accepted = attempt.delivery.accepted();
         let cancelled_before_submission = attempt.delivery.cancelled_before_submission();
-        if cancelled_before_submission && self.checked_at == Some(attempt.checked_at) {
+        if cancelled_before_submission && self.check == Some(attempt.check) {
             // Admission may have been refused without any native submission for this check.
             self.attempted.remove(key);
         }
@@ -536,9 +569,10 @@ pub fn poll(window: WindowHandle<RootView>, cx: &mut App) {
         return;
     };
     let center = cx.global_mut::<Notifications>();
-    if center.checked_at != Some(check.checked_at) {
-        center.checked_at = Some(check.checked_at);
+    if center.check != Some(check.id) {
+        center.check = Some(check.id);
         center.attempted.clear();
+        center.failed_to_post.clear();
     }
     for (key, body) in std::mem::take(&mut check.offers) {
         center.post(key, title, body, &check, clock);
@@ -548,6 +582,12 @@ pub fn poll(window: WindowHandle<RootView>, cx: &mut App) {
 #[cfg(all(test, not(any(windows, target_os = "macos"))))]
 pub(crate) mod tests {
     use super::*;
+
+    #[derive(Default)]
+    pub(super) struct PostTest {
+        pub(super) attempts: usize,
+        pub(super) fail_id: bool,
+    }
 
     pub(crate) struct HeldPost(Post);
 
@@ -587,6 +627,25 @@ pub(crate) mod tests {
             assert!(post.delivery.eligible());
             assert!(post.checked_at < post.delivery.expires_at);
             self.post = Some(post);
+        }
+
+        pub(crate) fn disconnect(&self) {
+            self.requests.close();
+        }
+
+        pub(crate) fn reconnect(&mut self, cx: &mut App) {
+            let (adapter, requests, responses) = Adapter::channel();
+            cx.global_mut::<Notifications>().adapter = adapter;
+            self.requests = requests;
+            self.responses = responses;
+        }
+
+        pub(crate) fn fail_id(fail: bool, cx: &mut App) {
+            cx.global_mut::<Notifications>().post_test.fail_id = fail;
+        }
+
+        pub(crate) fn attempts(cx: &App) -> usize {
+            cx.global::<Notifications>().post_test.attempts
         }
 
         pub(crate) fn can_submit(&self) -> bool {

@@ -187,7 +187,7 @@ impl RootView {
             (
                 model.state.as_ref().map(|s| s.launcher_version.to_string()),
                 model.state.as_ref().and_then(|s| s.catalog.clone()),
-                (model.state.is_none() || model.refreshing) && model.startup_error.is_none(),
+                (model.state.is_none() || model.is_refreshing()) && model.startup_error.is_none(),
                 settings_status(&model.self_update, locale, cfg!(target_os = "macos")),
                 model.self_update.is_busy(),
             )
