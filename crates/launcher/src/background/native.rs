@@ -7,7 +7,7 @@ use hedgerow_ui_model::{t, tf, Locale};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tray_icon::{
     menu::{Menu, MenuEvent, MenuItem, Submenu},
-    Icon, TrayIcon, TrayIconBuilder,
+    Icon, TrayIcon, TrayIconBuilder, TrayIconEvent,
 };
 
 use super::MenuAction;
@@ -72,6 +72,8 @@ impl Tray {
         let info = reader.next_frame(&mut pixels).map_err(io_error)?;
         pixels.truncate(info.buffer_size());
         let icon = Icon::from_rgba(pixels, info.width, info.height).map_err(io_error)?;
+        // Only menu commands are used. Keep pointer events out of the unbounded tray queue.
+        TrayIconEvent::set_event_handler(Some(|_| {}));
         let icon = TrayIconBuilder::new()
             .with_icon(icon)
             .with_tooltip("Hedgerow")
@@ -159,6 +161,14 @@ impl Tray {
         self.menu_state = None;
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn reachable(&self) -> bool {
+        self.icon
+            .ns_status_item()
+            .is_some_and(|item| item.isVisible())
+    }
+
+    #[cfg(windows)]
     pub(super) fn reachable(&self) -> bool {
         // On Windows the constructor can succeed before Explorer registers the icon.
         // Modifying the tooltip requires an existing registration, even inside the overflow.
@@ -216,9 +226,12 @@ fn set_native_visible(handle: RawWindowHandle, visible: bool) -> bool {
         return false;
     };
     if visible {
+        if window.isMiniaturized() {
+            window.deminiaturize(None);
+        }
         window.makeKeyAndOrderFront(None);
     } else {
         window.orderOut(None);
     }
-    window.isVisible() == visible
+    window.isVisible() == visible && (!visible || !window.isMiniaturized())
 }
