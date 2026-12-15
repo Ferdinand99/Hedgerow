@@ -366,7 +366,7 @@ fn an_invalidated_offer_removes_the_update_badge_and_requires_a_new_selection(
     );
     invalidated.apps[1].view.latest = None;
     invalidated.update_check.checked.remove(&pp);
-    invalidated.update_check.status = UpdateCheckStatus::Incomplete;
+    invalidated.update_check.status = hedgerow_backend::UpdateCheckStatus::Incomplete;
     h.push(Event::State(invalidated));
     h.push(Event::AppOfferChanged(pp.clone()));
     h.draw();

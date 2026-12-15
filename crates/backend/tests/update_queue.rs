@@ -123,8 +123,8 @@ async fn queue_holds_exclusive_admission_through_a_timed_out_worker() {
     for command in [Command::Relaunch, Command::InstallSelfUpdate] {
         w.send(command);
         loop {
-            if let Event::SelfUpdate(state) = next_event(&w.handle).await {
-                assert_eq!(state, SelfUpdateState::Failed(OpErrorKind::Busy));
+            if let Event::SelfUpdateRejected { kind, .. } = next_event(&w.handle).await {
+                assert_eq!(kind, OpErrorKind::Busy);
                 break;
             }
         }

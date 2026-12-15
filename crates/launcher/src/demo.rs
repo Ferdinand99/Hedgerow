@@ -667,6 +667,11 @@ pub fn start(scenario: &str) -> BackendHandle {
             send_pictures(&dir, &event_tx, APPS);
             let pp = hedgerow_catalog::AppId::new("patient-partridge").expect("an id");
             let nn = hedgerow_catalog::AppId::new("nimble-newt").expect("an id");
+            let mut launcher_state = SelfUpdateState::Idle;
+            let self_events = |launcher_state: &mut SelfUpdateState, state: SelfUpdateState| {
+                *launcher_state = state.clone();
+                let _ = event_tx.try_send(Event::SelfUpdate(state));
+            };
             match scenario.as_str() {
                 "installing" => {
                     let selected = announce_demo_release(&current, &pp, &event_tx);
@@ -689,7 +694,7 @@ pub fn start(scenario: &str) -> BackendHandle {
                 }
                 other if other.starts_with("update") => {
                     for event in self_update_events(other) {
-                        let _ = event_tx.try_send(Event::SelfUpdate(event));
+                        self_events(&mut launcher_state, event);
                     }
                 }
                 _ => {}
@@ -712,6 +717,16 @@ pub fn start(scenario: &str) -> BackendHandle {
                     };
                     command
                 };
+                if queue.state.active
+                    && matches!(command, Command::InstallSelfUpdate | Command::Relaunch)
+                {
+                    let state = launcher_state.clone();
+                    let _ = event_tx.try_send(Event::SelfUpdateRejected {
+                        kind: OpErrorKind::Busy,
+                        state,
+                    });
+                    continue;
+                }
                 if queue.command(&command, &event_tx) {
                     continue;
                 }
@@ -728,26 +743,27 @@ pub fn start(scenario: &str) -> BackendHandle {
                         let _ = event_tx.try_send(Event::State(current.clone()));
                     }
                     Command::CheckSelfUpdate { .. } => {
-                        let _ = event_tx.try_send(Event::SelfUpdate(SelfUpdateState::Checking));
+                        self_events(&mut launcher_state, SelfUpdateState::Checking);
                         std::thread::sleep(Duration::from_millis(1200));
-                        let _ = event_tx.try_send(Event::SelfUpdate(SelfUpdateState::UpToDate));
+                        self_events(&mut launcher_state, SelfUpdateState::UpToDate);
                     }
                     Command::InstallSelfUpdate => {
                         for step in 1..=10u64 {
-                            let _ = event_tx.try_send(Event::SelfUpdate(
+                            self_events(
+                                &mut launcher_state,
                                 SelfUpdateState::Downloading {
                                     received: step * 3 * 1024 * 1024,
                                     total: Some(30 * 1024 * 1024),
                                 },
-                            ));
+                            );
                             std::thread::sleep(Duration::from_millis(300));
                         }
-                        let _ = event_tx.try_send(Event::SelfUpdate(SelfUpdateState::Installing));
+                        self_events(&mut launcher_state, SelfUpdateState::Installing);
                         std::thread::sleep(Duration::from_millis(800));
-                        let _ = event_tx.try_send(Event::SelfUpdate(SelfUpdateState::Ready));
+                        self_events(&mut launcher_state, SelfUpdateState::Ready);
                     }
                     Command::Relaunch => {
-                        let _ = event_tx.try_send(Event::SelfUpdate(SelfUpdateState::Relaunching));
+                        self_events(&mut launcher_state, SelfUpdateState::Relaunching);
                     }
                     _ => {}
                 }
@@ -852,12 +868,6 @@ impl DemoQueue {
                     }
                     self.publish(tx);
                 }
-                return true;
-            }
-            Command::InstallSelfUpdate | Command::Relaunch if self.state.active => {
-                let _ = tx.try_send(Event::SelfUpdate(SelfUpdateState::Failed(
-                    OpErrorKind::Busy,
-                )));
                 return true;
             }
             Command::Install(id)

@@ -492,12 +492,25 @@ impl Ctx {
     /// Sets the state and tells the window, also when it is the state that was told last: the
     /// answer to something that was asked for (the window may be showing a guess until it comes).
     pub(crate) fn announce(&self, new: SelfUpdateState) {
-        *self
+        let mut state = self
             .self_update
             .state
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = new.clone();
+            .unwrap_or_else(PoisonError::into_inner);
+        *state = new.clone();
         self.send(Event::SelfUpdate(new));
+    }
+
+    pub(crate) fn reject_self_change(&self) {
+        let state = self
+            .self_update
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.send(Event::SelfUpdateRejected {
+            kind: OpErrorKind::Busy,
+            state: state.clone(),
+        });
     }
 
     /// Tells the window where things stand now, whatever it was told before.

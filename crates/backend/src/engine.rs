@@ -31,7 +31,7 @@ use crate::errors::{OpError, OpErrorKind};
 use crate::fsutil::{clear_dir, ensure_private_dir};
 use crate::images::ImageCache;
 use crate::instance::InstanceLock;
-use crate::self_update::{SelfUpdate, SelfUpdateState, SelfWork};
+use crate::self_update::{SelfUpdate, SelfWork};
 use crate::state::{
     build_state, has_target, CatalogSource, Inputs, LauncherState, UpdateCheckStatus,
 };
@@ -946,7 +946,7 @@ impl Ctx {
                 || (!relaunch && busy.relaunch_started);
             if overlaps {
                 drop(busy);
-                self.announce(SelfUpdateState::Failed(OpErrorKind::Busy));
+                self.reject_self_change();
                 return;
             }
             if relaunch {

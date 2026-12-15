@@ -174,6 +174,7 @@ pub const LATEST_PATH: &str =
 pub const FILE_PATH: &str = "/dl/launcher";
 
 pub struct SelfWorld {
+    pub fake: Fake,
     pub server: crate::support::tls_server::TlsServer,
     pub routes: Routes,
     pub dir: tempfile::TempDir,
@@ -240,11 +241,12 @@ impl SelfWorld {
         std::fs::write(&exe, OLD).unwrap();
         let data = dir.path().join("data");
         let instance_lock = acquire_instance_lock(&data).unwrap();
+        let fake = Fake::default();
         let deps = AppDeps {
             net_catalog: net_for(&server, 0),
             net_releases: net_for(&server, 5),
             keys: keys(),
-            platform: Box::new(Fake::default()),
+            platform: Box::new(fake.clone()),
             data_dir: data,
             clock: Box::new(now),
             launcher_version: ver(options.launcher),
@@ -260,6 +262,7 @@ impl SelfWorld {
         };
         let handle = spawn_backend(deps);
         SelfWorld {
+            fake,
             server,
             routes,
             dir,

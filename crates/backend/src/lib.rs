@@ -155,6 +155,11 @@ pub enum Event {
     /// How the update of the launcher itself stands. Not about an app, so it never comes as
     /// `Failed`.
     SelfUpdate(SelfUpdateState),
+    /// A command was refused while the current self-update state remained in effect.
+    SelfUpdateRejected {
+        kind: OpErrorKind,
+        state: SelfUpdateState,
+    },
     AppOfferChanged(AppId),
     UpdateQueue(UpdateQueue),
     UpdateQueueRejected(OpErrorKind),

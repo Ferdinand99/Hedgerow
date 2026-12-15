@@ -406,6 +406,20 @@ impl LauncherModel {
                 self.restart_if_free();
             }
             Event::SelfUpdate(state) => self.set_self_update(state, cx),
+            Event::SelfUpdateRejected { kind, state } => {
+                self.restart_requested = false;
+                self.restart_when_ready = false;
+                self.restart_due = false;
+                self.set_self_update(state, cx);
+                self.push_toast(
+                    t(
+                        self.locale,
+                        hedgerow_ui_model::self_update::error_key(kind, cfg!(target_os = "macos")),
+                    )
+                    .into(),
+                    cx,
+                );
+            }
             Event::UpdateQueue(queue) => {
                 self.queue_requested = false;
                 if let Some(previous) = self.update_queue.running().cloned() {
