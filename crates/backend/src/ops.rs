@@ -250,6 +250,14 @@ impl Ctx {
             }
         }
 
+        // A catalog rejection during preflight must stop the queued app before it contacts
+        // the release server.
+        if approved.is_some() {
+            let (_, freshness) = self.app_entry_for_install(id, true)?;
+            if freshness != Freshness::Fresh {
+                return Err(outdated(freshness));
+            }
+        }
         // What the release offers now, not what it offered when the catalog was loaded.
         let latest_url = self.map_url(&app.latest_json_url);
         let bytes = self

@@ -174,6 +174,10 @@ pub(crate) struct Busy {
     pub installing: Option<AppId>,
     pub cancels: HashMap<AppId, watch::Sender<bool>>,
     pub queue: UpdateQueue,
+    /// A mandatory catalog failure survives transient errors until a fresh catalog is verified.
+    pub catalog_block: Option<OpErrorKind>,
+    /// The active sequence stays stopped even if the catalog is repaired before its worker ends.
+    pub queue_catalog_stop: Option<OpErrorKind>,
     self_installs: usize,
     relaunches: usize,
     pub relaunch_started: bool,
@@ -405,17 +409,17 @@ impl Ctx {
         id: &AppId,
         queued: bool,
     ) -> Result<(AppEntry, Freshness), OpError> {
-        let shared = self.lock_shared();
-        if queued {
-            if let Some(
-                kind @ (OpErrorKind::SignatureInvalid
-                | OpErrorKind::CatalogInvalid
-                | OpErrorKind::CatalogOutdated),
-            ) = shared.last_error
-            {
-                return Err(OpError::new(kind, "the last catalog check was rejected"));
-            }
+        let mut busy = queued.then(|| self.lock_busy());
+        if let Some(kind) = busy
+            .as_ref()
+            .and_then(|busy| busy.queue_catalog_stop.or(busy.catalog_block))
+        {
+            return Err(OpError::new(
+                kind,
+                "the catalog must be verified before updating apps",
+            ));
         }
+        let shared = self.lock_shared();
         let verified = shared.catalog.as_ref().ok_or_else(|| {
             OpError::new(OpErrorKind::CatalogOutdated, "there is no catalog to go by")
         })?;
@@ -431,7 +435,11 @@ impl Ctx {
                     format!("{id} is not in the catalog"),
                 )
             })?;
-        Ok((app, freshness(verified.catalog(), self.now())))
+        let fresh = freshness(verified.catalog(), self.now());
+        if let Some(busy) = busy.as_mut().filter(|_| fresh != Freshness::Fresh) {
+            self.block_catalog_updates(busy, OpErrorKind::CatalogOutdated);
+        }
+        Ok((app, fresh))
     }
 
     /// Takes the place of an operation on `id` (and, for an install, the one place for an
@@ -696,6 +704,34 @@ impl Ctx {
         self.lock_shared().installations.record_scan(scanned, found);
     }
 
+    fn stop_queue_for_expired_catalog(&self) {
+        let mut busy = self.lock_busy();
+        let shared = self.lock_shared();
+        if shared
+            .catalog
+            .as_ref()
+            .is_some_and(|catalog| freshness(catalog.catalog(), self.now()) != Freshness::Fresh)
+        {
+            self.block_catalog_updates(&mut busy, OpErrorKind::CatalogOutdated);
+        }
+    }
+
+    fn catalog_refresh_failed(&self, err: OpError) {
+        let mut busy = self.lock_busy();
+        self.lock_shared().last_error = Some(err.kind);
+        if matches!(
+            err.kind,
+            OpErrorKind::SignatureInvalid
+                | OpErrorKind::CatalogInvalid
+                | OpErrorKind::CatalogOutdated
+                | OpErrorKind::NotWritable
+                | OpErrorKind::DiskFull
+        ) {
+            self.block_catalog_updates(&mut busy, err.kind);
+        }
+        self.send(Event::Failed { id: None, err });
+    }
+
     /// Fetches the catalog and what follows from it. Does nothing when a refresh is running.
     pub(crate) async fn refresh(self: &Arc<Self>) {
         {
@@ -710,6 +746,7 @@ impl Ctx {
             ctx: self,
             finished: false,
         };
+        self.stop_queue_for_expired_catalog();
         self.emit_state();
         self.refresh_steps().await;
         flag.finished = true;
@@ -726,8 +763,7 @@ impl Ctx {
                 OpErrorKind::NotWritable,
                 "the folder of the program can not be used; start the program again",
             );
-            self.lock_shared().last_error = Some(err.kind);
-            self.send(Event::Failed { id: None, err });
+            self.catalog_refresh_failed(err);
             return;
         }
         let result = self
@@ -736,17 +772,20 @@ impl Ctx {
             .await;
         match result {
             Ok(verified) => {
+                let mut busy = self.lock_busy();
                 let mut shared = self.lock_shared();
+                if freshness(verified.catalog(), self.now()) == Freshness::Fresh {
+                    busy.catalog_block = None;
+                } else {
+                    self.block_catalog_updates(&mut busy, OpErrorKind::CatalogOutdated);
+                }
                 shared.set_catalog(verified);
                 shared.source = CatalogSource::Network;
                 shared.last_error = None;
             }
-            Err(e) => {
-                self.lock_shared().last_error = Some(e.kind);
-                self.send(Event::Failed { id: None, err: e });
-            }
+            Err(e) => self.catalog_refresh_failed(e),
         }
-        if self.lock_shared().catalog.is_none() {
+        if self.lock_busy().catalog_block.is_some() || self.lock_shared().catalog.is_none() {
             return;
         }
         self.after_catalog_known().await;
@@ -1036,6 +1075,7 @@ pub(crate) async fn run(deps: AppDeps, commands: Receiver<Command>, events: Send
                 tokio::spawn(async move { ctx.refresh().await });
             }
             _ = freshness_ticker.tick() => {
+                ctx.stop_queue_for_expired_catalog();
                 let shared = ctx.lock_shared();
                 let now = ctx.now();
                 let current = shared.catalog.as_ref().map(|catalog| freshness(catalog.catalog(), now));

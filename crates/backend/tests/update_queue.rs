@@ -357,6 +357,156 @@ async fn expiration_during_an_install_stops_the_next_app() {
     assert_eq!(w.download_hits(), 1);
 }
 
+const CATALOG: &str = "/hedgerow.tools/catalog/v1/catalog.json";
+const CATALOG_SIGNATURE: &str = "/hedgerow.tools/catalog/v1/catalog.json.sig";
+
+fn publish_catalog(routes: &Routes, seq: u64) {
+    let bytes = bytes_of(&catalog(seq));
+    let signature = sign_catalog(&bytes, primary()).into_bytes();
+    routes.set(CATALOG, Reply::Ok(bytes));
+    routes.set(CATALOG_SIGNATURE, Reply::Ok(signature));
+}
+
+fn requests_for(w: &World, path: &str) -> usize {
+    w.server
+        .requests()
+        .iter()
+        .filter(|req| req.path == path)
+        .count()
+}
+
+async fn refresh(w: &World) {
+    w.send(Command::Refresh);
+    wait_state(&w.handle, |s| {
+        s.update_check.status == UpdateCheckStatus::Checking
+    })
+    .await;
+    wait_state(&w.handle, |s| {
+        s.update_check.status != UpdateCheckStatus::Checking
+    })
+    .await;
+}
+
+async fn expect_queue_rejection(w: &World, expected: OpErrorKind) {
+    loop {
+        if let Event::UpdateQueueRejected(kind) = next_event(&w.handle).await {
+            assert_eq!(kind, expected);
+            return;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_catalog_rejection_survives_a_later_503_until_verified_and_retried() {
+    let w = World::start(options()).await;
+    checked(&w).await;
+    let (started, release, order) = hold_first(&w);
+    let manifest_hits = requests_for(&w, PARTRIDGE_LATEST);
+    w.send(updates());
+    wait_started(&started).await;
+    w.routes
+        .set(CATALOG_SIGNATURE, Reply::Ok(b"bad signature".to_vec()));
+    refresh(&w).await;
+    w.routes.set(CATALOG, Reply::Status(503));
+    refresh(&w).await;
+    release.send(()).unwrap();
+
+    let done = queue_event(&w, |q| !q.active).await;
+    assert_eq!(statuses(&done), [Status::Updated, Status::Stopped]);
+    w.send(Command::RetryUpdates);
+    expect_queue_rejection(&w, OpErrorKind::SignatureInvalid).await;
+    w.send(updates());
+    expect_queue_rejection(&w, OpErrorKind::SignatureInvalid).await;
+    assert_eq!(requests_for(&w, PARTRIDGE_LATEST), manifest_hits);
+    assert_eq!(requests_for(&w, "/dl/patient-partridge/setup.exe"), 0);
+    assert_eq!(&*order.lock().unwrap(), &[NEWT]);
+
+    publish_catalog(&w.routes, 1001);
+    refresh(&w).await;
+    assert_eq!(requests_for(&w, "/dl/patient-partridge/setup.exe"), 0);
+    w.send(Command::RetryUpdates);
+    let recovered = queue_event(&w, |q| !q.active).await;
+    assert_eq!(statuses(&recovered), [Status::Updated, Status::Updated]);
+    assert_eq!(&*order.lock().unwrap(), &[NEWT, PARTRIDGE]);
+}
+
+#[tokio::test]
+async fn repairing_the_catalog_does_not_resume_the_active_queue() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let w = World::start_with_routes(options(), |routes| {
+        routes.set(
+            "/dl/nimble-newt/setup.exe",
+            Reply::Held {
+                started: started.clone(),
+                release: release.clone(),
+                bytes: payload(),
+            },
+        );
+    })
+    .await;
+    checked(&w).await;
+    let manifest_hits = requests_for(&w, PARTRIDGE_LATEST);
+    w.send(updates());
+    wait_started(&started).await;
+    w.routes
+        .set(CATALOG_SIGNATURE, Reply::Ok(b"bad signature".to_vec()));
+    refresh(&w).await;
+    assert_eq!(requests_for(&w, PARTRIDGE_LATEST), manifest_hits);
+
+    publish_catalog(&w.routes, 1001);
+    refresh(&w).await;
+    let recovered_check_hits = requests_for(&w, PARTRIDGE_LATEST);
+    release.notify_one();
+    let done = queue_event(&w, |q| !q.active).await;
+    assert_eq!(
+        statuses(&done),
+        [
+            Status::Failed(OpErrorKind::SignatureInvalid),
+            Status::Stopped
+        ]
+    );
+    assert_eq!(requests_for(&w, PARTRIDGE_LATEST), recovered_check_hits);
+    assert_eq!(requests_for(&w, "/dl/patient-partridge/setup.exe"), 0);
+    assert!(w.fake.installed_versions().is_empty());
+
+    w.send(Command::RetryUpdates);
+    wait_started(&started).await;
+    release.notify_one();
+    let retried = queue_event(&w, |q| !q.active).await;
+    assert_eq!(statuses(&retried), [Status::Updated, Status::Updated]);
+}
+
+#[tokio::test]
+async fn a_catalog_write_failure_stops_waiting_apps() {
+    let w = World::start(options()).await;
+    checked(&w).await;
+    let (started, release, order) = hold_first(&w);
+    let manifest_hits = requests_for(&w, PARTRIDGE_LATEST);
+    w.send(updates());
+    wait_started(&started).await;
+    let seen = w.data().join("seen.json");
+    std::fs::remove_file(&seen).unwrap();
+    std::fs::create_dir(&seen).unwrap();
+    publish_catalog(&w.routes, 1001);
+    refresh(&w).await;
+    release.send(()).unwrap();
+
+    let done = queue_event(&w, |q| !q.active).await;
+    assert_eq!(statuses(&done), [Status::Updated, Status::Stopped]);
+    w.send(Command::RetryUpdates);
+    expect_queue_rejection(&w, OpErrorKind::NotWritable).await;
+    assert_eq!(requests_for(&w, PARTRIDGE_LATEST), manifest_hits);
+    assert_eq!(requests_for(&w, "/dl/patient-partridge/setup.exe"), 0);
+    assert_eq!(&*order.lock().unwrap(), &[NEWT]);
+
+    std::fs::remove_dir(seen).unwrap();
+    refresh(&w).await;
+    w.send(Command::RetryUpdates);
+    let retried = queue_event(&w, |q| !q.active).await;
+    assert_eq!(statuses(&retried), [Status::Updated, Status::Updated]);
+}
+
 #[tokio::test]
 async fn signature_catalog_and_space_failures_stop_before_the_next_app() {
     for kind in [

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use hedgerow_catalog::AppId;
 use semver::Version;
 
-use crate::engine::Ctx;
+use crate::engine::{Busy, Ctx};
 use crate::errors::{OpError, OpErrorKind};
 use crate::ops::InstallOutcome;
 use crate::Event;
@@ -88,6 +88,16 @@ fn stops_queue(error: OpErrorKind) -> bool {
 }
 
 impl Ctx {
+    pub(crate) fn block_catalog_updates(&self, busy: &mut Busy, kind: OpErrorKind) {
+        busy.catalog_block.get_or_insert(kind);
+        if busy.queue.active && busy.queue_catalog_stop.is_none() {
+            busy.queue_catalog_stop = Some(kind);
+            busy.queue.stopping = true;
+            busy.queue.stop_waiting();
+            self.send(Event::UpdateQueue(busy.queue.clone()));
+        }
+    }
+
     /// Reserve the whole sequence on the command loop, before starting any asynchronous work.
     pub(crate) fn start_updates(self: &Arc<Self>, updates: Option<Vec<AppUpdate>>) {
         {
@@ -96,6 +106,11 @@ impl Ctx {
                 self.send(Event::UpdateQueueRejected(OpErrorKind::Busy));
                 return;
             }
+            if let Some(kind) = busy.catalog_block {
+                self.send(Event::UpdateQueueRejected(kind));
+                return;
+            }
+            busy.queue_catalog_stop = None;
             let queue = &mut busy.queue;
             if let Some(updates) = updates {
                 let mut seen = HashSet::new();
