@@ -80,7 +80,7 @@ pub struct LauncherModel {
     pub progress: HashMap<AppId, OpEvent>,
     installing_slot: Option<AppId>,
     install_releases: HashMap<AppId, InstallSelection>,
-    requested_updates: HashSet<AppId>,
+    requested_updates: HashMap<AppId, Option<String>>,
     /// Apps that are being removed.
     pub uninstalling: HashSet<AppId>,
     pub update_queue: UpdateQueue,
@@ -131,7 +131,7 @@ impl LauncherModel {
             progress: HashMap::new(),
             installing_slot: None,
             install_releases: HashMap::new(),
-            requested_updates: HashSet::new(),
+            requested_updates: HashMap::new(),
             uninstalling: HashSet::new(),
             update_queue: UpdateQueue::default(),
             queue_requested: false,
@@ -239,7 +239,8 @@ impl LauncherModel {
         self.install_release(id)
             .is_some_and(|release| release.installed.is_some())
             || (self.progress.contains_key(id)
-                && (self.requested_updates.contains(id) || self.update_queue.running() == Some(id)))
+                && (self.requested_updates.contains_key(id)
+                    || self.update_queue.running() == Some(id)))
     }
 
     pub fn queue_busy(&self) -> bool {
@@ -304,7 +305,8 @@ impl LauncherModel {
         match command {
             Command::Install(id) | Command::Update(hedgerow_backend::AppUpdate { id, .. }) => {
                 if matches!(command, Command::Update(_)) {
-                    self.requested_updates.insert(id.clone());
+                    let installed = self.installed_version(id);
+                    self.requested_updates.insert(id.clone(), installed);
                 }
                 self.last_command.insert(id.clone(), command.clone());
                 // Shown at once, before the first word from the backend.
@@ -399,10 +401,17 @@ impl LauncherModel {
                 self.progress.insert(id, ev);
             }
             Event::Done { id } => {
+                let outcome = if self.progress.get(&id) == Some(&OpEvent::Installing) {
+                    crate::history::Outcome::Updated
+                } else {
+                    crate::history::Outcome::Current
+                };
+                self.record_individual_result(&id, outcome, cx);
                 self.finish(&id);
                 self.restart_if_free();
             }
             Event::AppOfferChanged(id) => {
+                self.record_individual_result(&id, crate::history::Outcome::Changed, cx);
                 self.finish(&id);
                 self.push_toast(t(self.locale, "queue.offer_changed").into(), cx);
                 self.restart_if_free();
@@ -423,6 +432,7 @@ impl LauncherModel {
                 );
             }
             Event::UpdateQueue(queue) => {
+                self.record_queue_results(&queue, cx);
                 self.queue_requested = false;
                 if let Some(previous) = self.update_queue.running().cloned() {
                     if queue.running() != Some(&previous) {
@@ -537,6 +547,81 @@ impl LauncherModel {
         cx.notify();
     }
 
+    fn installed_version(&self, id: &AppId) -> Option<String> {
+        match &self.card(id)?.view.status {
+            hedgerow_core::AppStatus::Installed { version, .. } => {
+                version.as_ref().map(ToString::to_string)
+            }
+            hedgerow_core::AppStatus::UpdateAvailable { installed, .. } => {
+                Some(installed.to_string())
+            }
+            _ => None,
+        }
+    }
+
+    fn record_individual_result(&self, id: &AppId, outcome: crate::history::Outcome, cx: &mut App) {
+        let Some(Command::Update(update)) = self.last_command.get(id) else {
+            return;
+        };
+        self.record_result(update, outcome, cx);
+    }
+
+    fn record_queue_results(&self, queue: &UpdateQueue, cx: &mut App) {
+        use crate::history::Outcome;
+        use hedgerow_backend::QueueItemStatus as Status;
+        for row in &queue.items {
+            let previous = self
+                .update_queue
+                .items
+                .iter()
+                .find(|item| item.update == row.update);
+            let result = match (previous.map(|row| row.status), row.status) {
+                (Some(Status::Running), Status::Updated) => Outcome::Updated,
+                (Some(Status::Running), Status::AlreadyCurrent) => Outcome::Current,
+                (Some(Status::Running), Status::OfferChanged) => Outcome::Changed,
+                (Some(Status::Running), Status::Failed(_)) => Outcome::Failed,
+                (Some(Status::Waiting), Status::Stopped) => Outcome::Stopped,
+                _ => continue,
+            };
+            self.record_result(&row.update, result, cx);
+        }
+    }
+
+    fn record_result(
+        &self,
+        update: &hedgerow_backend::AppUpdate,
+        outcome: crate::history::Outcome,
+        cx: &mut App,
+    ) {
+        let id = &update.id;
+        let release = self.install_releases.get(id);
+        let from = release
+            .and_then(|release| release.installed.as_ref())
+            .map(ToString::to_string)
+            .or_else(|| self.requested_updates.get(id).cloned().flatten())
+            .or_else(|| {
+                (outcome != crate::history::Outcome::Updated)
+                    .then(|| self.installed_version(id))
+                    .flatten()
+            });
+        let to = if outcome == crate::history::Outcome::Current {
+            self.installed_version(id)
+                .unwrap_or_else(|| update.version.to_string())
+        } else {
+            update.version.to_string()
+        };
+        crate::history::record(
+            crate::history::Entry {
+                app: id.clone(),
+                from,
+                to,
+                outcome,
+                at: (self.clock)().to_string(),
+            },
+            cx,
+        );
+    }
+
     fn finish(&mut self, id: &AppId) {
         self.install_releases.remove(id);
         self.requested_updates.remove(id);
@@ -556,6 +641,12 @@ impl LauncherModel {
             return;
         }
         if let Some(id) = &id {
+            let outcome = if err.kind == OpErrorKind::Cancelled {
+                crate::history::Outcome::Stopped
+            } else {
+                crate::history::Outcome::Failed
+            };
+            self.record_individual_result(id, outcome, cx);
             self.install_releases.remove(id);
             self.requested_updates.remove(id);
             self.progress.remove(id);

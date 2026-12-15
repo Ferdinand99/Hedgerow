@@ -285,6 +285,44 @@ impl RootView {
                     ))
                 },
             )
+            .when_some(crate::history::entries(cx), |page, history| {
+                let model = self.model.read(cx);
+                let mut rows = history
+                    .iter()
+                    .map(|entry| {
+                        let name = model
+                            .card(&entry.app)
+                            .map_or(entry.app.as_str(), |card| card.entry.name.as_str());
+                        let from = entry.from.as_deref().unwrap_or(t(locale, "detail.unknown"));
+                        let time = entry.at.parse::<jiff::Timestamp>().map_or_else(
+                            |_| entry.at.clone(),
+                            |at| {
+                                jiff::ZonedDateTime::new(at, jiff::tz::TimeZone::system())
+                                    .strftime(match locale {
+                                        hedgerow_ui_model::Locale::En => "%Y-%m-%d %H:%M",
+                                        hedgerow_ui_model::Locale::Nb => "%d.%m.%Y %H.%M",
+                                    })
+                                    .to_string()
+                            },
+                        );
+                        row_labelled(
+                            t(locale, entry.outcome.label()),
+                            format!("{name} · {from} → {} · {time}", entry.to),
+                            false,
+                            &th,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                if rows.is_empty() {
+                    rows.push(
+                        div()
+                            .py(px(12.0))
+                            .text_color(th.text_secondary)
+                            .child(t(locale, "history.empty")),
+                    );
+                }
+                page.child(section(t(locale, "history.title"), rows))
+            })
             .child(section(t(locale, "settings.catalog"), catalog_rows))
             .when_some(
                 crate::background::status(cx),

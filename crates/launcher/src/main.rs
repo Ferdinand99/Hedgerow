@@ -11,6 +11,7 @@ mod assets;
 mod background;
 #[cfg(feature = "demo")]
 mod demo;
+mod history;
 mod model;
 mod motion;
 mod notifications;
@@ -85,6 +86,7 @@ fn main() {
                 let _ = backend
                     .commands
                     .try_send(Command::SetCatalogInterval(preferences.interval));
+                history::setup(&directory, cx);
                 notifications::setup(&directory, preferences.notifications, cx);
                 background::setup(directory, locale, cx);
             }
