@@ -248,30 +248,23 @@ pub fn set_preferred(enabled: bool, cx: &mut App) -> io::Result<()> {
     Ok(())
 }
 
-/// Intercept only the titlebar close. Explicit quit and the existing self-update restart
-/// still stop the process.
+/// A reachable status menu can hide a busy window. Closing it would end the process.
 pub fn should_close(window: &mut Window, cx: &mut App) -> bool {
-    let Some(background) = cx.try_global::<Background>() else {
-        return true;
-    };
-    if !can_hide(
-        background.preferred,
-        background
-            .tray
-            .as_ref()
-            .is_some_and(native::Tray::reachable),
-    ) {
-        return true;
+    if !status_menu_ready(cx) {
+        return window
+            .root::<RootView>()
+            .flatten()
+            .is_none_or(|root| root.read(cx).can_quit(cx));
     }
     let handle = window.window_handle().downcast::<RootView>();
     cx.defer(move |cx| {
         if let Some(handle) = handle {
-            let _ = handle.update(cx, |_, window, cx| {
-                if native::set_visible(window, false) {
+            let _ = handle.update(cx, |root, window, cx| {
+                if status_menu_ready(cx) && native::set_visible(window, false) {
                     let background = cx.global_mut::<Background>();
                     background.hidden = true;
                     background.probe_at = Instant::now() + PROBE_INTERVAL;
-                } else {
+                } else if root.can_quit(cx) {
                     window.remove_window();
                 }
             });
@@ -297,26 +290,21 @@ fn show_page(page: Option<Page>, cx: &mut App) {
     }
 }
 
-pub fn quit(cx: &mut App) {
-    let ready = cx.try_global::<Background>().and_then(|background| {
-        let handle = background.window?;
-        background.tray.as_ref()?;
-        handle.read(cx).ok().map(|root| {
-            let model = root.model.read(cx);
-            may_quit(
-                model.apps_busy(),
-                model.self_update.is_busy(),
-                model.restart_requested,
-            )
-        })
+pub fn bind_quit(cx: &mut App) {
+    cx.on_action(|_: &crate::actions::Quit, cx| {
+        // A focused window is temporarily out of App's window list during action dispatch.
+        cx.defer(|cx| {
+            let launcher = cx
+                .windows()
+                .into_iter()
+                .find_map(|window| window.downcast::<RootView>());
+            if let Some(handle) = launcher {
+                let _ = handle.update(cx, |root, _, cx| root.request_quit(cx));
+            } else {
+                cx.quit();
+            }
+        });
     });
-    if ready != Some(false) {
-        cx.quit();
-    }
-}
-
-fn may_quit(apps_busy: bool, self_busy: bool, restarting: bool) -> bool {
-    !apps_busy && !self_busy && !restarting
 }
 
 fn show(handle: WindowHandle<RootView>, page: Option<Page>, cx: &mut App) {
@@ -372,11 +360,7 @@ fn tick(cx: &mut App) -> bool {
     let updates = model.app_updates();
     let count = updates.actionable_apps(&model.busy_for_updates()).count();
     let can_check = model.startup_error.is_none() && updates.status != UpdatesStatus::Checking;
-    let can_quit = may_quit(
-        model.apps_busy(),
-        model.self_update.is_busy(),
-        model.restart_requested,
-    );
+    let can_quit = root.can_quit(cx);
     let favorites = crate::favorites::links(model, cx);
     let background = cx.global_mut::<Background>();
     if probe {
@@ -406,7 +390,7 @@ fn tick(cx: &mut App) -> bool {
             let _ = handle.update(cx, |root, _, cx| root.open_favorite(&id, cx));
         }
         Some(MenuAction::Quit) if can_quit => {
-            cx.quit();
+            let _ = handle.update(cx, |root, _, cx| root.request_quit(cx));
             return false;
         }
         _ => {}
@@ -425,14 +409,6 @@ mod tests {
         assert!(!can_hide(false, true));
         assert!(!can_hide(true, false));
         assert!(!can_hide(false, false));
-    }
-
-    #[test]
-    fn quitting_from_the_tray_waits_for_active_work_and_restart() {
-        assert!(may_quit(false, false, false));
-        assert!(!may_quit(true, false, false));
-        assert!(!may_quit(false, true, false));
-        assert!(!may_quit(false, false, true));
     }
 
     #[test]

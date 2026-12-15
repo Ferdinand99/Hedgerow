@@ -238,7 +238,7 @@ fn start(locale: Locale, backend: BackendHandle, startup_error: Option<OpError>,
         }
     })
     .detach();
-    cx.on_action(|_: &actions::Quit, cx| background::quit(cx));
+    background::bind_quit(cx);
     cx.on_action(|_: &actions::Hide, cx| cx.hide());
     cx.on_action(|_: &actions::HideOthers, cx| cx.hide_other_apps());
     // The menu bar of a Mac has the check for updates; Windows has the settings page only.

@@ -781,6 +781,84 @@ fn removing_the_focused_menu_action_returns_focus_without_activating_another(
     assert!(h.root(|view, _| matches!(view.page, Page::Updates)));
 }
 
+#[gpui::test]
+fn focused_quit_and_window_close_wait_for_active_installation_and_queue(cx: &mut TestAppContext) {
+    cx.update(crate::background::bind_quit);
+    let mut h = Harness::new(cx, Locale::En);
+    let app = show_overview_transfer(&mut h, None);
+    h.cx.update(|window, cx| {
+        window.on_window_should_close(cx, crate::background::should_close);
+        assert!(!crate::background::status_menu_ready(cx));
+        let focus = h.root.read(cx).focus.clone();
+        window.focus(&focus, cx);
+    });
+    h.draw();
+    h.cx.run_until_parked();
+    assert!(h
+        .cx
+        .update(|window, cx| h.root.read(cx).focus.is_focused(window)));
+
+    h.cx.dispatch_action(actions::Quit);
+    h.cx.run_until_parked();
+    assert!(!h.root(|view, _| view.quit_sent));
+    assert!(!h.cx.simulate_close());
+
+    h.push(Event::UpdateQueue(UpdateQueue {
+        active: true,
+        ..UpdateQueue::default()
+    }));
+    h.push(Event::InstallSlot(None));
+    h.push(Event::Done { id: app });
+    h.cx.dispatch_action(actions::Quit);
+    h.cx.run_until_parked();
+    assert!(!h.root(|view, _| view.quit_sent));
+    assert!(!h.cx.simulate_close());
+
+    // Application menu dispatch can also arrive with no active window.
+    h.cx.deactivate_window();
+    h.cx.update(|_, cx| {
+        cx.defer(|cx| {
+            assert!(cx.active_window().is_none());
+            cx.dispatch_action(&actions::Quit);
+        });
+    });
+    h.cx.run_until_parked();
+    assert!(!h.root(|view, _| view.quit_sent));
+
+    h.push(Event::UpdateQueue(UpdateQueue::default()));
+    assert!(h.cx.simulate_close());
+    h.cx.dispatch_action(actions::Quit);
+    h.cx.run_until_parked();
+    assert!(h.root(|view, _| view.quit_sent));
+    assert!(h.sent().is_empty());
+}
+
+#[gpui::test]
+fn user_quit_waits_for_the_launcher_update_but_relaunch_exits(cx: &mut TestAppContext) {
+    cx.update(crate::background::bind_quit);
+    let mut h = Harness::new(cx, Locale::En);
+    h.cx.update(|window, cx| window.on_window_should_close(cx, crate::background::should_close));
+    h.push(self_update(SelfUpdateState::Installing));
+    h.draw();
+    h.cx.dispatch_action(actions::Quit);
+    h.cx.run_until_parked();
+    assert!(!h.root(|view, _| view.quit_sent));
+    assert!(!h.cx.simulate_close());
+
+    h.root(|view, cx| {
+        view.model
+            .update(cx, |model, _| model.restart_requested = true)
+    });
+    h.push(self_update(SelfUpdateState::Ready));
+    h.cx.dispatch_action(actions::Quit);
+    h.cx.run_until_parked();
+    assert!(!h.root(|view, _| view.quit_sent));
+    assert!(!h.cx.simulate_close());
+
+    h.push(self_update(SelfUpdateState::Relaunching));
+    assert!(h.root(|view, _| view.quit_sent));
+}
+
 #[cfg(not(any(windows, target_os = "macos")))]
 #[gpui::test]
 fn background_close_and_reopen_keep_the_same_live_queue(cx: &mut TestAppContext) {
@@ -806,7 +884,7 @@ fn background_close_and_reopen_keep_the_same_live_queue(cx: &mut TestAppContext)
     let handle = h.cx.update(|window, cx| {
         let handle = window.window_handle().downcast::<RootView>().unwrap();
         crate::background::fake_status_menu(handle, directory.path().to_owned(), false, cx);
-        assert!(crate::background::should_close(window, cx));
+        assert!(!crate::background::should_close(window, cx));
         crate::background::fake_status_menu(handle, directory.path().to_owned(), true, cx);
         assert!(!crate::background::should_close(window, cx));
         handle

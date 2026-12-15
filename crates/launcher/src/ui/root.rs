@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use gpui::{
-    div, point, prelude::*, px, Context, Entity, FocusHandle, FontWeight, Pixels, Point,
+    div, point, prelude::*, px, App, Context, Entity, FocusHandle, FontWeight, Pixels, Point,
     ScrollHandle, Subscription, Window,
 };
 use hedgerow_backend::{AppUpdate, BackendHandle, Command, OpError};
@@ -19,7 +19,7 @@ use hedgerow_ui_model::{
 };
 
 use crate::actions::{
-    About, CheckForUpdates, CloseOverlay, FocusNext, FocusPrev, FocusSearch, Quit, RefreshCatalog,
+    About, CheckForUpdates, CloseOverlay, FocusNext, FocusPrev, FocusSearch, RefreshCatalog,
     ROOT_CONTEXT,
 };
 use crate::assets::FONT_FAMILY;
@@ -117,7 +117,7 @@ pub struct RootView {
     pub(crate) detail_menu_focus: FocusHandle,
     pub(crate) news_focus: FocusHandle,
     pub(crate) overlay: Option<Overlay>,
-    /// The program has been told to end, because the new version has been started.
+    /// The program has been told to end.
     pub(crate) quit_sent: bool,
     /// The release notes, which scroll (also with the keyboard).
     pub(crate) notes_scroll: ScrollHandle,
@@ -127,6 +127,24 @@ pub struct RootView {
 }
 
 impl RootView {
+    pub(crate) fn can_quit(&self, cx: &App) -> bool {
+        let model = self.model.read(cx);
+        !model.apps_busy() && !model.self_update.is_busy() && !model.restart_requested
+    }
+
+    pub(crate) fn request_quit(&mut self, cx: &App) {
+        if self.can_quit(cx) {
+            self.finish_quit(cx);
+        }
+    }
+
+    fn finish_quit(&mut self, cx: &App) {
+        if !self.quit_sent {
+            self.quit_sent = true;
+            cx.quit();
+        }
+    }
+
     pub fn new(
         locale: Locale,
         model: Entity<LauncherModel>,
@@ -148,9 +166,9 @@ impl RootView {
             if restart {
                 this.send(Command::Relaunch, cx);
             }
-            if quit && !this.quit_sent {
-                this.quit_sent = true;
-                cx.quit();
+            if quit {
+                // The updater has already started the replacement process.
+                this.finish_quit(cx);
             }
             if let Some(menu) = &this.menu {
                 if model.read(cx).card(&menu.id).is_none() {
@@ -575,7 +593,6 @@ impl Render for RootView {
             .on_action(
                 cx.listener(|this, _: &FocusPrev, window, cx| this.cycle_focus(false, window, cx)),
             )
-            .on_action(cx.listener(|_, _: &Quit, _, cx| cx.quit()))
             .relative()
             .size_full()
             .flex()
