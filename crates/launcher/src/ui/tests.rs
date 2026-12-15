@@ -923,7 +923,10 @@ fn background_close_and_reopen_keep_the_same_live_queue(cx: &mut TestAppContext)
     });
     h.cx.run_until_parked();
     h.cx.update(|_, cx| assert!(crate::background::is_hidden(cx)));
-    h.cx.update(|_, cx| cx.defer(crate::background::reopen));
+    h.cx.update(|_, cx| {
+        crate::background::lose_status_icon(cx);
+        cx.defer(crate::background::observe_background_after_probe);
+    });
     h.cx.run_until_parked();
     h.cx.update(|window, cx| {
         assert!(!crate::background::is_hidden(cx));
@@ -932,6 +935,10 @@ fn background_close_and_reopen_keep_the_same_live_queue(cx: &mut TestAppContext)
     h.model.read_with(h.cx, |model, _| {
         assert_eq!(model.update_queue, queue);
         assert_eq!(model.progress.get(&app), Some(&transfer));
+        assert!(model
+            .toasts
+            .iter()
+            .any(|toast| toast.text == hedgerow_ui_model::t(Locale::En, "background.unavailable")));
     });
     assert!(h.sent().is_empty());
 }
@@ -952,6 +959,9 @@ fn reopen_request_waits_for_visibility_and_activation_with_a_lost_icon(cx: &mut 
     h.cx.run_until_parked();
     h.cx.deactivate_window();
     std::fs::create_dir(&request).unwrap();
+    // The window is temporarily borrowed here. A poll must leave the request in place.
+    h.cx.update(|_, cx| crate::background::observe_background_after_probe(cx));
+    assert!(request.is_dir());
     h.cx.update(|_, cx| {
         crate::background::lose_status_icon(cx);
         crate::background::fail_next_visibility_change(cx);
@@ -2144,7 +2154,12 @@ fn a_restart_that_fails_keeps_the_banner(cx: &mut TestAppContext) {
     h.model.update(h.cx, |m, _| {
         m.startup_error = Some(OpError::new(OpErrorKind::PermissionDenied, "x"))
     });
-    h.root(|v, _| v.set_restart(|| Err(OpError::new(OpErrorKind::NotWritable, "still"))));
+    h.root(|v, _| {
+        v.set_restart(
+            || Err(OpError::new(OpErrorKind::NotWritable, "still")),
+            None,
+        )
+    });
     h.root(|v, cx| v.on_retry(cx));
     let banner = h.root(|v, cx| v.banner(cx)).unwrap();
     assert!(banner.text.starts_with("Hedgerow kunne ikke starte."));
@@ -2265,12 +2280,15 @@ fn a_restart_that_finds_another_hedgerow_says_so(cx: &mut TestAppContext) {
         m.startup_error = Some(OpError::new(OpErrorKind::PermissionDenied, "x"))
     });
     h.root(|v, _| {
-        v.set_restart(|| {
-            Err(OpError::new(
-                OpErrorKind::Busy,
-                "another Hedgerow is running",
-            ))
-        })
+        v.set_restart(
+            || {
+                Err(OpError::new(
+                    OpErrorKind::Busy,
+                    "another Hedgerow is running",
+                ))
+            },
+            None,
+        )
     });
     h.root(|v, cx| v.on_retry(cx));
     let banner = h.root(|v, cx| v.banner(cx)).unwrap();
