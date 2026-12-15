@@ -65,7 +65,8 @@ pub(crate) struct Shared {
     /// What `latest.json` of each app said when it was last fetched.
     pub manifests: HashMap<AppId, Result<LatestManifest, ArtifactError>>,
     pub checked_manifests: HashSet<AppId>,
-    /// A refresh that was already fetching must not restore an offer found to have changed.
+    /// Offers an operation invalidated during the only refresh allowed to be in flight.
+    /// Its guard discards these when that refresh ends.
     superseded_offers: HashMap<AppId, Version>,
     pub last_success: Option<Timestamp>,
     /// A later app operation can change what is installed, but cannot complete a failed check.
@@ -305,6 +306,7 @@ impl Drop for RefreshGuard<'_> {
     fn drop(&mut self) {
         let mut shared = self.ctx.lock_shared();
         shared.refreshing = false;
+        shared.superseded_offers.clear();
         if !self.finished {
             shared.last_error.get_or_insert(OpErrorKind::Other);
         }
@@ -894,9 +896,6 @@ impl Ctx {
                 }) {
                     continue;
                 }
-                if manifest.is_ok() {
-                    shared.superseded_offers.remove(&id);
-                }
                 shared.checked_manifests.insert(id.clone());
                 shared.manifests.insert(id, manifest);
             }
@@ -905,9 +904,11 @@ impl Ctx {
 
     pub(crate) fn invalidate_offer(&self, update: &AppUpdate) {
         let mut shared = self.lock_shared();
-        shared
-            .superseded_offers
-            .insert(update.id.clone(), update.version.clone());
+        if shared.refreshing {
+            shared
+                .superseded_offers
+                .insert(update.id.clone(), update.version.clone());
+        }
         if matches!(shared.manifests.get(&update.id), Some(Ok(manifest)) if manifest.version == update.version)
         {
             shared.manifests.remove(&update.id);

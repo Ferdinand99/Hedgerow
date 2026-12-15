@@ -314,6 +314,70 @@ async fn a_single_update_will_not_install_a_version_the_user_did_not_approve() {
 }
 
 #[tokio::test]
+async fn a_late_refresh_reply_cannot_restore_an_offer_but_the_next_check_can() {
+    let w = World::start(options()).await;
+    checked(&w).await;
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    w.routes.set(
+        NEWT_LATEST,
+        Reply::Held {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+            bytes: newt_manifest(w.server.port, "1.2.3"),
+        },
+    );
+    w.send(Command::Refresh);
+    wait_started(&started).await;
+
+    // The refresh has the formerly approved answer in flight, while the operation is
+    // given an older manifest. Neither response should make the old button actionable.
+    w.routes.set(
+        NEWT_LATEST,
+        Reply::Ok(newt_manifest(w.server.port, "1.2.2")),
+    );
+    let approved = AppUpdate {
+        id: id(NEWT),
+        version: ver("1.2.3"),
+    };
+    w.send(Command::Update(approved.clone()));
+    let ended = collect_until(
+        &w.handle,
+        |ev| matches!(ev, Event::AppOfferChanged(app) if *app == approved.id),
+    )
+    .await;
+    assert!(matches!(ended.last(), Some(Event::AppOfferChanged(_))));
+    release.notify_one();
+    let late = wait_state(&w.handle, |s| {
+        s.update_check.status != UpdateCheckStatus::Checking
+    })
+    .await;
+    assert!(!late.apps[0].view.actions.update);
+    assert!(!late.update_check.checked.contains(&approved.id));
+    assert_eq!(w.download_hits(), 0);
+
+    // The same exact version is valid again in a new check. It takes a new selection
+    // to download it, even when more than one check sees it.
+    publish_release(&w.routes, w.server.port, NEWT, "1.2.3", app_key());
+    publish_catalog(&w.routes, 1001);
+    for _ in 0..2 {
+        let checked = refresh(&w).await;
+        assert!(checked.update_check.checked.contains(&approved.id));
+        assert!(checked.apps[0].view.actions.update);
+        assert_eq!(
+            checked.apps[0].view.latest.as_ref(),
+            Some(&approved.version)
+        );
+        assert_eq!(w.download_hits(), 0);
+        assert!(w.fake.installed_versions().is_empty());
+    }
+    w.send(Command::Update(approved));
+    let events = w.until_end(NEWT).await;
+    assert!(matches!(events.last(), Some(Event::Done { .. })));
+    assert_eq!(w.fake.installed_versions(), [ver("1.2.3")]);
+}
+
+#[tokio::test]
 async fn an_app_that_updates_itself_during_the_download_is_not_reinstalled() {
     let downloading = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
