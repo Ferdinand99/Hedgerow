@@ -21,9 +21,10 @@ impl RootView {
     ) -> Vec<AnyElement> {
         let menu_card = self.menu_card(cx);
         let sheet_open = self.model.read(cx).sheet.is_some();
-        // The release notes are a third stop of the keyboard (they scroll).
+        // Long notes and batch selections have a separate keyboard stop for scrolling.
         let sheet_stops = match self.model.read(cx).sheet {
             Some(Sheet::SelfUpdateNotes { .. }) if self.self_install_enabled(cx) => 3,
+            Some(Sheet::ConfirmInstalls { .. }) => 3,
             _ => 2,
         };
         // Whatever is on top has the keyboard: a sheet before a menu.
@@ -401,11 +402,33 @@ impl RootView {
                 )
             }
             Sheet::ConfirmInstalls { apps, size } => {
+                let model = self.model.read(cx);
                 let list = apps
                     .iter()
-                    .map(|app| format!("{} {}", self.model.read(cx).app_name(&app.id), app.version))
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                    .map(|app| div().child(format!("{} {}", model.app_name(&app.id), app.version)))
+                    .collect::<Vec<_>>();
+                let ring = th.brand;
+                body = Some(
+                    div()
+                        .id("sheet-batch-apps")
+                        .role(Role::Group)
+                        .aria_label(t(locale, "install_queue.review"))
+                        .when_some(handles.get(2), |panel, handle| panel.track_focus(handle))
+                        .on_key_down(cx.listener(|root, event, _, cx| root.on_notes_key(event, cx)))
+                        .track_scroll(&self.notes_scroll)
+                        .max_h(px(230.0))
+                        .overflow_y_scroll()
+                        .p(px(4.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(gpui::rgba(0x00000000))
+                        .focus_visible(move |style| style.border_color(ring))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .children(list)
+                        .into_any_element(),
+                );
                 let cancel = button(
                     "sheet-cancel",
                     t(locale, "common.cancel"),
@@ -429,11 +452,7 @@ impl RootView {
                 );
                 (
                     t(locale, "install_queue.review").into(),
-                    tf(
-                        locale,
-                        "install_queue.confirm_text",
-                        &[("apps", &list), ("size", &size)],
-                    ),
+                    tf(locale, "install_queue.confirm_text", &[("size", &size)]),
                     vec![
                         track(cancel, &safe).into_any_element(),
                         track(confirm, &other).into_any_element(),

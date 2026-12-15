@@ -357,7 +357,7 @@
   "install_queue.installed": "Installert",
   "install_queue.review": "Se over valgte apper",
   "install_queue.confirm": "Installer valgte apper",
-  "install_queue.confirm_text": "Installere disse versjonene etter tur? {apps}. Samlet nedlastingsstørrelse · {size}.",
+  "install_queue.confirm_text": "Installere disse versjonene etter tur? Samlet nedlastingsstørrelse · {size}.",
   "menu.reveal": "Vis installasjonsmappen",
   "menu.repair": "Reparer",
   "repair.unavailable": "Sikker reparasjon er ikke tilgjengelig for denne installasjonen. På macOS kreves en installasjon som Hedgerow styrer, med gjeldende signerte versjon.",

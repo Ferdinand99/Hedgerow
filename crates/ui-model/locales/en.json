@@ -357,7 +357,7 @@
   "install_queue.installed": "Installed",
   "install_queue.review": "Review selected apps",
   "install_queue.confirm": "Install selected apps",
-  "install_queue.confirm_text": "Install these versions in order? {apps}. Total download size · {size}.",
+  "install_queue.confirm_text": "Install these versions in order? Total download size · {size}.",
   "menu.reveal": "Show installation folder",
   "menu.repair": "Repair",
   "repair.unavailable": "A safe repair is unavailable for this installation. macOS repairs require a managed copy of the current signed release.",
