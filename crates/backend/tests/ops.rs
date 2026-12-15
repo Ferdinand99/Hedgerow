@@ -12,7 +12,7 @@ use hedgerow_backend::{
     UpdateCheckStatus,
 };
 use hedgerow_catalog::Freshness;
-use hedgerow_core::{AppStatus, Managed, UnavailableReason};
+use hedgerow_core::{AppStatus, InstallKind, Installation, Managed, Target, UnavailableReason};
 use hedgerow_platform::PlatformError;
 use support::tls_server::Reply;
 use support::*;
@@ -614,60 +614,24 @@ async fn assert_late_mutation(mutation: LateMutation) {
     );
 }
 
-#[tokio::test]
-async fn late_install_does_not_certify_a_replacement_bundle() {
-    assert_late_mutation_looks_up_replacement(true).await;
+const REPLACEMENT: &str = "net.example.replacement";
+const THIRD_TARGET: &str = "net.example.third";
+
+fn target_name(app: &hedgerow_catalog::AppEntry, target: Target) -> &str {
+    match target {
+        Target::WindowsX64 => &app.platforms.windows_x86_64.as_ref().unwrap().exe_name,
+        Target::MacUniversal => &app.platforms.darwin_universal.as_ref().unwrap().bundle_id,
+    }
 }
 
-#[tokio::test]
-async fn late_uninstall_does_not_clear_a_replacement_bundle() {
-    assert_late_mutation_looks_up_replacement(false).await;
-}
-
-async fn assert_late_mutation_looks_up_replacement(installing: bool) {
-    const NEW_BUNDLE: &str = "net.example.replacement";
-    let w = World::start(Options {
-        installed: Some(nsis_user("1.2.2")),
-        mutation_timeout: Some(Duration::from_millis(50)),
-        ..Options::default()
-    })
-    .await;
-    let first = wait_state(&w.handle, |s| {
-        s.update_check.status == UpdateCheckStatus::Complete
-    })
-    .await;
-    let replacement = (!installing).then(|| hedgerow_core::Installation {
-        location: "/apps/replacement".into(),
-        ..nsis_user("1.2.2")
-    });
-    *w.fake.0.detect_hook.lock().unwrap() = Some(Arc::new({
-        let replacement = replacement.clone();
-        move |app, original| {
-            let mac = app.platforms.darwin_universal.as_ref().unwrap();
-            if mac.bundle_id == NEW_BUNDLE {
-                Ok(replacement.clone())
-            } else {
-                Ok(original)
-            }
-        }
-    }));
-    let (started, release) = hold_mutation(&w);
-    w.send(if installing {
-        Command::Install(id(NN))
-    } else {
-        Command::Uninstall(id(NN))
-    });
-    tokio::time::timeout(Duration::from_secs(5), started.notified())
-        .await
-        .unwrap();
-    wait_state(&w.handle, |s| {
-        s.apps[0].view.status == AppStatus::DetectionFailed
-    })
-    .await;
-
-    let mut rotated = catalog(1001);
-    rotated["apps"][0]["platforms"]["darwin_universal"]["bundle_id"] = NEW_BUNDLE.into();
-    let bytes = bytes_of(&rotated);
+fn publish_target(w: &World, seq: u64, target: Target, name: &str) {
+    let mut catalog = catalog(seq);
+    let platform = &mut catalog["apps"][0]["platforms"];
+    match target {
+        Target::WindowsX64 => platform["windows_x86_64"]["exe_name"] = format!("{name}.exe").into(),
+        Target::MacUniversal => platform["darwin_universal"]["bundle_id"] = name.into(),
+    }
+    let bytes = bytes_of(&catalog);
     let signature = sign_catalog(&bytes, primary()).into_bytes();
     w.routes
         .set("/hedgerow.tools/catalog/v1/catalog.json", Reply::Ok(bytes));
@@ -675,63 +639,165 @@ async fn assert_late_mutation_looks_up_replacement(installing: bool) {
         "/hedgerow.tools/catalog/v1/catalog.json.sig",
         Reply::Ok(signature),
     );
+}
 
-    let manifest_requested = Arc::new(tokio::sync::Notify::new());
-    let manifest_release = Arc::new(tokio::sync::Notify::new());
-    if installing {
-        let signature = sign_app_file(&payload(), app_key(), &setup_name("1.2.3"), "1.2.3");
-        let manifest = serde_json::json!({
-            "version": "1.2.3",
-            "notes": "",
-            "pub_date": "2026-12-12T00:00:00Z",
-            "platforms": { "windows-x86_64": {
-                "signature": signature,
-                "url": format!("https://localhost:{}/dl/{NN}/setup.exe", w.server.port),
-            } },
-        });
-        w.routes.set(
-            NEWT_LATEST,
-            Reply::Held {
-                started: Arc::clone(&manifest_requested),
-                release: Arc::clone(&manifest_release),
-                bytes: bytes_of(&manifest),
+fn target_manifest(w: &World, target: Target) -> Vec<u8> {
+    let (key, file_name) = match target {
+        Target::WindowsX64 => ("windows-x86_64", setup_name("1.2.3")),
+        Target::MacUniversal => ("darwin-universal", "Nimble Newt.app.tar.gz".into()),
+    };
+    // The fake platform reads the signed fixture bytes. It does not unpack a macOS bundle.
+    let file = payload();
+    let signature = sign_app_file(&file, app_key(), &file_name, "1.2.3");
+    w.routes.set("/dl/nimble-newt/setup.exe", Reply::Ok(file));
+    let mut manifest = serde_json::json!({"version": "1.2.3", "platforms": {}});
+    manifest["platforms"][key] = serde_json::json!({
+        "signature": signature,
+        "url": format!("https://localhost:{}/dl/{NN}/setup.exe", w.server.port),
+    });
+    bytes_of(&manifest)
+}
+
+fn hold_manifest(
+    w: &World,
+    target: Target,
+) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    w.routes.set(
+        NEWT_LATEST,
+        Reply::Held {
+            started: started.clone(),
+            release: release.clone(),
+            bytes: target_manifest(w, target),
+        },
+    );
+    (started, release)
+}
+
+async fn wait_for_signal(started: &tokio::sync::Notify) {
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+}
+
+async fn target_world(target: Target) -> World {
+    let w = World::start(Options {
+        installed: Some(Installation {
+            kind: match target {
+                Target::WindowsX64 => InstallKind::NsisUser,
+                Target::MacUniversal => InstallKind::MacApp,
             },
-        );
-        w.send(Command::Refresh);
-        tokio::time::timeout(Duration::from_secs(5), manifest_requested.notified())
-            .await
-            .unwrap();
-    } else {
-        let refreshed = refresh_apps(&w).await;
-        assert_eq!(refreshed.catalog.as_ref().unwrap().seq, 1001);
-        assert_eq!(refreshed.update_check.status, UpdateCheckStatus::Incomplete);
-        assert_eq!(
-            refreshed.update_check.last_success,
-            first.update_check.last_success
-        );
+            ..nsis_user("1.2.2")
+        }),
+        target: Some(target),
+        mutation_timeout: Some(Duration::from_millis(50)),
+        ..Options::default()
+    })
+    .await;
+    wait_state(&w.handle, |s| {
+        s.catalog
+            .as_ref()
+            .is_some_and(|catalog| catalog.source == CatalogSource::Network)
+            && s.update_check.status != UpdateCheckStatus::Checking
+    })
+    .await;
+    if target == Target::MacUniversal {
+        w.routes
+            .set(NEWT_LATEST, Reply::Ok(target_manifest(&w, target)));
+        let state = refresh_apps(&w).await;
+        assert_eq!(state.update_check.status, UpdateCheckStatus::Complete);
     }
+    w
+}
 
-    release.send(()).unwrap();
-    let events = w.until_end(NN).await;
-    assert!(matches!(events.last(), Some(Event::Failed { err, .. })
-        if err.kind == OpErrorKind::CatalogInvalid));
-    let state = events
+async fn start_held_mutation(w: &World, installing: bool) -> mpsc::Sender<()> {
+    let (started, release) = hold_mutation(w);
+    w.send(if installing {
+        Command::Install(id(NN))
+    } else {
+        Command::Uninstall(id(NN))
+    });
+    wait_for_signal(&started).await;
+    wait_state(&w.handle, |s| {
+        s.apps[0].view.status == AppStatus::DetectionFailed
+    })
+    .await;
+    release
+}
+
+fn terminal_state(events: &[Event]) -> &LauncherState {
+    events
         .iter()
         .rev()
         .find_map(|event| match event {
             Event::State(state) => Some(state),
             _ => None,
         })
-        .expect("the replacement is detected before the terminal event");
+        .expect("state published before the terminal event")
+}
+
+#[tokio::test]
+async fn late_install_does_not_certify_a_replacement_target() {
+    assert_late_mutation_looks_up_replacement(Target::WindowsX64, true).await;
+    assert_late_mutation_looks_up_replacement(Target::MacUniversal, true).await;
+}
+
+#[tokio::test]
+async fn late_uninstall_does_not_clear_a_replacement_target() {
+    assert_late_mutation_looks_up_replacement(Target::WindowsX64, false).await;
+    assert_late_mutation_looks_up_replacement(Target::MacUniversal, false).await;
+}
+
+async fn assert_late_mutation_looks_up_replacement(target: Target, installing: bool) {
+    let w = target_world(target).await;
+    let replacement_name = match target {
+        Target::WindowsX64 => format!("{REPLACEMENT}.exe"),
+        Target::MacUniversal => REPLACEMENT.into(),
+    };
+    let replacement = (!installing).then(|| Installation {
+        location: "/apps/replacement".into(),
+        ..w.fake.current().unwrap()
+    });
+    *w.fake.0.detect_hook.lock().unwrap() = Some(Arc::new({
+        let replacement = replacement.clone();
+        move |app, original| {
+            if target_name(app, target) == replacement_name {
+                Ok(replacement.clone())
+            } else {
+                Ok(original)
+            }
+        }
+    }));
+    let release = start_held_mutation(&w, installing).await;
+    publish_target(&w, 1001, target, REPLACEMENT);
+    let delayed_manifest = if installing {
+        let (requested, release) = hold_manifest(&w, target);
+        w.send(Command::Refresh);
+        wait_for_signal(&requested).await;
+        Some(release)
+    } else {
+        let refreshed = refresh_apps(&w).await;
+        assert_eq!(refreshed.catalog.as_ref().unwrap().seq, 1001);
+        assert_eq!(refreshed.update_check.status, UpdateCheckStatus::Incomplete);
+        None
+    };
+
+    release.send(()).unwrap();
+    let events = w.until_end(NN).await;
+    assert!(
+        matches!(events.last(), Some(Event::Failed { err, .. }) if err.kind == OpErrorKind::CatalogInvalid)
+    );
+    let state = terminal_state(&events);
     assert_eq!(state.catalog.as_ref().unwrap().seq, 1001);
     assert_eq!(
         state.apps[0].install_location,
         replacement.map(|inst| inst.location)
     );
-    if installing {
+    if let Some(release) = delayed_manifest {
         assert_eq!(w.fake.current().unwrap().version, Some(ver("1.2.3")));
         assert_eq!(state.apps[0].view.status, AppStatus::NotInstalled);
-        manifest_release.notify_one();
+        release.notify_one();
         let finished = wait_state(&w.handle, |s| {
             s.update_check.status != UpdateCheckStatus::Checking
         })
@@ -743,6 +809,207 @@ async fn assert_late_mutation_looks_up_replacement(installing: bool) {
         assert!(w.fake.current().is_none());
         assert!(state.apps[0].view.actions.update);
     }
+}
+
+#[tokio::test]
+async fn changes_to_the_other_platform_do_not_invalidate_a_late_app_operation() {
+    for (target, other) in [
+        (Target::WindowsX64, Target::MacUniversal),
+        (Target::MacUniversal, Target::WindowsX64),
+    ] {
+        for installing in [true, false] {
+            let w = target_world(target).await;
+            let release = start_held_mutation(&w, installing).await;
+            w.set_clock("2026-12-14T01:00:00Z");
+            publish_target(&w, 1001, other, REPLACEMENT);
+            let overlapping = refresh_apps(&w).await;
+            assert_eq!(
+                overlapping.update_check.status,
+                UpdateCheckStatus::Incomplete
+            );
+            assert_ne!(
+                overlapping.update_check.last_success,
+                Some("2026-12-14T01:00:00Z".parse().unwrap())
+            );
+            release.send(()).unwrap();
+            let events = w.until_end(NN).await;
+            assert!(matches!(events.last(), Some(Event::Done { .. })));
+            let state = terminal_state(&events);
+            assert_eq!(
+                state.update_check.last_success,
+                overlapping.update_check.last_success
+            );
+            assert_eq!(state.apps[0].install_location.is_some(), installing);
+            w.set_clock("2026-12-14T02:00:00Z");
+            let verified = refresh_apps(&w).await;
+            assert_eq!(verified.update_check.status, UpdateCheckStatus::Complete);
+            assert_eq!(
+                verified.update_check.last_success,
+                Some("2026-12-14T02:00:00Z".parse().unwrap())
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_old_replacement_observation_cannot_certify_a_target_that_returns() {
+    let target = Target::MacUniversal;
+    let w = target_world(target).await;
+    let initial = refresh_apps(&w).await.update_check.last_success;
+    let present = Arc::new(AtomicBool::new(true));
+    let hold_next = Arc::new(AtomicBool::new(false));
+    let captured = Arc::new(tokio::sync::Notify::new());
+    let (release_detection, released) = mpsc::channel();
+    let released = Mutex::new(released);
+    *w.fake.0.detect_hook.lock().unwrap() = Some(Arc::new({
+        let (present, hold_next, captured) = (present.clone(), hold_next.clone(), captured.clone());
+        move |app, original| match target_name(app, target) {
+            REPLACEMENT => {
+                let detected = present.load(Ordering::SeqCst).then(|| Installation {
+                    kind: InstallKind::MacApp,
+                    location: "/apps/replacement".into(),
+                    ..nsis_user("1.2.3")
+                });
+                if hold_next.swap(false, Ordering::SeqCst) {
+                    captured.notify_one();
+                    released
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(15))
+                        .unwrap();
+                }
+                Ok(detected)
+            }
+            THIRD_TARGET => Ok(None),
+            _ => Ok(original),
+        }
+    }));
+    let release_worker = start_held_mutation(&w, false).await;
+    w.set_clock("2026-12-14T01:00:00Z");
+    publish_target(&w, 1001, target, REPLACEMENT);
+    assert_eq!(refresh_apps(&w).await.update_check.last_success, initial);
+    hold_next.store(true, Ordering::SeqCst);
+    release_worker.send(()).unwrap();
+    wait_for_signal(&captured).await;
+
+    present.store(false, Ordering::SeqCst);
+    w.set_clock("2026-12-14T02:00:00Z");
+    publish_target(&w, 1002, target, THIRD_TARGET);
+    assert_eq!(refresh_apps(&w).await.update_check.last_success, initial);
+    w.set_clock("2026-12-14T03:00:00Z");
+    publish_target(&w, 1003, target, REPLACEMENT);
+    let (requested, release_manifest) = hold_manifest(&w, target);
+    w.send(Command::Refresh);
+    wait_for_signal(&requested).await;
+
+    release_detection.send(()).unwrap();
+    let events = w.until_end(NN).await;
+    assert!(
+        matches!(events.last(), Some(Event::Failed { err, .. }) if err.kind == OpErrorKind::CatalogInvalid)
+    );
+    let state = terminal_state(&events);
+    assert_eq!(state.apps[0].view.status, AppStatus::DetectionFailed);
+    assert!(state.apps[0].install_location.is_none());
+    release_manifest.notify_one();
+    let failed_check = wait_state(&w.handle, |s| {
+        s.update_check.status != UpdateCheckStatus::Checking
+    })
+    .await;
+    assert_eq!(
+        failed_check.update_check.status,
+        UpdateCheckStatus::Incomplete
+    );
+    assert_eq!(failed_check.update_check.last_success, initial);
+    assert!(!failed_check.update_check.checked.contains(&id(NN)));
+    assert!(failed_check.apps[0].install_location.is_none());
+
+    w.routes
+        .set(NEWT_LATEST, Reply::Ok(target_manifest(&w, target)));
+    w.set_clock("2026-12-14T04:00:00Z");
+    let verified = refresh_apps(&w).await;
+    assert_eq!(verified.apps[0].view.status, AppStatus::NotInstalled);
+    assert_eq!(
+        verified.update_check.last_success,
+        Some("2026-12-14T04:00:00Z".parse().unwrap())
+    );
+}
+
+#[tokio::test]
+async fn a_returning_target_rejects_a_pending_single_detection() {
+    assert_returning_target_rejects_pending_detection(false).await;
+}
+
+#[tokio::test]
+async fn a_returning_target_rechecks_a_pending_original_mutation_detection() {
+    assert_returning_target_rejects_pending_detection(true).await;
+}
+
+async fn assert_returning_target_rejects_pending_detection(mutation: bool) {
+    let target = Target::WindowsX64;
+    let w = target_world(target).await;
+    let initial = refresh_apps(&w).await.update_check.last_success;
+    let release_worker = mutation.then(|| hold_mutation(&w));
+    if let Some((started, _)) = &release_worker {
+        w.send(Command::Install(id(NN)));
+        wait_for_signal(started).await;
+    }
+    let hold_next = AtomicBool::new(true);
+    let captured = Arc::new(tokio::sync::Notify::new());
+    let (release_detection, released) = mpsc::channel();
+    let released = Mutex::new(released);
+    *w.fake.0.detect_hook.lock().unwrap() = Some(Arc::new({
+        let captured = Arc::clone(&captured);
+        move |_, detected| {
+            if hold_next.swap(false, Ordering::SeqCst) {
+                assert!(detected.is_some());
+                captured.notify_one();
+                released
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(15))
+                    .unwrap();
+            }
+            Ok(detected)
+        }
+    }));
+    if let Some((_, release)) = release_worker {
+        release.send(()).unwrap();
+    } else {
+        w.send(Command::Open(id(NN)));
+    }
+    wait_for_signal(&captured).await;
+
+    w.fake.set_installation(None);
+    publish_target(&w, 1001, target, REPLACEMENT);
+    refresh_apps(&w).await;
+    w.set_clock("2026-12-14T03:00:00Z");
+    publish_target(&w, 1002, target, "nimble-newt");
+    let (requested, release_manifest) = hold_manifest(&w, target);
+    w.send(Command::Refresh);
+    wait_for_signal(&requested).await;
+    release_detection.send(()).unwrap();
+    let events = w.until_end(NN).await;
+    assert!(
+        matches!(events.last(), Some(Event::Failed { err, .. }) if err.kind == OpErrorKind::CatalogInvalid)
+    );
+    let state = terminal_state(&events);
+    assert!(state.apps[0].install_location.is_none());
+    assert_eq!(state.apps[0].view.status, AppStatus::NotInstalled);
+    if mutation {
+        assert_eq!(state.update_check.last_success, initial);
+    }
+    assert_eq!(w.fake.opens(), 0);
+    release_manifest.notify_one();
+    let verified = wait_state(&w.handle, |s| {
+        s.update_check.status != UpdateCheckStatus::Checking
+    })
+    .await;
+    assert_eq!(verified.apps[0].view.status, AppStatus::NotInstalled);
+    assert!(!verified.update_check.checked.contains(&id(NN)));
+    assert_eq!(
+        verified.update_check.last_success,
+        Some("2026-12-14T03:00:00Z".parse().unwrap())
+    );
 }
 
 #[tokio::test]

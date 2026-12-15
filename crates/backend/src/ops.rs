@@ -584,7 +584,7 @@ fn same_install_entry(a: &hedgerow_catalog::AppEntry, b: &hedgerow_catalog::AppE
         && a.latest_json_url == b.latest_json_url
         && a.min_version == b.min_version
         && a.min_launcher_version == b.min_launcher_version
-        && same_detection_target(a, b)
+        && same_detection_target(a, b, None)
         && a.license == b.license
 }
 

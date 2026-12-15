@@ -416,7 +416,11 @@ impl Platform for Fake {
         // What was verified is a real file that can be read, under the name that was signed.
         let mut head = [0u8; 4];
         std::io::Read::read_exact(artifact.reader()?, &mut head)?;
-        assert_eq!(artifact.kind(), ArtifactKind::NsisSetup);
+        let kind = match artifact.kind() {
+            ArtifactKind::NsisSetup => InstallKind::NsisUser,
+            ArtifactKind::AppTarGz => InstallKind::MacApp,
+            ArtifactKind::LauncherZip => panic!("the app received the launcher's update"),
+        };
         assert_eq!(
             artifact.path().file_name().and_then(|n| n.to_str()),
             Some(artifact.file_name())
@@ -446,7 +450,7 @@ impl Platform for Fake {
             return Err(PlatformError::InstallerFailed(1));
         }
         let inst = Installation {
-            kind: InstallKind::NsisUser,
+            kind,
             managed: Managed::ByLauncher,
             version: Some(artifact.version().clone()),
             location: PathBuf::from(format!("/apps/{}", app.id)),

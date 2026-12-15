@@ -89,13 +89,18 @@ impl Shared {
             .find(|app| &app.id == id)
     }
 
-    fn set_catalog(&mut self, verified: VerifiedCatalog) {
+    fn detection_revision(&self, app: &AppEntry, target: Option<Target>) -> Option<u64> {
+        let current = self.current_app(&app.id)?;
+        same_detection_target(current, app, target)
+            .then(|| self.installations.target_revision(&app.id))
+    }
+
+    fn set_catalog(&mut self, verified: VerifiedCatalog, target: Option<Target>) {
         if let Some(previous) = &self.catalog {
             for old in &previous.catalog().apps {
                 let next = verified.catalog().apps.iter().find(|app| app.id == old.id);
-                if !next.is_some_and(|app| same_detection_target(old, app)) {
-                    self.installations.known.remove(&old.id);
-                    self.installations.record(&old.id, Err(()));
+                if !next.is_some_and(|app| same_detection_target(old, app, target)) {
+                    self.installations.invalidate_target(&old.id);
                 }
             }
         }
@@ -103,20 +108,27 @@ impl Shared {
     }
 }
 
-/// Compare the platform fields that identify an installation. Download sizes describe releases.
-pub(crate) fn same_detection_target(a: &AppEntry, b: &AppEntry) -> bool {
-    fn detection_platforms(platforms: &Platforms) -> Platforms {
-        let mut target = platforms.clone();
-        if let Some(windows) = &mut target.windows_x86_64 {
+/// Compare the platform fields that identify an installation. With no target, compare both
+/// platforms for the conservative pre-install check. Download sizes describe releases.
+pub(crate) fn same_detection_target(a: &AppEntry, b: &AppEntry, target: Option<Target>) -> bool {
+    fn detection_platforms(platforms: &Platforms, target: Option<Target>) -> Platforms {
+        let mut platforms = platforms.clone();
+        match target {
+            Some(Target::WindowsX64) => platforms.darwin_universal = None,
+            Some(Target::MacUniversal) => platforms.windows_x86_64 = None,
+            None => {}
+        }
+        if let Some(windows) = &mut platforms.windows_x86_64 {
             windows.download_bytes = None;
         }
-        if let Some(mac) = &mut target.darwin_universal {
+        if let Some(mac) = &mut platforms.darwin_universal {
             mac.download_bytes = None;
         }
-        target
+        platforms
     }
 
-    a.id == b.id && detection_platforms(&a.platforms) == detection_platforms(&b.platforms)
+    a.id == b.id
+        && detection_platforms(&a.platforms, target) == detection_platforms(&b.platforms, target)
 }
 
 fn changed_detection_target() -> OpError {
@@ -137,11 +149,24 @@ struct Installations {
     mutating: HashSet<AppId>,
     /// A bulk scan must not overwrite a result published by an app operation after it began.
     revisions: HashMap<AppId, u64>,
+    /// Changes even if a target later returns to the same identity. Ordinary detections do
+    /// not change it.
+    target_revisions: HashMap<AppId, u64>,
 }
 
 impl Installations {
     fn revision(&self, id: &AppId) -> u64 {
         self.revisions.get(id).copied().unwrap_or_default()
+    }
+
+    fn target_revision(&self, id: &AppId) -> u64 {
+        self.target_revisions.get(id).copied().unwrap_or_default()
+    }
+
+    fn invalidate_target(&mut self, id: &AppId) {
+        *self.target_revisions.entry(id.clone()).or_default() += 1;
+        self.known.remove(id);
+        self.record(id, Err(()));
     }
 
     fn record(&mut self, id: &AppId, found: Detection) {
@@ -502,12 +527,13 @@ impl Ctx {
 
     /// Looks the app up on the system and records even an inconclusive result or timeout.
     pub(crate) async fn detect_one(&self, app: &AppEntry) -> Result<Option<Installation>, OpError> {
+        let revision = self
+            .lock_shared()
+            .detection_revision(app, self.target)
+            .ok_or_else(changed_detection_target)?;
         let found = self.detect(app).await;
         let mut shared = self.lock_shared();
-        if !shared
-            .current_app(&app.id)
-            .is_some_and(|current| same_detection_target(current, app))
-        {
+        if shared.detection_revision(app, self.target) != Some(revision) {
             return Err(changed_detection_target());
         }
         shared
@@ -527,16 +553,14 @@ impl Ctx {
     ) -> Result<(), OpError> {
         #[cfg(feature = "test-support")]
         let deadline = self.mutation_timeout.unwrap_or(deadline);
-        {
+        let original_revision = {
             let mut shared = self.lock_shared();
-            if !shared
-                .current_app(&app.id)
-                .is_some_and(|current| same_detection_target(current, app))
-            {
-                return Err(changed_detection_target());
-            }
+            let revision = shared
+                .detection_revision(app, self.target)
+                .ok_or_else(changed_detection_target)?;
             shared.installations.mutating.insert(app.id.clone());
-        }
+            revision
+        };
         let mut worker = tokio::task::spawn_blocking(change);
         let result = match tokio::time::timeout(deadline, &mut worker).await {
             Ok(result) => result,
@@ -548,7 +572,7 @@ impl Ctx {
         };
 
         let found = self.detect(app).await;
-        let still_current = self.publish_mutation(app, &found).await;
+        let still_current = self.publish_mutation(app, original_revision, &found).await;
         result
             .map_err(|e| OpError::other(format!("a task of the program failed: {e}")))?
             .map_err(OpError::from)?;
@@ -562,34 +586,43 @@ impl Ctx {
     async fn publish_mutation(
         &self,
         app: &AppEntry,
+        original_revision: u64,
         found: &Result<Option<Installation>, OpError>,
     ) -> bool {
         let replacement = {
             let mut shared = self.lock_shared();
-            match shared.current_app(&app.id) {
-                Some(current) if same_detection_target(current, app) => {
-                    shared.installations.mutating.remove(&app.id);
-                    shared
-                        .installations
-                        .record(&app.id, found.as_ref().cloned().map_err(|_| ()));
-                    return true;
-                }
-                current => current.cloned(),
+            // The original observation must belong to the same target since the platform
+            // operation began, including throughout its final detection.
+            if shared.detection_revision(app, self.target) == Some(original_revision) {
+                shared.installations.mutating.remove(&app.id);
+                shared
+                    .installations
+                    .record(&app.id, found.as_ref().cloned().map_err(|_| ()));
+                return true;
             }
+            shared
+                .current_app(&app.id)
+                .cloned()
+                .map(|current| (current, shared.installations.target_revision(&app.id)))
         };
         // A refresh skips this ID while the platform is changing it. Look up the replacement
         // after the change, while the app slot is still held.
-        let replacement_result = match &replacement {
-            Some(current) => self.detect(current).await.map_err(|_| ()),
-            None => Err(()),
+        let observation = match replacement {
+            Some((current, revision)) => {
+                let found = self.detect(&current).await.map_err(|_| ());
+                Some((current, revision, found))
+            }
+            None => None,
         };
         let mut shared = self.lock_shared();
         shared.installations.mutating.remove(&app.id);
-        let result = match (shared.current_app(&app.id), replacement.as_ref()) {
-            (Some(current), Some(replacement)) if same_detection_target(current, replacement) => {
-                replacement_result
+        let result = match observation {
+            Some((current, revision, found))
+                if shared.detection_revision(&current, self.target) == Some(revision) =>
+            {
+                found
             }
-            // If it changed again during detection, leave it uncertain for the next scan.
+            // If the target changed during detection, leave it uncertain for the next scan.
             _ => Err(()),
         };
         shared.installations.record(&app.id, result);
@@ -647,7 +680,7 @@ impl Ctx {
             .flatten();
         if let Some(verified) = cached {
             let mut shared = self.lock_shared();
-            shared.set_catalog(verified);
+            shared.set_catalog(verified, self.target);
             shared.source = CatalogSource::Cache;
         }
         self.after_catalog_known().await;
@@ -785,7 +818,7 @@ impl Ctx {
                 } else {
                     self.block_catalog_updates(&mut busy, OpErrorKind::CatalogOutdated);
                 }
-                shared.set_catalog(verified);
+                shared.set_catalog(verified, self.target);
                 shared.source = CatalogSource::Network;
                 shared.last_error = busy.catalog_block;
             }
