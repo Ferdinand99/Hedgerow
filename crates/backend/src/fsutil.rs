@@ -94,7 +94,7 @@ pub(crate) fn clear_dir(path: &Path) -> io::Result<()> {
 /// Writes the file all at once: to a temporary file in the same folder, flushed to the disk, and
 /// then renamed over the name. A reader sees the old file or the new one, never half of one, and
 /// a power cut leaves one of the two.
-pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -111,7 +111,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// Reads a file of at most `max` bytes. A longer file, or one that is not a plain file, is an
 /// error.
-pub(crate) fn read_limited(path: &Path, max: u64) -> io::Result<Vec<u8>> {
+pub fn read_limited(path: &Path, max: u64) -> io::Result<Vec<u8>> {
     let meta = fs::symlink_metadata(path)?;
     if !meta.is_file() || is_link(&meta) {
         return Err(io::Error::other("not a plain file"));

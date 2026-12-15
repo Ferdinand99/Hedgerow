@@ -47,7 +47,8 @@ impl RootView {
                 })
                 .unwrap_or_default();
             let info = state.and_then(|s| s.catalog.as_ref());
-            let loading = (state.is_none() || model.refreshing) && model.startup_error.is_none();
+            let loading =
+                (state.is_none() || model.is_refreshing()) && model.startup_error.is_none();
             let status = sidebar_status(info, loading, locale);
             (update_count, updates.status, installed, status)
         };

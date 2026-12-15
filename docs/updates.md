@@ -39,7 +39,8 @@ says about it is in `crates/ui-model/src/self_update.rs` (tested without a windo
   then shows what stood behind it (the offer, the restart, or nothing).
 - **At the start.** The program deletes what an earlier update left behind (`cleanup_old`). A program
   that an update has started (`--relaunched`) waits up to 15 seconds for the instance lock of the old
-  one, which is still closing; any other start gives up at once when another Hedgerow is open.
+  one, which is still closing. An ordinary second launch asks the running copy to show its window
+  over a local connection and waits up to two seconds for confirmation.
 
 ## What the launcher does
 

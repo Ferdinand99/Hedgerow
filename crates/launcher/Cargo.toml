@@ -10,6 +10,10 @@ description = "The official desktop launcher for the Hedgerow apps"
 name = "hedgerow"
 path = "src/main.rs"
 
+[[test]]
+name = "macos_termination"
+harness = false
+
 [features]
 # Lets the program draw its window into an image and exit (HEDGEROW_SMOKE_SCREENSHOT=<file>),
 # which is how CI checks that the window renders on Windows and macOS. Never in a shipped build.
@@ -17,7 +21,7 @@ smoke = ["dep:image", "gpui_platform/test-support"]
 # A fake backend with scenarios (HEDGEROW_DEMO=<name>) for screenshots and for looking at the
 # window without the network. Debug builds only; the compile error in main.rs keeps it out of a
 # release build.
-demo = ["dep:serde_json", "dep:semver"]
+demo = ["dep:semver"]
 
 [dependencies]
 # The commands in and the events out of the backend, and the types of the catalog the window shows.
@@ -36,9 +40,14 @@ gpui_platform = { version = "=0.3.0", features = ["font-kit"] }
 sys-locale = "0.3"
 # Writes the screenshot of the smoke mode. The same major version gpui uses.
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
-# The fake catalog of the demo mode.
-serde_json = { version = "1", optional = true }
+# Local preferences and demo fixtures.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 semver = { version = "1", optional = true }
+
+getrandom = "0.4"
+ring = "0.17"
+tempfile = "3"
 
 [dev-dependencies]
 # gpui's test platform, for the view tests.
@@ -47,12 +56,26 @@ gpui = { version = "=0.3.0", features = ["test-support"] }
 semver = "1"
 serde_json = "1"
 
+[target.'cfg(all(unix, not(target_os = "macos")))'.dev-dependencies]
+plist = "1"
+
 # Asks the system whether the user wants less movement (the news banner then stays put).
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = ["Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = ["Win32_UI_WindowsAndMessaging", "Win32_System_Registry", "Win32_Security", "Data_Xml_Dom", "Foundation", "UI_Notifications"] }
+windows-registry = "0.6"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWorkspace", "NSAccessibility"] }
+plist = "1"
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSBundle", "NSError", "NSString"] }
+objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNNotificationContent", "UNNotificationRequest", "UNNotificationSettings", "UNNotificationTrigger", "UNUserNotificationCenter"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSWorkspace", "NSAccessibility", "NSStatusItem", "NSView", "NSWindow"] }
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+raw-window-handle = "0.6"
+png = "0.18"
+tray-icon = { version = "=0.28.0", default-features = false }
 
 # Puts the app icon and the version info into hedgerow.exe.
 [target.'cfg(windows)'.build-dependencies]

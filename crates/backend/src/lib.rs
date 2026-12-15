@@ -60,17 +60,43 @@ pub use state::{
 };
 
 use std::path::PathBuf;
+use std::time::Duration;
+
+pub use fsutil::{read_limited, write_atomic};
 
 pub use hedgerow_catalog::AppId;
 mod update_queue;
 pub use update_queue::{AppUpdate, QueueItem, QueueItemStatus, UpdateQueue};
 use url::Url;
 
+/// The user's automatic catalog check cadence. A manual check is always available.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogInterval {
+    Off,
+    Hourly,
+    #[default]
+    SixHours,
+    Daily,
+}
+
+impl CatalogInterval {
+    pub(crate) fn period(self) -> Option<Duration> {
+        match self {
+            Self::Off => None,
+            Self::Hourly => Some(Duration::from_secs(3600)),
+            Self::SixHours => Some(Duration::from_secs(6 * 3600)),
+            Self::Daily => Some(Duration::from_secs(24 * 3600)),
+        }
+    }
+}
+
 /// What the window asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     /// Fetch the catalog again.
     Refresh,
+    SetCatalogInterval(CatalogInterval),
     /// Install the app from its latest release.
     Install(AppId),
     /// Update an installed app to the exact version shown to the user.
@@ -128,6 +154,8 @@ pub struct InstallSelection {
 pub enum Event {
     /// The whole state, whenever something in it changed.
     State(LauncherState),
+    /// A manual refresh started or joined the check in the preceding state.
+    RefreshHandled,
     /// The app that holds the shared installation slot, if any.
     InstallSlot(Option<AppId>),
     InstallSelected {
@@ -145,6 +173,11 @@ pub enum Event {
     /// Something failed. `id` is `None` for what is not about one app (the catalog).
     Failed {
         id: Option<AppId>,
+        err: OpError,
+    },
+    /// An open failed, or a conflicting request was refused before it could replace active work.
+    AppActionRejected {
+        id: AppId,
         err: OpError,
     },
     /// Opening a website did not work. Any app operation is still independent of this link.

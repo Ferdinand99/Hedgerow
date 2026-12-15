@@ -36,10 +36,8 @@ use crate::self_update::{SelfUpdate, SelfWork};
 use crate::state::{
     build_state, has_target, CatalogSource, Inputs, LauncherState, UpdateCheckStatus,
 };
-use crate::{AppUpdate, Command, Event, UpdateQueue, HEDGEROW_ILLUSTRATION_URL};
+use crate::{AppUpdate, CatalogInterval, Command, Event, UpdateQueue, HEDGEROW_ILLUSTRATION_URL};
 
-/// How often the catalog is fetched again while the program runs.
-const REFRESH_EVERY: Duration = Duration::from_secs(6 * 3600);
 /// A cached catalog can expire between checks while the window is idle.
 const CHECK_FRESHNESS_EVERY: Duration = Duration::from_secs(30);
 /// How many requests for `latest.json` or for pictures are in flight at once.
@@ -74,6 +72,7 @@ pub(crate) struct Shared {
     check_succeeded: bool,
     pub icons: HashMap<Url, PathBuf>,
     pub refreshing: bool,
+    check_generation: u64,
     /// False once the check of the folders at the start failed: nothing is installed or written
     /// to the cache until the program is started again.
     pub storage_ok: bool,
@@ -212,7 +211,7 @@ impl Installations {
 /// Which operations are running.
 #[derive(Default)]
 pub(crate) struct Busy {
-    pub apps: HashSet<AppId>,
+    apps: HashMap<AppId, ReservationKind>,
     pub installing: Option<AppId>,
     pub cancels: HashMap<AppId, watch::Sender<bool>>,
     pub queue: UpdateQueue,
@@ -226,6 +225,10 @@ pub(crate) struct Busy {
 }
 
 impl Busy {
+    pub(crate) fn has_app_work(&self) -> bool {
+        !self.apps.is_empty()
+    }
+
     pub(crate) fn self_work_pending(&self) -> bool {
         self.self_installs != 0 || self.relaunches != 0 || self.relaunch_started
     }
@@ -357,6 +360,7 @@ impl Ctx {
                 check_succeeded: false,
                 icons: HashMap::new(),
                 refreshing: false,
+                check_generation: 0,
                 storage_ok: true,
                 swept: false,
             }),
@@ -420,6 +424,7 @@ impl Ctx {
             check_succeeded,
             icons: &shared.icons,
             checking: shared.refreshing,
+            check_generation: shared.check_generation,
         })
     }
 
@@ -510,33 +515,47 @@ impl Ctx {
     pub(crate) fn acquire(
         self: &Arc<Self>,
         id: &AppId,
-        installing: bool,
+        kind: ReservationKind,
         queued: bool,
-    ) -> Result<(Arc<OpGuard>, watch::Receiver<bool>), OpError> {
+    ) -> Result<(Arc<OpGuard>, watch::Receiver<bool>), AdmissionError> {
         let mut busy = self.lock_busy();
+        let occupied = busy
+            .apps
+            .get(id)
+            .is_some_and(|active| *active != ReservationKind::Open);
         if busy.relaunches != 0 || busy.relaunch_started || (busy.queue.active && !queued) {
-            return Err(OpError::new(
-                OpErrorKind::Busy,
-                "an update queue or launcher restart is in progress",
-            ));
+            return Err(AdmissionError {
+                occupied,
+                error: OpError::new(
+                    OpErrorKind::Busy,
+                    "an update queue or launcher restart is in progress",
+                ),
+            });
         }
-        if busy.apps.contains(id) {
-            return Err(OpError::new(
-                OpErrorKind::Busy,
-                format!("something is already being done with {id}"),
-            ));
+        if busy.apps.contains_key(id) {
+            return Err(AdmissionError {
+                occupied,
+                error: OpError::new(
+                    OpErrorKind::Busy,
+                    format!("something is already being done with {id}"),
+                ),
+            });
         }
+        let installing = kind == ReservationKind::Install;
         if installing {
             if let Some(other) = &busy.installing {
-                return Err(OpError::new(
-                    OpErrorKind::Busy,
-                    format!("{other} is being installed; one install at a time"),
-                ));
+                return Err(AdmissionError {
+                    occupied: false,
+                    error: OpError::new(
+                        OpErrorKind::Busy,
+                        format!("{other} is being installed; one install at a time"),
+                    ),
+                });
             }
             busy.installing = Some(id.clone());
             self.send(Event::InstallSlot(Some(id.clone())));
         }
-        busy.apps.insert(id.clone());
+        busy.apps.insert(id.clone(), kind);
         let (tx, rx) = watch::channel(false);
         busy.cancels.insert(id.clone(), tx);
         Ok((
@@ -796,22 +815,38 @@ impl Ctx {
         self.send(Event::Failed { id: None, err });
     }
 
-    /// Fetches the catalog and what follows from it. Does nothing when a refresh is running.
-    pub(crate) async fn refresh(self: &Arc<Self>) {
-        {
+    /// Admit a new check, or attach a manual request to the active one. Publish admission
+    /// while holding the state lock, in order with artwork and terminal snapshots.
+    fn request_refresh(self: &Arc<Self>, manual: bool) {
+        let started = {
             let mut shared = self.lock_shared();
-            if shared.refreshing {
-                return;
+            let started = !shared.refreshing;
+            if started {
+                shared.refreshing = true;
+                shared.check_generation += 1;
+                shared.checked_manifests.clear();
             }
-            shared.refreshing = true;
-            shared.checked_manifests.clear();
+            if started || manual {
+                let state = self.state(&shared, self.now(), shared.check_succeeded);
+                self.send(Event::State(state));
+            }
+            if manual {
+                self.send(Event::RefreshHandled);
+            }
+            started
+        };
+        if started {
+            let ctx = self.clone();
+            tokio::spawn(async move { ctx.refresh().await });
         }
+    }
+
+    async fn refresh(self: &Arc<Self>) {
         let mut flag = RefreshGuard {
             ctx: self,
             finished: false,
         };
         self.stop_queue_for_expired_catalog();
-        self.emit_state();
         self.refresh_steps().await;
         flag.finished = true;
         // Artwork is separate from the update check and does not delay its result.
@@ -1026,8 +1061,9 @@ impl Ctx {
     fn dispatch(self: &Arc<Self>, command: Command) {
         let ctx = self.clone();
         match command {
-            Command::Refresh => {
-                tokio::spawn(async move { ctx.refresh().await });
+            Command::Refresh => ctx.request_refresh(true),
+            Command::SetCatalogInterval(_) => {
+                unreachable!("cadence is handled by the backend loop")
             }
             Command::Install(id) => Self::run_op(ctx, id, Op::Install(None)),
             Command::Update(update) => {
@@ -1065,12 +1101,24 @@ impl Ctx {
     fn run_op(ctx: Arc<Ctx>, id: AppId, op: Op) {
         let report_done = matches!(op, Op::Install(_) | Op::Uninstall);
         let opening_link = matches!(op, Op::OpenHomepage);
-        let reservation = match op {
+        let opening_app = matches!(op, Op::Open);
+        let kind = match op {
+            Op::Install(_) => Some(ReservationKind::Install),
+            Op::Uninstall => Some(ReservationKind::Uninstall),
+            Op::Open => Some(ReservationKind::Open),
             Op::OpenHomepage => None,
-            _ => match ctx.acquire(&id, matches!(op, Op::Install(_)), false) {
+        };
+        let reservation = match kind {
+            None => None,
+            Some(kind) => match ctx.acquire(&id, kind, false) {
                 Ok(reservation) => Some(reservation),
-                Err(err) => {
-                    ctx.send(Event::Failed { id: Some(id), err });
+                Err(rejection) => {
+                    let err = rejection.error;
+                    ctx.send(if opening_app || rejection.occupied {
+                        Event::AppActionRejected { id, err }
+                    } else {
+                        Event::Failed { id: Some(id), err }
+                    });
                     return;
                 }
             },
@@ -1118,6 +1166,12 @@ impl Ctx {
                 if let Err(err) = result {
                     ctx.send(Event::LinkFailed { id: Some(id), err });
                 }
+            } else if opening_app {
+                // Detection may have changed the installed status even if opening was refused.
+                ctx.emit_state();
+                if let Err(err) = result {
+                    ctx.send(Event::AppActionRejected { id, err });
+                }
             } else if matches!(result, Ok(true)) {
                 ctx.emit_state();
                 ctx.send(Event::AppOfferChanged(id));
@@ -1145,6 +1199,24 @@ impl Ctx {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReservationKind {
+    Install,
+    Uninstall,
+    Open,
+}
+
+pub(crate) struct AdmissionError {
+    occupied: bool,
+    error: OpError,
+}
+
+impl From<AdmissionError> for OpError {
+    fn from(rejection: AdmissionError) -> Self {
+        rejection.error
+    }
+}
+
 enum Op {
     Install(Option<Version>),
     Uninstall,
@@ -1152,21 +1224,54 @@ enum Op {
     OpenHomepage,
 }
 
+fn catalog_ticker(cadence: CatalogInterval) -> Option<tokio::time::Interval> {
+    let period = cadence.period()?;
+    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    Some(ticker)
+}
+
+struct CatalogSchedule {
+    cadence: CatalogInterval,
+    ticker: Option<tokio::time::Interval>,
+}
+
+impl CatalogSchedule {
+    fn new() -> Self {
+        let cadence = CatalogInterval::default();
+        Self {
+            cadence,
+            ticker: catalog_ticker(cadence),
+        }
+    }
+
+    fn set(&mut self, next: CatalogInterval) {
+        if self.cadence != next {
+            self.cadence = next;
+            self.ticker = catalog_ticker(next);
+        }
+    }
+
+    async fn tick(&mut self) {
+        match &mut self.ticker {
+            Some(ticker) => {
+                ticker.tick().await;
+            }
+            None => std::future::pending().await,
+        }
+    }
+}
+
 /// Runs the backend until the window drops its end of the commands.
 pub(crate) async fn run(deps: AppDeps, commands: Receiver<Command>, events: Sender<Event>) {
     let (image_requests, requests) = watch::channel(());
     let ctx = Arc::new(Ctx::new(deps, events, image_requests));
     ctx.startup().await;
-    let mut ticker =
-        tokio::time::interval_at(tokio::time::Instant::now() + REFRESH_EVERY, REFRESH_EVERY);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut catalog_schedule = CatalogSchedule::new();
     let mut freshness_ticker = tokio::time::interval(CHECK_FRESHNESS_EVERY);
     freshness_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_freshness = None;
-    {
-        let ctx = ctx.clone();
-        tokio::spawn(async move { ctx.refresh().await });
-    }
+    ctx.request_refresh(false);
     {
         let ctx = ctx.clone();
         tokio::spawn(async move { ctx.image_worker(requests).await });
@@ -1182,12 +1287,12 @@ pub(crate) async fn run(deps: AppDeps, commands: Receiver<Command>, events: Send
     loop {
         tokio::select! {
             command = commands.recv() => match command {
+                Ok(Command::SetCatalogInterval(next)) => catalog_schedule.set(next),
                 Ok(command) => ctx.dispatch(command),
                 Err(_) => break,
             },
-            _ = ticker.tick() => {
-                let ctx = ctx.clone();
-                tokio::spawn(async move { ctx.refresh().await });
+            _ = catalog_schedule.tick() => {
+                ctx.request_refresh(false);
             }
             _ = freshness_ticker.tick() => {
                 ctx.stop_queue_for_expired_catalog();
@@ -1208,6 +1313,52 @@ pub(crate) async fn run(deps: AppDeps, commands: Receiver<Command>, events: Send
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn periodic_catalog_checks_default_to_six_hours_and_can_be_disabled() {
+        let now = tokio::time::Instant::now();
+        let mut ticker = catalog_ticker(CatalogInterval::default()).unwrap();
+        assert_eq!(ticker.period(), Duration::from_secs(6 * 3600));
+        assert!(tokio::time::timeout_at(now, ticker.tick()).await.is_err());
+        assert!(catalog_ticker(CatalogInterval::Off).is_none());
+        assert_eq!(
+            catalog_ticker(CatalogInterval::Hourly).unwrap().period(),
+            Duration::from_secs(3600)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replacing_disabling_and_waking_the_catalog_timer_never_replays_checks() {
+        use tokio::time::{advance, timeout};
+
+        let hour = Duration::from_secs(3600);
+        let mut schedule = CatalogSchedule::new();
+        schedule.set(CatalogInterval::Hourly);
+        advance(hour / 2).await;
+        schedule.set(CatalogInterval::Hourly);
+        // Repeating the setting should not postpone the already scheduled check.
+        advance(hour / 2).await;
+        assert!(timeout(Duration::ZERO, schedule.tick()).await.is_ok());
+
+        schedule.set(CatalogInterval::Daily);
+        // Sleep past several periods. Only one pending check should run on wake.
+        advance(hour * 75).await;
+        assert!(timeout(Duration::ZERO, schedule.tick()).await.is_ok());
+        assert!(timeout(Duration::ZERO, schedule.tick()).await.is_err());
+        advance(hour * 23).await;
+        assert!(timeout(Duration::ZERO, schedule.tick()).await.is_err());
+        advance(hour).await;
+        assert!(timeout(Duration::ZERO, schedule.tick()).await.is_ok());
+
+        schedule.set(CatalogInterval::Off);
+        advance(hour * 72).await;
+        assert!(timeout(Duration::ZERO, schedule.tick()).await.is_err());
+        schedule.set(CatalogInterval::Hourly);
+        assert!(timeout(Duration::ZERO, schedule.tick()).await.is_err());
+        advance(hour).await;
+        assert!(timeout(Duration::ZERO, schedule.tick()).await.is_ok());
+        assert!(timeout(Duration::ZERO, schedule.tick()).await.is_err());
+    }
 
     #[test]
     fn a_scan_timeout_only_marks_apps_without_a_newer_result() {

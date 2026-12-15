@@ -124,6 +124,7 @@ fn state() -> LauncherState {
         ],
         target: Some(Target::WindowsX64),
         update_check: hedgerow_backend::UpdateCheck {
+            generation: 1,
             status: hedgerow_backend::UpdateCheckStatus::Complete,
             checked: [id("patient-partridge")].into(),
             last_success: None,
@@ -216,6 +217,7 @@ fn check_now_refreshes_the_apps_and_waits_for_the_running_check(cx: &mut TestApp
     let mut checking = state();
     checking.update_check.status = hedgerow_backend::UpdateCheckStatus::Checking;
     h.push(Event::State(checking));
+    h.push(Event::RefreshHandled);
     h.draw();
     assert!(h.cx.debug_bounds("card-patient-partridge").is_none());
     assert!(h
@@ -779,6 +781,1457 @@ fn removing_the_focused_menu_action_returns_focus_without_activating_another(
     activate_focused_button(&mut h);
     assert!(h.sent().is_empty());
     assert!(h.root(|view, _| matches!(view.page, Page::Updates)));
+}
+
+#[gpui::test]
+fn focused_quit_and_window_close_wait_for_active_installation_and_queue(cx: &mut TestAppContext) {
+    cx.update(crate::background::bind_quit);
+    let mut h = Harness::new(cx, Locale::En);
+    let app = show_overview_transfer(&mut h, None);
+    h.cx.update(|window, cx| {
+        window.on_window_should_close(cx, crate::background::should_close);
+        assert!(!crate::background::status_menu_ready(cx));
+        let focus = h.root.read(cx).focus.clone();
+        window.focus(&focus, cx);
+    });
+    h.draw();
+    h.cx.run_until_parked();
+    assert!(h
+        .cx
+        .update(|window, cx| h.root.read(cx).focus.is_focused(window)));
+
+    h.cx.dispatch_action(actions::Quit);
+    h.cx.run_until_parked();
+    assert_eq!(h.root(|view, _| view.quit_requests), 0);
+    assert!(!h.cx.simulate_close());
+
+    h.push(Event::UpdateQueue(UpdateQueue {
+        active: true,
+        ..UpdateQueue::default()
+    }));
+    h.push(Event::InstallSlot(None));
+    h.push(Event::Done { id: app });
+    h.cx.dispatch_action(actions::Quit);
+    h.cx.run_until_parked();
+    assert_eq!(h.root(|view, _| view.quit_requests), 0);
+    assert!(!h.cx.simulate_close());
+
+    // Application menu dispatch can also arrive with no active window.
+    h.cx.deactivate_window();
+    h.cx.update(|_, cx| {
+        cx.defer(|cx| {
+            assert!(cx.active_window().is_none());
+            cx.dispatch_action(&actions::Quit);
+        });
+    });
+    h.cx.run_until_parked();
+    assert_eq!(h.root(|view, _| view.quit_requests), 0);
+
+    h.push(Event::UpdateQueue(UpdateQueue::default()));
+    assert!(h.cx.simulate_close());
+    h.cx.dispatch_action(actions::Quit);
+    h.cx.run_until_parked();
+    assert_eq!(h.root(|view, _| view.quit_requests), 1);
+    assert!(h.sent().is_empty());
+}
+
+#[gpui::test]
+fn user_quit_waits_for_the_launcher_update_but_relaunch_exits(cx: &mut TestAppContext) {
+    cx.update(crate::background::bind_quit);
+    let mut h = Harness::new(cx, Locale::En);
+    h.cx.update(|window, cx| window.on_window_should_close(cx, crate::background::should_close));
+    h.push(self_update(SelfUpdateState::Installing));
+    h.draw();
+    h.cx.dispatch_action(actions::Quit);
+    h.cx.run_until_parked();
+    assert_eq!(h.root(|view, _| view.quit_requests), 0);
+    assert!(!h.cx.simulate_close());
+
+    h.root(|view, cx| {
+        view.model
+            .update(cx, |model, _| model.restart_requested = true)
+    });
+    h.push(self_update(SelfUpdateState::Ready));
+    h.cx.dispatch_action(actions::Quit);
+    h.cx.run_until_parked();
+    assert_eq!(h.root(|view, _| view.quit_requests), 0);
+    assert!(!h.cx.simulate_close());
+
+    h.push(self_update(SelfUpdateState::Relaunching));
+    assert_eq!(h.root(|view, _| view.quit_requests), 1);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn a_deferred_quit_veto_keeps_the_tray_live_and_allows_quit_or_handoff(cx: &mut TestAppContext) {
+    use crate::background;
+
+    cx.update(background::bind_quit);
+    let mut h = Harness::new(cx, Locale::En);
+    let profile = tempfile::tempdir().unwrap();
+    h.cx.update(|window, cx| {
+        let launcher = window.window_handle().downcast::<RootView>().unwrap();
+        background::fake_status_menu(launcher, profile.path().to_owned(), true, cx);
+        assert!(!background::should_close(window, cx));
+    });
+    h.cx.run_until_parked();
+    let tick = |h: &mut Harness| {
+        h.cx.update(|_, cx| cx.defer(background::observe_background_after_probe));
+        h.cx.run_until_parked();
+    };
+
+    h.cx.update(|_, cx| background::queue_test_quit(cx));
+    tick(&mut h);
+    assert_eq!(h.root(|root, _| root.quit_requests), 1);
+    // The test platform has not terminated. A busy update arrives before the deferred decision.
+    h.push(self_update(SelfUpdateState::Checking));
+    h.model.read_with(
+        h.cx,
+        |model, _| assert!(!model.permits_native_termination()),
+    );
+    let marker = background::publish_test_request(profile.path());
+    tick(&mut h);
+    assert!(marker.confirmed());
+    h.cx.update(|_, cx| assert!(!background::is_hidden(cx)));
+
+    h.push(self_update(SelfUpdateState::Idle));
+    h.model
+        .read_with(h.cx, |model, _| assert!(model.permits_native_termination()));
+    h.cx.dispatch_action(actions::Quit);
+    assert_eq!(h.root(|root, _| root.quit_requests), 2);
+
+    h.push(self_update(SelfUpdateState::Checking));
+    h.model.read_with(
+        h.cx,
+        |model, _| assert!(!model.permits_native_termination()),
+    );
+    h.push(self_update(SelfUpdateState::Relaunching));
+    h.push(self_update(SelfUpdateState::Relaunching));
+    h.model
+        .read_with(h.cx, |model, _| assert!(model.permits_native_termination()));
+    assert_eq!(h.root(|root, _| root.quit_requests), 3);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn a_failed_background_hide_keeps_the_working_window_and_explains_why(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::Nb);
+    let app = show_overview_transfer(&mut h, None);
+    let profile = tempfile::tempdir().unwrap();
+    h.cx.update(|window, cx| {
+        let handle = window.window_handle().downcast::<RootView>().unwrap();
+        crate::background::fake_status_menu(handle, profile.path().to_owned(), true, cx);
+        crate::background::fail_next_visibility_change(cx);
+        window.on_window_should_close(cx, crate::background::should_close);
+    });
+
+    assert!(!h.cx.simulate_close());
+    h.cx.run_until_parked();
+    h.cx.update(|_, cx| assert!(!crate::background::is_hidden(cx)));
+    h.model.read_with(h.cx, |model, _| {
+        assert!(model.apps_busy());
+        assert!(model
+            .toasts
+            .iter()
+            .any(|toast| toast.text == hedgerow_ui_model::t(Locale::Nb, "background.hide_busy")));
+    });
+    assert_eq!(h.root(|root, _| root.quit_requests), 0);
+    assert!(h.sent().is_empty());
+
+    h.push(Event::InstallSlot(None));
+    h.push(Event::Done { id: app });
+    h.root(|root, cx| root.request_quit(cx));
+    assert_eq!(h.root(|root, _| root.quit_requests), 1);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn background_close_and_reopen_keep_the_same_live_queue(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    let app = show_overview_transfer(&mut h, None);
+    let transfer = OpEvent::Downloading {
+        received: 1024,
+        total: Some(4096),
+    };
+    let queue = UpdateQueue {
+        active: true,
+        items: vec![QueueItem {
+            update: AppUpdate {
+                id: app.clone(),
+                version: ver("0.4.0"),
+            },
+            status: QueueItemStatus::Running,
+        }],
+        ..UpdateQueue::default()
+    };
+    h.push(Event::UpdateQueue(queue.clone()));
+    let directory = tempfile::tempdir().unwrap();
+    let handle = h.cx.update(|window, cx| {
+        let handle = window.window_handle().downcast::<RootView>().unwrap();
+        crate::background::fake_status_menu(handle, directory.path().to_owned(), false, cx);
+        assert!(!crate::background::should_close(window, cx));
+        crate::background::fake_status_menu(handle, directory.path().to_owned(), true, cx);
+        assert!(!crate::background::should_close(window, cx));
+        handle
+    });
+    h.cx.run_until_parked();
+    h.cx.update(|_, cx| assert!(crate::background::is_hidden(cx)));
+    h.cx.update(|_, cx| {
+        crate::background::lose_status_icon(cx);
+        cx.defer(crate::background::observe_background_after_probe);
+    });
+    h.cx.run_until_parked();
+    h.cx.update(|window, cx| {
+        assert!(!crate::background::is_hidden(cx));
+        assert_eq!(window.window_handle(), gpui::AnyWindowHandle::from(handle));
+    });
+    h.model.read_with(h.cx, |model, _| {
+        assert_eq!(model.update_queue, queue);
+        assert_eq!(model.progress.get(&app), Some(&transfer));
+        assert!(model
+            .toasts
+            .iter()
+            .any(|toast| toast.text == hedgerow_ui_model::t(Locale::En, "background.unavailable")));
+    });
+    assert!(h.sent().is_empty());
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn reopen_request_waits_for_visibility_and_activation_with_a_lost_icon(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    show_overview_transfer(&mut h, None);
+    let profile = tempfile::tempdir().unwrap();
+    let handle = h.cx.update(|window, cx| {
+        let handle = window.window_handle().downcast::<RootView>().unwrap();
+        crate::background::fake_status_menu(handle, profile.path().to_owned(), true, cx);
+        assert!(!crate::background::should_close(window, cx));
+        gpui::AnyWindowHandle::from(handle)
+    });
+    h.cx.run_until_parked();
+    h.cx.deactivate_window();
+    let request = crate::background::publish_test_request(profile.path());
+    // The window is temporarily borrowed here. A poll must leave the request in place.
+    h.cx.update(|_, cx| crate::background::observe_background_after_probe(cx));
+    assert!(request.pending());
+    h.cx.update(|_, cx| {
+        crate::background::lose_status_icon(cx);
+        crate::background::fail_next_visibility_change(cx);
+        cx.defer(crate::background::observe_background_after_probe);
+    });
+    h.cx.run_until_parked();
+    assert!(request.pending());
+    h.cx.update(|_, cx| {
+        assert!(crate::background::is_hidden(cx));
+        assert_ne!(cx.active_window(), Some(handle));
+        cx.defer(crate::background::observe_background_after_probe);
+    });
+    h.cx.run_until_parked();
+    assert!(request.confirmed());
+    h.cx.update(|_, cx| {
+        assert!(!crate::background::is_hidden(cx));
+        assert_eq!(cx.active_window(), Some(handle));
+        assert_eq!(crate::background::status(cx), Some((true, false)));
+    });
+    h.model.read_with(h.cx, |model, _| {
+        assert!(model.apps_busy());
+        assert!(model
+            .toasts
+            .iter()
+            .any(|toast| toast.text == hedgerow_ui_model::t(Locale::En, "background.unavailable")));
+    });
+    assert!(h.sent().is_empty());
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn a_transient_reopen_acknowledgement_failure_does_not_steal_focus_again(cx: &mut TestAppContext) {
+    assert_acknowledgement_failure(cx, false);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn an_exhausted_reopen_acknowledgement_does_not_block_a_new_request(cx: &mut TestAppContext) {
+    assert_acknowledgement_failure(cx, true);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn assert_acknowledgement_failure(cx: &mut TestAppContext, permanent: bool) {
+    use crate::background;
+    let mut h = Harness::new(cx, Locale::En);
+    let profile = tempfile::tempdir().unwrap();
+    let launcher = h.cx.update(|window, cx| {
+        let launcher = window.window_handle().downcast::<RootView>().unwrap();
+        background::fake_status_menu(launcher, profile.path().to_owned(), true, cx);
+        background::fail_acknowledgements(if permanent { usize::MAX } else { 1 }, cx);
+        gpui::AnyWindowHandle::from(launcher)
+    });
+    let poll = |h: &mut Harness| {
+        h.cx.update(|_, cx| cx.defer(background::observe_background_after_probe));
+        h.cx.run_until_parked();
+    };
+
+    let first = background::publish_test_request(profile.path());
+    poll(&mut h);
+    assert!(first.pending());
+    h.cx.update(|_, cx| {
+        assert_eq!(background::reopen_counts(cx), (1, 1, 1));
+        assert_eq!(cx.active_window(), Some(launcher));
+    });
+
+    let (_, other) = cx.add_window_view(|_, _| gpui::EmptyView);
+    let other_window = other.update(|window, _| {
+        window.activate_window();
+        window.window_handle()
+    });
+    for _ in 0..5 {
+        poll(&mut h);
+    }
+    let acknowledgements = if permanent { 3 } else { 2 };
+    assert_eq!(first.confirmed(), !permanent);
+    h.cx.update(|_, cx| {
+        assert_eq!(background::reopen_counts(cx), (1, 1, acknowledgements));
+        assert_eq!(cx.active_window(), Some(other_window));
+        background::fail_acknowledgements(0, cx);
+    });
+
+    let next = background::publish_test_request(profile.path());
+    poll(&mut h);
+    assert!(next.confirmed());
+    h.cx.update(|_, cx| {
+        assert_eq!(background::reopen_counts(cx), (2, 2, acknowledgements + 1));
+        assert_eq!(cx.active_window(), Some(launcher));
+    });
+    assert!(h.sent().is_empty());
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn status_menu_retries_the_same_destination_and_restores_focus(cx: &mut TestAppContext) {
+    use crate::background;
+    let mut h = Harness::new(cx, Locale::En);
+    let profile = tempfile::tempdir().unwrap();
+    h.push(Event::State(state()));
+    h.cx.update(|window, cx| {
+        let launcher = window.window_handle().downcast::<RootView>().unwrap();
+        background::fake_status_menu(launcher, profile.path().to_owned(), true, cx);
+    });
+    for destination in [None, Some(Page::Settings), Some(Page::Updates)] {
+        h.root(|root, cx| root.go(Page::AllApps, cx));
+        h.draw();
+        h.cx.dispatch_action(actions::FocusSearch);
+        h.draw();
+        h.cx.update(|window, cx| assert!(!background::should_close(window, cx)));
+        h.cx.run_until_parked();
+        h.cx.deactivate_window();
+        let (shows, activations, _) = h.cx.update(|_, cx| {
+            background::fail_visibility_changes(1, cx);
+            background::queue_test_open(destination.clone(), cx);
+            cx.defer(background::observe_background_after_probe);
+            background::reopen_counts(cx)
+        });
+        h.cx.run_until_parked();
+        assert!(h.root(|root, _| root.page == Page::AllApps));
+        h.cx.update(|_, cx| {
+            assert!(background::is_hidden(cx));
+            assert_eq!(background::reopen_counts(cx), (shows + 1, activations, 0));
+            cx.defer(background::observe_background_after_probe);
+        });
+        h.cx.run_until_parked();
+        h.draw();
+        let plain = destination.is_none();
+        assert!(h.root(|root, _| root.page == destination.unwrap_or(Page::AllApps)));
+        h.cx.update(|window, cx| {
+            let root = h.root.read(cx);
+            let focus = if plain {
+                &root.search_focus
+            } else {
+                &root.focus
+            };
+            assert!(focus.is_focused(window));
+            assert!(!background::is_hidden(cx));
+            assert_eq!(
+                background::reopen_counts(cx),
+                (shows + 2, activations + 1, 0)
+            );
+            cx.defer(background::observe_background_after_probe);
+        });
+        h.cx.run_until_parked();
+        h.cx.update(|_, cx| {
+            assert_eq!(
+                background::reopen_counts(cx),
+                (shows + 2, activations + 1, 0)
+            )
+        });
+    }
+    assert!(h.sent().is_empty());
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn a_permanent_menu_show_failure_warns_once_and_allows_a_new_choice(cx: &mut TestAppContext) {
+    use crate::background;
+    let mut h = Harness::new(cx, Locale::En);
+    let profile = tempfile::tempdir().unwrap();
+    h.cx.update(|window, cx| {
+        let launcher = window.window_handle().downcast::<RootView>().unwrap();
+        background::fake_status_menu(launcher, profile.path().to_owned(), true, cx);
+        assert!(!background::should_close(window, cx));
+    });
+    h.cx.run_until_parked();
+    let poll = |h: &mut Harness| {
+        h.cx.update(|_, cx| cx.defer(background::observe_background_after_probe));
+        h.cx.run_until_parked();
+    };
+    h.cx.update(|_, cx| {
+        background::fail_visibility_changes(2, cx);
+        background::queue_test_open(Some(Page::Settings), cx);
+    });
+    poll(&mut h);
+    assert!(!cx.has_pending_prompt());
+    poll(&mut h);
+    for _ in 0..3 {
+        poll(&mut h);
+    }
+    assert_eq!(
+        cx.pending_prompt().unwrap().0,
+        hedgerow_ui_model::t(Locale::En, "background.show_failed"),
+    );
+    h.cx.update(|_, cx| {
+        assert!(background::is_hidden(cx));
+        assert_eq!(background::reopen_counts(cx), (2, 0, 0));
+    });
+    assert!(h.root(|root, _| root.page == Page::Home));
+    cx.simulate_prompt_answer(hedgerow_ui_model::t(Locale::En, "common.close"));
+    h.cx.run_until_parked();
+    assert!(!cx.has_pending_prompt());
+
+    h.cx.update(|_, cx| background::queue_test_open(Some(Page::Updates), cx));
+    poll(&mut h);
+    h.draw();
+    assert!(h.root(|root, _| root.page == Page::Updates));
+    h.cx.update(|window, cx| {
+        assert!(!background::is_hidden(cx));
+        assert!(h.root.read(cx).focus.is_focused(window));
+        assert_eq!(background::reopen_counts(cx), (3, 1, 0));
+    });
+    assert!(h.sent().is_empty());
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn status_menu_open_preserves_search_and_updates_restores_keyboard_navigation(
+    cx: &mut TestAppContext,
+) {
+    let mut h = Harness::new(cx, Locale::En);
+    let profile = tempfile::tempdir().unwrap();
+    h.push(Event::State(state()));
+    h.root(|root, cx| root.go(Page::AllApps, cx));
+    h.draw();
+    h.cx.dispatch_action(actions::FocusSearch);
+    h.draw();
+    h.cx.update(|window, cx| {
+        let handle = window.window_handle().downcast::<RootView>().unwrap();
+        crate::background::fake_status_menu(handle, profile.path().to_owned(), true, cx);
+        assert!(!crate::background::should_close(window, cx));
+    });
+    h.cx.run_until_parked();
+    h.cx.update(|_, cx| cx.defer(crate::background::reopen));
+    h.cx.run_until_parked();
+    assert!(h
+        .cx
+        .update(|window, cx| h.root.read(cx).search_focus.is_focused(window)));
+
+    h.cx.update(|_, cx| cx.defer(crate::background::open_updates));
+    h.cx.run_until_parked();
+    h.draw();
+    assert!(h.root(|root, _| matches!(root.page, Page::Updates)));
+    assert!(h
+        .cx
+        .update(|window, cx| h.root.read(cx).focus.is_focused(window)));
+    h.cx.simulate_keystrokes("tab");
+    assert!(h.cx.update(|window, cx| {
+        let focus = &h.root.read(cx).focus;
+        focus.contains_focused(window, cx) && !focus.is_focused(window)
+    }));
+    assert!(h.sent().is_empty());
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn status_menu_navigation_keeps_an_open_dialog_focused_until_escape(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    let profile = tempfile::tempdir().unwrap();
+    h.push(Event::State(state()));
+    h.root(|root, cx| {
+        root.go(Page::AllApps, cx);
+        root.on_uninstall_requested(&id("patient-partridge"), cx);
+    });
+    h.draw();
+    h.cx.run_until_parked();
+    let focused = focused_overlay_button(&mut h);
+    assert!(focused.is_some());
+    h.cx.update(|window, cx| {
+        let handle = window.window_handle().downcast::<RootView>().unwrap();
+        crate::background::fake_status_menu(handle, profile.path().to_owned(), true, cx);
+        cx.defer(crate::background::open_updates);
+    });
+    h.cx.run_until_parked();
+    h.draw();
+    assert_eq!(focused_overlay_button(&mut h), focused);
+    h.cx.simulate_keystrokes("escape");
+    h.draw();
+    h.cx.run_until_parked();
+    assert!(h
+        .cx
+        .update(|window, cx| h.root.read(cx).focus.is_focused(window)));
+    assert!(h.sent().is_empty());
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn poll_notification_adapter(h: &mut Harness) {
+    h.cx.update(|window, cx| {
+        let handle = window.window_handle().downcast::<RootView>().unwrap();
+        cx.defer(move |cx| crate::notifications::poll(handle, cx));
+    });
+    h.cx.run_until_parked();
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn checked_notification_offer() -> LauncherState {
+    let mut checked = state();
+    checked.apps[1].entry.latest_version = ver("0.4.0");
+    checked.update_check.last_success = Some(fixture_now());
+    checked
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn acknowledge_refresh(h: &mut Harness, complete: &LauncherState) {
+    let mut checking = complete.clone();
+    checking.update_check.status = UpdateCheckStatus::Checking;
+    h.push(Event::State(checking));
+    h.push(Event::RefreshHandled);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn assert_stale_state_during_refresh(cx: &mut TestAppContext, failure_first: bool) {
+    use crate::notifications::tests::Fake;
+    let mut h = Harness::new(cx, Locale::En);
+    let profile = tempfile::tempdir().unwrap();
+    let mut fake = h.cx.update(|_, cx| Fake::setup(profile.path(), true, cx));
+    let tag = "patient-partridge@0.4.0";
+    let mut checked = checked_notification_offer();
+    h.push(Event::State(checked.clone()));
+    poll_notification_adapter(&mut h);
+    fake.take_post(tag);
+    let stale = fake.hold();
+    h.root(|root, cx| root.send(Command::Refresh, cx));
+    assert!(!stale.can_submit()); // Never claimed by the native adapter.
+
+    let old_failure = |h: &mut Harness| {
+        fake.result_for(&stale, false);
+        h.push(Event::Failed {
+            id: None,
+            err: OpError::new(OpErrorKind::SignatureInvalid, "old check"),
+        });
+        poll_notification_adapter(h);
+        fake.assert_no_post();
+    };
+    if failure_first {
+        old_failure(&mut h);
+    }
+    h.push(Event::State(checked.clone()));
+    poll_notification_adapter(&mut h);
+    fake.assert_no_post();
+    if !failure_first {
+        old_failure(&mut h);
+    }
+    assert!(h.model.read_with(h.cx, |model, _| model.is_refreshing()));
+    assert!(Fake::saved(profile.path()).is_empty());
+
+    checked.update_check.generation += 1;
+    acknowledge_refresh(&mut h, &checked);
+    poll_notification_adapter(&mut h);
+    fake.assert_no_post();
+    let mut rejected = checked.clone();
+    rejected.update_check.status = UpdateCheckStatus::Failed(OpErrorKind::SignatureInvalid);
+    h.push(Event::State(rejected));
+    poll_notification_adapter(&mut h);
+    fake.assert_no_post();
+    assert!(!h.model.read_with(h.cx, |model, _| model.is_refreshing()));
+
+    h.root(|root, cx| root.send(Command::Refresh, cx));
+    checked.update_check.generation += 1;
+    acknowledge_refresh(&mut h, &checked);
+    h.push(Event::State(checked));
+    poll_notification_adapter(&mut h);
+    fake.take_post(tag);
+    assert!(Fake::saved(profile.path()).is_empty());
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn stale_refresh_state_after_old_notification_failure_cannot_rearm_it(cx: &mut TestAppContext) {
+    assert_stale_state_during_refresh(cx, true);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn stale_refresh_state_before_old_notification_failure_cannot_rearm_it(cx: &mut TestAppContext) {
+    assert_stale_state_during_refresh(cx, false);
+}
+
+#[gpui::test]
+fn refresh_with_a_closed_command_channel_does_not_leave_checking_active(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.commands.close();
+    h.root(|root, cx| root.send(Command::Refresh, cx));
+    assert!(!h.model.read_with(h.cx, |model, _| model.is_refreshing()));
+}
+
+#[gpui::test]
+fn an_automatic_check_that_finishes_before_manual_admission_cannot_clear_it(
+    cx: &mut TestAppContext,
+) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.root(|root, cx| root.send(Command::Refresh, cx));
+
+    let mut automatic = state();
+    automatic.update_check.generation += 1;
+    automatic.update_check.status = UpdateCheckStatus::Checking;
+    h.push(Event::State(automatic.clone()));
+    automatic.update_check.status = UpdateCheckStatus::Complete;
+    h.push(Event::State(automatic));
+    assert!(h.model.read_with(h.cx, |model, _| model.is_refreshing()));
+
+    let mut manual = state();
+    manual.update_check.generation += 2;
+    manual.update_check.status = UpdateCheckStatus::Checking;
+    h.push(Event::State(manual.clone()));
+    h.push(Event::RefreshHandled);
+    assert!(h.model.read_with(h.cx, |model, _| model.is_refreshing()));
+    manual.update_check.status = UpdateCheckStatus::Incomplete;
+    h.push(Event::State(manual));
+    assert!(!h.model.read_with(h.cx, |model, _| model.is_refreshing()));
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn assert_local_notification_failure_waits_for_the_next_check(
+    cx: &mut TestAppContext,
+    fail_id: bool,
+) {
+    use crate::notifications::tests::Fake;
+    let mut h = Harness::new(cx, Locale::En);
+    let profile = tempfile::tempdir().unwrap();
+    let mut fake = h.cx.update(|_, cx| Fake::setup(profile.path(), true, cx));
+    if fail_id {
+        h.cx.update(|_, cx| Fake::fail_id(true, cx));
+    } else {
+        fake.disconnect();
+    }
+    let mut checked = checked_notification_offer();
+    h.push(Event::State(checked.clone()));
+    for _ in 0..4 {
+        poll_notification_adapter(&mut h);
+    }
+    assert_eq!(h.cx.update(|_, cx| Fake::attempts(cx)), 1);
+    fake.assert_no_post();
+    assert!(Fake::saved(profile.path()).is_empty());
+
+    if fail_id {
+        h.cx.update(|_, cx| Fake::fail_id(false, cx));
+    } else {
+        h.cx.update(|_, cx| fake.reconnect(cx));
+    }
+    h.push(Event::State(checked.clone()));
+    poll_notification_adapter(&mut h);
+    assert_eq!(h.cx.update(|_, cx| Fake::attempts(cx)), 1);
+    fake.assert_no_post();
+
+    h.root(|root, cx| root.send(Command::Refresh, cx));
+    checked.update_check.generation += 1; // The clock deliberately has the same timestamp.
+    acknowledge_refresh(&mut h, &checked);
+    h.push(Event::State(checked));
+    poll_notification_adapter(&mut h);
+    assert_eq!(h.cx.update(|_, cx| Fake::attempts(cx)), 2);
+    fake.take_post("patient-partridge@0.4.0");
+    assert!(Fake::saved(profile.path()).is_empty());
+    fake.result(true);
+    poll_notification_adapter(&mut h);
+    assert_eq!(
+        Fake::saved(profile.path()),
+        ["patient-partridge@0.4.0".into()].into()
+    );
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn notification_channel_closure_limits_attempts_to_once_per_check(cx: &mut TestAppContext) {
+    assert_local_notification_failure_waits_for_the_next_check(cx, false);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn notification_id_failure_limits_attempts_to_once_per_check(cx: &mut TestAppContext) {
+    assert_local_notification_failure_waits_for_the_next_check(cx, true);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn pending_notifications_are_cancelled_when_the_verified_offer_stops_qualifying(
+    cx: &mut TestAppContext,
+) {
+    use crate::notifications::{self, tests::Fake};
+    let mut h = Harness::new(cx, Locale::En);
+    let tag = "patient-partridge@0.4.0";
+    enum Change {
+        Expire,
+        Replace,
+        Reject,
+        Install,
+        Disable,
+    }
+    for change in [
+        Change::Expire,
+        Change::Replace,
+        Change::Reject,
+        Change::Install,
+        Change::Disable,
+    ] {
+        let profile = tempfile::tempdir().unwrap();
+        let mut fake = h.cx.update(|_, cx| Fake::setup(profile.path(), true, cx));
+        let mut checked = checked_notification_offer();
+        h.push(Event::State(checked.clone()));
+        poll_notification_adapter(&mut h);
+        fake.take_post(tag);
+        assert!(fake.can_submit());
+        match change {
+            Change::Expire => {
+                checked.catalog.as_mut().unwrap().expires_at =
+                    "2026-12-13T13:00:00Z".parse().unwrap();
+                h.push(Event::State(checked));
+            }
+            Change::Replace => {
+                let mut newer = card(
+                    "patient-partridge",
+                    "Patient Partridge",
+                    Some("0.3.0"),
+                    "0.5.0",
+                );
+                newer.entry.latest_version = ver("0.5.0");
+                checked.apps[1] = newer;
+                checked.update_check.checked.clear();
+                h.push(Event::State(checked));
+            }
+            Change::Reject => {
+                checked.update_check.status =
+                    UpdateCheckStatus::Failed(OpErrorKind::SignatureInvalid);
+                h.push(Event::State(checked));
+            }
+            Change::Install => {
+                checked.apps[1] = card(
+                    "patient-partridge",
+                    "Patient Partridge",
+                    Some("0.4.0"),
+                    "0.4.0",
+                );
+                h.push(Event::State(checked));
+            }
+            Change::Disable => h.cx.update(|_, cx| notifications::set_enabled(false, cx)),
+        }
+        assert!(!fake.can_submit());
+        // A platform completion can race cancellation. It cannot make a stale offer durable.
+        fake.result(true);
+        poll_notification_adapter(&mut h);
+        assert!(Fake::saved(profile.path()).is_empty());
+        fake.assert_no_post();
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn an_active_app_does_not_suppress_another_eligible_notification(cx: &mut TestAppContext) {
+    use crate::notifications::tests::Fake;
+    let mut h = Harness::new(cx, Locale::En);
+    let profile = tempfile::tempdir().unwrap();
+    let mut checked = checked_notification_offer();
+    checked.apps[0] = card("nimble-newt", "Nimble Newt", Some("0.3.0"), "0.4.0");
+    checked.apps[0].entry.latest_version = ver("0.4.0");
+    checked.update_check.checked.insert(id("nimble-newt"));
+    h.push(Event::State(checked));
+    h.push(Event::InstallSlot(Some(id("patient-partridge"))));
+    let mut fake = h.cx.update(|_, cx| Fake::setup(profile.path(), true, cx));
+    poll_notification_adapter(&mut h);
+    fake.take_post("nimble-newt@0.4.0");
+    fake.assert_no_post();
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn orderly_shutdown_saves_a_late_acceptance_even_without_another_poll(cx: &mut TestAppContext) {
+    assert_notification_shutdown(cx, false);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn orderly_shutdown_removes_an_acceptance_after_a_queued_late_failure(cx: &mut TestAppContext) {
+    assert_notification_shutdown(cx, true);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn assert_notification_shutdown(cx: &mut TestAppContext, late_failure: bool) {
+    use crate::notifications::tests::Fake;
+    let mut h = Harness::new(cx, Locale::En);
+    let profile = tempfile::tempdir().unwrap();
+    let mut fake = h.cx.update(|_, cx| Fake::setup(profile.path(), true, cx));
+    let tag = "patient-partridge@0.4.0";
+    let mut checked = checked_notification_offer();
+    h.push(Event::State(checked.clone()));
+    poll_notification_adapter(&mut h);
+    fake.take_post(tag);
+    fake.begin_submit();
+
+    // The native submission reply is still pending past the old five-second limit.
+    h.cx.executor()
+        .advance_clock(std::time::Duration::from_secs(6));
+    checked.update_check.last_success = Some("2026-12-14T12:01:00Z".parse().unwrap());
+    h.push(Event::State(checked));
+    poll_notification_adapter(&mut h);
+    fake.assert_no_post();
+    assert!(Fake::saved(profile.path()).is_empty());
+    fake.result(true);
+    if late_failure {
+        poll_notification_adapter(&mut h);
+        assert_eq!(Fake::saved(profile.path()), [tag.to_owned()].into());
+        fake.result(false);
+    }
+
+    cx.quit(); // GPUI's real shutdown observers run here, without the desktop poll.
+    if late_failure {
+        assert!(Fake::saved(profile.path()).is_empty());
+    } else {
+        assert_eq!(Fake::saved(profile.path()), [tag.to_owned()].into());
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn assert_notification_refresh_order(cx: &mut TestAppContext, accept_first: bool, shutdown: bool) {
+    use crate::notifications::tests::Fake;
+    let mut h = Harness::new(cx, Locale::En);
+    let profile = tempfile::tempdir().unwrap();
+    let mut fake = h.cx.update(|_, cx| Fake::setup(profile.path(), true, cx));
+    h.root(|root, cx| {
+        root.send(
+            Command::SetCatalogInterval(hedgerow_backend::CatalogInterval::Off),
+            cx,
+        )
+    });
+    let mut checked = checked_notification_offer();
+    let tag = "patient-partridge@0.4.0";
+    h.push(Event::State(checked.clone()));
+    poll_notification_adapter(&mut h);
+    fake.take_post(tag);
+    fake.begin_submit();
+
+    if accept_first {
+        fake.result(true); // OS acceptance is queued but the launcher has not polled it.
+    }
+    h.root(|root, cx| root.send(Command::Refresh, cx));
+    if !accept_first {
+        fake.result(true);
+    }
+
+    if shutdown {
+        cx.quit();
+    } else {
+        poll_notification_adapter(&mut h);
+        if accept_first {
+            assert!(fake.dismissals().is_empty());
+        } else {
+            assert_eq!(fake.dismissals(), [fake.identifier()]);
+        }
+        checked.update_check.last_success = Some("2026-12-14T12:02:00Z".parse().unwrap());
+        acknowledge_refresh(&mut h, &checked);
+        h.push(Event::State(checked));
+        poll_notification_adapter(&mut h);
+        if accept_first {
+            assert!(fake.dismissals().is_empty());
+        } else {
+            fake.take_post(tag);
+        }
+    }
+    assert_eq!(
+        Fake::saved(profile.path()),
+        if accept_first {
+            [tag.to_owned()].into()
+        } else {
+            Default::default()
+        }
+    );
+    if !shutdown {
+        assert_eq!(
+            h.sent(),
+            [
+                Command::SetCatalogInterval(hedgerow_backend::CatalogInterval::Off),
+                Command::Refresh,
+            ]
+        );
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn a_queued_notification_acceptance_survives_the_next_refresh(cx: &mut TestAppContext) {
+    assert_notification_refresh_order(cx, true, false);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn refresh_cancellation_precedes_a_late_acceptance(cx: &mut TestAppContext) {
+    assert_notification_refresh_order(cx, false, false);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn shutdown_persists_an_acceptance_that_preceded_refresh(cx: &mut TestAppContext) {
+    assert_notification_refresh_order(cx, true, true);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn shutdown_ignores_an_acceptance_that_followed_refresh_cancellation(cx: &mut TestAppContext) {
+    assert_notification_refresh_order(cx, false, true);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn assert_late_notification_reply_isolated(cx: &mut TestAppContext, accepted_late: bool) {
+    use crate::notifications::tests::Fake;
+    let mut h = Harness::new(cx, Locale::En);
+    let profile = tempfile::tempdir().unwrap();
+    let mut fake = h.cx.update(|_, cx| Fake::setup(profile.path(), true, cx));
+    h.root(|root, cx| {
+        root.send(
+            Command::SetCatalogInterval(hedgerow_backend::CatalogInterval::Off),
+            cx,
+        )
+    });
+    let mut checked = checked_notification_offer();
+    let tag = "patient-partridge@0.4.0";
+    h.push(Event::State(checked.clone()));
+    poll_notification_adapter(&mut h);
+    fake.take_post(tag);
+    fake.begin_submit();
+    let old = fake.hold();
+    h.root(|root, cx| root.send(Command::Refresh, cx));
+    checked.update_check.last_success = Some("2026-12-14T12:02:00Z".parse().unwrap());
+    acknowledge_refresh(&mut h, &checked);
+    h.push(Event::State(checked));
+    poll_notification_adapter(&mut h);
+    fake.take_post(tag); // The older request is still waiting for an OS reply.
+    let newer = fake.identifier();
+    assert_ne!(newer, old.identifier());
+    assert_eq!(fake.dismissals(), [old.identifier()]);
+    fake.result(true);
+    fake.result_for(&old, accepted_late);
+    poll_notification_adapter(&mut h);
+    assert_eq!(fake.dismissals(), [old.identifier()]);
+    poll_notification_adapter(&mut h);
+    assert!(fake.dismissals().is_empty());
+    assert_eq!(Fake::saved(profile.path()), [tag.to_owned()].into());
+    assert_eq!(
+        h.sent(),
+        [
+            Command::SetCatalogInterval(hedgerow_backend::CatalogInterval::Off),
+            Command::Refresh,
+        ]
+    );
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn a_late_notification_acceptance_dismisses_only_the_superseded_ticket(cx: &mut TestAppContext) {
+    assert_late_notification_reply_isolated(cx, true);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn a_late_notification_failure_cannot_remove_the_replacement(cx: &mut TestAppContext) {
+    assert_late_notification_reply_isolated(cx, false);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn assert_requested_queue_apps_are_ineligible(cx: &mut TestAppContext, retry: bool) {
+    use crate::notifications::tests::Fake;
+    let mut h = Harness::new(cx, Locale::En);
+    let profile = tempfile::tempdir().unwrap();
+    let mut fake = h.cx.update(|_, cx| Fake::setup(profile.path(), true, cx));
+    let mut checked = checked_notification_offer();
+    checked.apps[0] = card("nimble-newt", "Nimble Newt", Some("0.3.0"), "0.4.0");
+    checked.apps[0].entry.latest_version = ver("0.4.0");
+    checked.update_check.checked.insert(id("nimble-newt"));
+    h.push(Event::State(checked));
+    let update = |app| AppUpdate {
+        id: id(app),
+        version: ver("0.4.0"),
+    };
+    if retry {
+        h.push(Event::UpdateQueue(UpdateQueue {
+            items: vec![
+                QueueItem {
+                    update: update("patient-partridge"),
+                    status: QueueItemStatus::Stopped,
+                },
+                QueueItem {
+                    update: update("nimble-newt"),
+                    status: QueueItemStatus::Updated,
+                },
+            ],
+            ..UpdateQueue::default()
+        }));
+    }
+    poll_notification_adapter(&mut h);
+    fake.take_post("nimble-newt@0.4.0");
+    let peer = fake.hold();
+    let selected = "patient-partridge@0.4.0";
+    fake.take_post(selected);
+    let prior = fake.hold();
+
+    let command = if retry {
+        Command::RetryUpdates
+    } else {
+        Command::StartUpdates(vec![update("patient-partridge")])
+    };
+    h.root(|root, cx| root.send(command.clone(), cx));
+    assert_eq!(h.sent(), std::slice::from_ref(&command));
+    assert!(!prior.can_submit());
+    assert!(peer.can_submit());
+    poll_notification_adapter(&mut h);
+    fake.assert_no_post();
+    // No request was submitted, so a rejection releases the same checked offer.
+    h.push(Event::UpdateQueueRejected(OpErrorKind::Busy));
+    poll_notification_adapter(&mut h);
+    fake.take_post(selected);
+    assert_eq!(fake.dismissals(), [prior.identifier()]);
+    assert!(peer.can_submit());
+    poll_notification_adapter(&mut h);
+    assert!(fake.dismissals().is_empty());
+
+    let replacement = fake.hold();
+    h.root(|root, cx| root.send(command.clone(), cx));
+    assert_eq!(h.sent(), [command]);
+    assert!(!replacement.can_submit());
+    h.push(Event::UpdateQueue(UpdateQueue {
+        active: true,
+        items: vec![QueueItem {
+            update: update("patient-partridge"),
+            status: QueueItemStatus::Waiting,
+        }],
+        ..UpdateQueue::default()
+    }));
+    assert!(!replacement.can_submit());
+    assert!(peer.can_submit());
+    poll_notification_adapter(&mut h);
+    fake.assert_no_post();
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn starting_a_queue_holds_only_the_selected_notification_offers(cx: &mut TestAppContext) {
+    assert_requested_queue_apps_are_ineligible(cx, false);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn retrying_a_queue_holds_only_retryable_notification_offers(cx: &mut TestAppContext) {
+    assert_requested_queue_apps_are_ineligible(cx, true);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn notification_acceptance_retries_after_refusal_and_only_opens_updates(cx: &mut TestAppContext) {
+    use crate::notifications::{self, tests::Fake};
+    use gpui::SystemNotificationResponse;
+
+    let mut h = Harness::new(cx, Locale::En);
+    let profile = tempfile::tempdir().unwrap();
+    let mut fake = h.cx.update(|window, cx| {
+        let window = window.window_handle().downcast::<RootView>().unwrap();
+        crate::background::fake_status_menu(window, profile.path().to_owned(), true, cx);
+        Fake::setup(profile.path(), false, cx)
+    });
+    let mut checked = checked_notification_offer();
+    h.push(Event::State(checked.clone()));
+    poll_notification_adapter(&mut h);
+    fake.assert_no_post();
+
+    h.cx.update(|_, cx| notifications::set_enabled(true, cx));
+    let mut incomplete = checked.clone();
+    incomplete.update_check.status = UpdateCheckStatus::Incomplete;
+    h.push(Event::State(incomplete));
+    poll_notification_adapter(&mut h);
+    let mut expired = checked.clone();
+    expired.catalog.as_mut().unwrap().expires_at = "2026-12-13T13:00:00Z".parse().unwrap();
+    h.push(Event::State(expired));
+    poll_notification_adapter(&mut h);
+    let mut unsigned = checked.clone();
+    unsigned.apps[1].entry.latest_version = ver("0.3.5");
+    unsigned.update_check.last_success = Some("2026-12-14T11:59:00Z".parse().unwrap());
+    h.push(Event::State(unsigned));
+    poll_notification_adapter(&mut h);
+    fake.assert_no_post();
+
+    let tag = "patient-partridge@0.4.0";
+    h.push(Event::State(checked.clone()));
+    poll_notification_adapter(&mut h);
+    fake.take_post(tag);
+    poll_notification_adapter(&mut h);
+    fake.assert_no_post();
+    assert!(Fake::saved(profile.path()).is_empty());
+    fake.result(false);
+    poll_notification_adapter(&mut h);
+    poll_notification_adapter(&mut h);
+    fake.assert_no_post();
+    assert!(Fake::saved(profile.path()).is_empty());
+
+    checked.update_check.last_success = Some("2026-12-14T12:01:00Z".parse().unwrap());
+    h.push(Event::State(checked.clone()));
+    poll_notification_adapter(&mut h);
+    fake.take_post(tag);
+    fake.result(true);
+    poll_notification_adapter(&mut h);
+    assert_eq!(Fake::saved(profile.path()), [tag.to_owned()].into());
+
+    // Windows can report a failure asynchronously, even after Show accepted the request.
+    fake.result(false);
+    poll_notification_adapter(&mut h);
+    fake.assert_no_post();
+    assert!(Fake::saved(profile.path()).is_empty());
+    checked.update_check.last_success = Some("2026-12-14T12:02:00Z".parse().unwrap());
+    h.push(Event::State(checked.clone()));
+    poll_notification_adapter(&mut h);
+    fake.take_post(tag);
+    fake.result(true);
+    poll_notification_adapter(&mut h);
+    checked.update_check.last_success = Some("2026-12-14T12:03:00Z".parse().unwrap());
+    h.push(Event::State(checked));
+    poll_notification_adapter(&mut h);
+    fake.assert_no_post();
+
+    let known = fake.identifier();
+    let click = |key: &str| SystemNotificationResponse {
+        tag: key.to_owned().into(),
+        action_id: None,
+    };
+    cx.simulate_system_notification_response(click("unknown@0.4.0"));
+    h.cx.run_until_parked();
+    assert!(h.root(|root, _| matches!(root.page, Page::Home)));
+    h.cx.update(|_, cx| notifications::set_enabled(false, cx));
+    cx.simulate_system_notification_response(click(&known));
+    h.cx.run_until_parked();
+    assert!(h.root(|root, _| matches!(root.page, Page::Home)));
+    h.cx.update(|_, cx| notifications::set_enabled(true, cx));
+    cx.simulate_system_notification_response(click(&known));
+    h.cx.run_until_parked();
+    assert!(h.root(|root, _| matches!(root.page, Page::Updates)));
+    assert!(h.sent().is_empty());
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn unreadable_local_stores_stay_untouched_and_show_separate_settings_rows(cx: &mut TestAppContext) {
+    use crate::local_storage::{self, Problem, Store};
+    let mut h = Harness::new(cx, Locale::Nb);
+    let profile = tempfile::tempdir().unwrap();
+    let path = profile.path();
+    std::fs::write(path.join("launcher-preferences.json"), "invalid json").unwrap();
+    std::fs::write(path.join("favorite-apps.json"), vec![b' '; 16 * 1024 + 1]).unwrap();
+    std::fs::create_dir(path.join("update-history.json")).unwrap();
+    std::fs::write(path.join("accepted-notifications.json"), "[] broken").unwrap();
+    h.cx.update(|_, cx| {
+        crate::preferences::setup(path, Locale::Nb, cx);
+        crate::favorites::setup(path, cx);
+        crate::history::setup(path, cx);
+        crate::notifications::tests::Fake::setup(path, true, cx);
+        assert_eq!(
+            local_storage::problems(cx).collect::<Vec<_>>(),
+            [
+                (Store::Preferences, Problem::Read),
+                (Store::Favorites, Problem::Read),
+                (Store::History, Problem::Read),
+                (Store::Notifications, Problem::Read),
+            ]
+        );
+    });
+    h.root(|root, cx| root.go(Page::Settings, cx));
+    h.draw();
+    for selector in [
+        "storage-preferences.title",
+        "storage-favorites.title",
+        "storage-history.title",
+        "storage-notifications.title",
+    ] {
+        assert!(h.cx.debug_bounds(selector).is_some());
+    }
+    assert_eq!(
+        std::fs::read(path.join("launcher-preferences.json")).unwrap(),
+        b"invalid json"
+    );
+    assert_eq!(
+        std::fs::metadata(path.join("favorite-apps.json"))
+            .unwrap()
+            .len(),
+        16 * 1024 + 1
+    );
+    assert!(path.join("update-history.json").is_dir());
+    assert_eq!(
+        std::fs::read(path.join("accepted-notifications.json")).unwrap(),
+        b"[] broken"
+    );
+}
+
+#[gpui::test]
+fn unwritable_history_is_reported_without_keeping_the_update_busy(cx: &mut TestAppContext) {
+    use crate::local_storage::{self, Problem, Store};
+    let mut h = Harness::new(cx, Locale::En);
+    let profile = tempfile::tempdir().unwrap();
+    let entry = profile.path().join("update-history.json");
+    let app = id("patient-partridge");
+    h.cx.update(|_, cx| crate::history::setup(profile.path(), cx));
+    std::fs::create_dir(&entry).unwrap();
+    h.push(Event::State(state()));
+    h.root(|root, cx| root.on_primary(&app, cx));
+    h.push(Event::Done { id: app });
+    h.model
+        .read_with(h.cx, |model, _| assert!(!model.apps_busy()));
+    h.cx.update(|_, cx| {
+        assert_eq!(
+            local_storage::problems(cx).collect::<Vec<_>>(),
+            [(Store::History, Problem::Write)]
+        );
+        assert!(crate::history::entries(cx).unwrap().is_empty());
+    });
+    h.root(|root, cx| root.go(Page::Settings, cx));
+    h.draw();
+    assert!(h.cx.debug_bounds("storage-history.title").is_some());
+    assert!(entry.is_dir());
+}
+
+#[gpui::test]
+fn update_failure_history_writes_versions_without_raw_error_details(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    let profile = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let app = id("patient-partridge");
+    h.cx.update(|_, cx| crate::history::setup(profile.path(), cx));
+    h.push(Event::State(state()));
+    let outcome = || Event::Failed {
+        id: Some(app.clone()),
+        err: OpError::new(OpErrorKind::PermissionDenied, "fixture-private-detail"),
+    };
+    h.root(|root, cx| root.on_primary(&app, cx));
+    assert_eq!(
+        h.sent(),
+        [Command::Update(AppUpdate {
+            id: app.clone(),
+            version: ver("0.4.0")
+        })]
+    );
+    h.push(outcome());
+    h.push(outcome());
+    let file = profile.path().join("update-history.json");
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert!(!saved.contains("fixture-private-detail"));
+    let row = crate::history::Entry {
+        app: app.clone(),
+        from: Some("0.3.0".into()),
+        to: "0.4.0".into(),
+        outcome: crate::history::Outcome::Failed,
+        reason: Some(crate::history::FailureReason::Permission),
+        at: fixture_now().to_string(),
+    };
+    assert_eq!(
+        serde_json::from_str::<Vec<crate::history::Entry>>(&saved).unwrap(),
+        std::slice::from_ref(&row)
+    );
+
+    h.root(|root, cx| root.on_primary(&app, cx));
+    h.push(outcome());
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Vec<crate::history::Entry>>(&saved).unwrap(),
+        [row.clone(), row]
+    );
+    h.cx.update(|_, cx| {
+        crate::history::setup(other.path(), cx);
+        assert!(crate::history::entries(cx).unwrap().is_empty());
+    });
+    assert!(!other.path().join("update-history.json").exists());
+}
+
+#[gpui::test]
+fn queued_history_retains_a_typed_failure_and_distinct_retry_results(cx: &mut TestAppContext) {
+    use crate::history::{Entry, FailureReason, Outcome};
+    let mut h = Harness::new(cx, Locale::En);
+    let profile = tempfile::tempdir().unwrap();
+    h.cx.update(|_, cx| crate::history::setup(profile.path(), cx));
+    h.push(Event::State(state()));
+    let app = id("patient-partridge");
+    let queue = |first, second| {
+        Event::UpdateQueue(UpdateQueue {
+            items: vec![
+                QueueItem {
+                    update: AppUpdate {
+                        id: app.clone(),
+                        version: ver("0.4.0"),
+                    },
+                    status: first,
+                },
+                QueueItem {
+                    update: AppUpdate {
+                        id: id("nimble-newt"),
+                        version: ver("0.5.0"),
+                    },
+                    status: second,
+                },
+            ],
+            ..UpdateQueue::default()
+        })
+    };
+    use QueueItemStatus as Status;
+    h.push(queue(Status::Running, Status::Waiting));
+    h.push(queue(
+        Status::Failed(OpErrorKind::DiskFull),
+        Status::Stopped,
+    ));
+    h.push(queue(
+        Status::Failed(OpErrorKind::DiskFull),
+        Status::Stopped,
+    ));
+    h.push(queue(Status::Running, Status::Waiting));
+    h.push(queue(Status::Updated, Status::Running));
+    h.push(queue(Status::Updated, Status::OfferChanged));
+    let raw = std::fs::read(profile.path().join("update-history.json")).unwrap();
+    let entries: Vec<Entry> = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .map(|row| (row.outcome, row.reason))
+            .collect::<Vec<_>>(),
+        [
+            (Outcome::Changed, None),
+            (Outcome::Updated, None),
+            (Outcome::Stopped, None),
+            (Outcome::Failed, Some(FailureReason::DiskSpace)),
+        ]
+    );
+    for locale in [Locale::En, Locale::Nb] {
+        assert_ne!(
+            hedgerow_ui_model::t(locale, FailureReason::DiskSpace.label()),
+            FailureReason::DiskSpace.label()
+        );
+    }
+}
+
+#[gpui::test]
+fn an_uninstall_blocks_favorites_and_quit_until_its_terminal_event(cx: &mut TestAppContext) {
+    cx.update(crate::background::bind_quit);
+    let mut h = Harness::new(cx, Locale::En);
+    let dir = tempfile::tempdir().unwrap();
+    let app = id("patient-partridge");
+    h.push(Event::State(state()));
+    h.cx.update(|_, cx| {
+        crate::favorites::setup(dir.path(), cx);
+        crate::favorites::toggle(&app, cx).unwrap();
+    });
+    h.root(|root, cx| root.on_uninstall_confirmed(&app, cx));
+    assert_eq!(h.sent(), [Command::Uninstall(app.clone())]);
+    h.draw();
+    let button = h.cx.debug_bounds("favorite-patient-partridge").unwrap();
+    h.cx.simulate_click(button.center(), gpui::Modifiers::default());
+    h.root(|root, cx| {
+        let links = crate::favorites::links(root.model.read(cx), cx);
+        assert!(!links[0].can_open); // The system menu receives the same link state.
+        root.open_favorite(&app, cx);
+        root.send(Command::Open(app.clone()), cx);
+    });
+    assert!(h.sent().is_empty());
+    h.push(Event::AppActionRejected {
+        id: app.clone(),
+        err: OpError::new(OpErrorKind::Busy, "competing open"),
+    });
+    h.cx.dispatch_action(actions::Quit);
+    assert_eq!(h.root(|root, _| root.quit_requests), 0);
+    assert!(h.model.read_with(h.cx, |model, _| model.apps_busy()));
+
+    // A real failure still releases the uninstall. The installed app can be opened again.
+    h.push(Event::Failed {
+        id: Some(app.clone()),
+        err: OpError::new(OpErrorKind::AppRunning, "uninstall ended"),
+    });
+    h.root(|root, cx| root.open_favorite(&app, cx));
+    assert_eq!(h.sent(), [Command::Open(app)]);
+    h.cx.dispatch_action(actions::Quit);
+    assert_eq!(h.root(|root, _| root.quit_requests), 1);
+}
+
+#[gpui::test]
+fn a_favorite_missing_from_the_catalog_can_be_removed_from_the_library(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    let profile = tempfile::tempdir().unwrap();
+    let missing = id("nimble-newt");
+    let installed = id("patient-partridge");
+    h.cx.update(|_, cx| {
+        crate::favorites::setup(profile.path(), cx);
+        crate::favorites::toggle(&missing, cx).unwrap();
+        crate::favorites::toggle(&installed, cx).unwrap();
+    });
+    h.push(Event::State(state()));
+    h.draw();
+    assert!(h.cx.debug_bounds("favorite-remove-nimble-newt").is_none());
+    let mut refreshed = state();
+    refreshed.apps.retain(|card| card.entry.id != missing);
+    h.push(Event::State(refreshed.clone()));
+    h.push(Event::State(refreshed));
+    h.draw();
+    let remove = h.cx.debug_bounds("favorite-remove-nimble-newt").unwrap();
+    let unavailable = h.cx.debug_bounds("favorite-nimble-newt").unwrap();
+    h.cx.simulate_click(unavailable.center(), gpui::Modifiers::default());
+    h.root(|root, cx| root.open_favorite(&missing, cx));
+    assert!(h.sent().is_empty());
+    h.cx.simulate_click(remove.center(), gpui::Modifiers::default());
+    h.cx.run_until_parked();
+    h.draw();
+    assert!(h.cx.debug_bounds("favorite-remove-nimble-newt").is_none());
+    assert!(h.cx.debug_bounds("favorite-patient-partridge").is_some());
+    h.cx.update(|_, cx| {
+        crate::favorites::setup(profile.path(), cx);
+        assert_eq!(crate::favorites::contains(&missing, cx), Some(false));
+        assert_eq!(crate::favorites::contains(&installed, cx), Some(true));
+    });
+    assert!(h.sent().is_empty());
+}
+
+#[gpui::test]
+fn library_favorites_open_installed_apps_without_offering_install(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    let profile = tempfile::tempdir().unwrap();
+    let installed = id("patient-partridge");
+    let unavailable = id("nimble-newt");
+    h.push(Event::State(state()));
+    h.cx.update(|_, cx| {
+        crate::favorites::setup(profile.path(), cx);
+        crate::favorites::toggle(&installed, cx).unwrap();
+        crate::favorites::toggle(&unavailable, cx).unwrap();
+    });
+    h.draw();
+    for selector in ["favorite-nimble-newt", "favorite-patient-partridge"] {
+        let button = h.cx.debug_bounds(selector).unwrap();
+        h.cx.simulate_click(button.center(), gpui::Modifiers::default());
+        h.cx.run_until_parked();
+    }
+    assert_eq!(h.sent(), [Command::Open(installed)]);
 }
 
 #[gpui::test]
@@ -1764,6 +3217,52 @@ fn a_menu_takes_the_keyboard_on_its_first_entry(cx: &mut TestAppContext) {
     assert_eq!(focused_overlay_button(&mut h), Some(count - 1));
 }
 
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn startup_retry_attaches_the_existing_window_using_the_saved_background_preference(
+    cx: &mut TestAppContext,
+) {
+    fn restart() -> Result<hedgerow_backend::BackendHandle, OpError> {
+        let (commands, _command_rx) = async_channel::unbounded();
+        let (_event_tx, events) = async_channel::unbounded();
+        Ok(hedgerow_backend::BackendHandle { commands, events })
+    }
+
+    let mut h = Harness::new(cx, Locale::En);
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    std::fs::create_dir(first.path().join("background-mode")).unwrap();
+    h.model.update(h.cx, |model, _| {
+        model.startup_error = Some(OpError::new(OpErrorKind::PermissionDenied, "test"));
+    });
+    let window = h.cx.update(|window, cx| {
+        assert!(crate::background::status(cx).is_none());
+        window.window_handle().downcast::<RootView>().unwrap()
+    });
+    h.root(|root, cx| {
+        root.set_restart(restart, Some((first.path().to_owned(), window)));
+        root.on_retry(cx);
+    });
+    h.cx.run_until_parked();
+    h.cx.update(|_, cx| {
+        assert_eq!(crate::background::status(cx), Some((true, false)));
+        assert!(crate::preferences::current(cx).is_some());
+        // A subsequent attempt to initialize and attach must leave the live service intact.
+        crate::background::setup(second.path().to_owned(), Locale::Nb, cx);
+        crate::background::attach(window, true, cx);
+        assert_eq!(crate::background::status(cx), Some((true, false)));
+        assert!(!crate::background::is_hidden(cx));
+    });
+    h.model
+        .read_with(h.cx, |model, _| assert!(model.startup_error.is_none()));
+
+    let request = crate::background::publish_test_request(first.path());
+    h.cx.executor()
+        .advance_clock(std::time::Duration::from_millis(250));
+    h.cx.run_until_parked();
+    assert!(request.confirmed());
+}
+
 #[gpui::test]
 fn a_backend_that_could_not_start_shows_a_banner_that_stays_and_try_again_starts_it(
     cx: &mut TestAppContext,
@@ -1781,7 +3280,7 @@ fn a_backend_that_could_not_start_shows_a_banner_that_stays_and_try_again_starts
     h.model.update(h.cx, |m, _| {
         m.startup_error = Some(OpError::new(OpErrorKind::PermissionDenied, "x"))
     });
-    h.root(|v, _| v.set_restart(restart));
+    h.root(|v, _| v.set_restart(restart, None));
     let banner = h.root(|v, cx| v.banner(cx)).unwrap();
     assert_eq!(banner.kind, BannerKind::StartFailed);
     assert!(banner.text.contains("could not start"));
@@ -1806,7 +3305,12 @@ fn a_restart_that_fails_keeps_the_banner(cx: &mut TestAppContext) {
     h.model.update(h.cx, |m, _| {
         m.startup_error = Some(OpError::new(OpErrorKind::PermissionDenied, "x"))
     });
-    h.root(|v, _| v.set_restart(|| Err(OpError::new(OpErrorKind::NotWritable, "still"))));
+    h.root(|v, _| {
+        v.set_restart(
+            || Err(OpError::new(OpErrorKind::NotWritable, "still")),
+            None,
+        )
+    });
     h.root(|v, cx| v.on_retry(cx));
     let banner = h.root(|v, cx| v.banner(cx)).unwrap();
     assert!(banner.text.starts_with("Hedgerow kunne ikke starte."));
@@ -1927,12 +3431,15 @@ fn a_restart_that_finds_another_hedgerow_says_so(cx: &mut TestAppContext) {
         m.startup_error = Some(OpError::new(OpErrorKind::PermissionDenied, "x"))
     });
     h.root(|v, _| {
-        v.set_restart(|| {
-            Err(OpError::new(
-                OpErrorKind::Busy,
-                "another Hedgerow is running",
-            ))
-        })
+        v.set_restart(
+            || {
+                Err(OpError::new(
+                    OpErrorKind::Busy,
+                    "another Hedgerow is running",
+                ))
+            },
+            None,
+        )
     });
     h.root(|v, cx| v.on_retry(cx));
     let banner = h.root(|v, cx| v.banner(cx)).unwrap();
@@ -2030,7 +3537,7 @@ fn a_download_fills_the_line_and_ends_in_a_restart_that_is_started_by_itself(
     h.push(self_update(SelfUpdateState::Ready));
     assert_eq!(h.sent(), [Command::Relaunch]);
     h.push(self_update(SelfUpdateState::Relaunching));
-    assert!(h.root(|v, _| v.quit_sent));
+    assert_eq!(h.root(|v, _| v.quit_requests), 1);
     h.model.read_with(h.cx, |m, _| assert!(m.quit_requested));
 }
 
@@ -2060,7 +3567,7 @@ fn an_update_that_is_ready_waits_for_the_install_of_an_app_and_then_restarts(
     // Pressing it does nothing while the app is being installed.
     h.root(|v, cx| v.on_self_restart(cx));
     assert!(h.sent().is_empty());
-    assert!(!h.root(|v, _| v.quit_sent));
+    assert_eq!(h.root(|v, _| v.quit_requests), 0);
     // When the install ends the restart that was asked for is made.
     h.push(Event::Done {
         id: id("nimble-newt"),
@@ -2160,9 +3667,9 @@ fn a_download_that_the_backend_answers_is_not_taken_back(cx: &mut TestAppContext
 fn the_window_closes_when_the_new_program_has_started(cx: &mut TestAppContext) {
     let mut h = Harness::new(cx, Locale::En);
     h.push(Event::State(state()));
-    assert!(!h.root(|v, _| v.quit_sent));
+    assert_eq!(h.root(|v, _| v.quit_requests), 0);
     h.push(self_update(SelfUpdateState::Relaunching));
-    assert!(h.root(|v, _| v.quit_sent));
+    assert_eq!(h.root(|v, _| v.quit_requests), 1);
     h.draw();
 }
 

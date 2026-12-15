@@ -5,21 +5,22 @@
 //! has the state of the navigation and what the buttons do. Everything that changes anything goes
 //! to the backend as a [`Command`]; nothing here touches the system.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{
-    div, point, prelude::*, px, Context, Entity, FocusHandle, FontWeight, Pixels, Point,
-    ScrollHandle, Subscription, Window,
+    div, point, prelude::*, px, App, Context, Entity, FocusHandle, FontWeight, Pixels, Point,
+    ScrollHandle, Subscription, Window, WindowHandle,
 };
 use hedgerow_backend::{AppUpdate, BackendHandle, Command, OpError};
 use hedgerow_catalog::AppId;
 use hedgerow_ui_model::{
-    banner_model, card_model, library, startup_banner, ButtonModel, Locale, MenuAction,
+    banner_model, card_model, library, startup_banner, t, ButtonModel, Locale, MenuAction,
     PrimaryAction,
 };
 
 use crate::actions::{
-    About, CheckForUpdates, CloseOverlay, FocusNext, FocusPrev, FocusSearch, Quit, RefreshCatalog,
+    About, CheckForUpdates, CloseOverlay, FocusNext, FocusPrev, FocusSearch, RefreshCatalog,
     ROOT_CONTEXT,
 };
 use crate::assets::FONT_FAMILY;
@@ -94,6 +95,11 @@ pub enum OverlayKind {
 /// Starts the backend again after it could not be started (see [`RootView::set_restart`]).
 pub type RestartBackend = fn() -> Result<BackendHandle, OpError>;
 
+struct BackendRestart {
+    run: RestartBackend,
+    profile: Option<(PathBuf, WindowHandle<RootView>)>,
+}
+
 /// How long a news slide stays before the next comes.
 const CAROUSEL_EVERY: Duration = Duration::from_secs(7);
 
@@ -102,7 +108,7 @@ pub struct RootView {
     pub(crate) theme: Theme,
     pub(crate) model: Entity<LauncherModel>,
     commands: async_channel::Sender<Command>,
-    restart: Option<RestartBackend>,
+    restart: Option<BackendRestart>,
     pub(crate) page: Page,
     /// Where the page of an app goes back to.
     pub(crate) back_to: Page,
@@ -117,8 +123,10 @@ pub struct RootView {
     pub(crate) detail_menu_focus: FocusHandle,
     pub(crate) news_focus: FocusHandle,
     pub(crate) overlay: Option<Overlay>,
-    /// The program has been told to end, because the new version has been started.
-    pub(crate) quit_sent: bool,
+    /// A confirmed replacement needs just one termination request.
+    handoff_quit_sent: bool,
+    #[cfg(test)]
+    pub(crate) quit_requests: usize,
     /// The release notes, which scroll (also with the keyboard).
     pub(crate) notes_scroll: ScrollHandle,
     /// Whether the menu bar shows the check for updates as dimmed (a check or an update is going on).
@@ -127,6 +135,48 @@ pub struct RootView {
 }
 
 impl RootView {
+    pub(crate) fn can_quit(&self, cx: &App) -> bool {
+        self.model.read(cx).can_quit()
+    }
+
+    pub(crate) fn request_quit(&mut self, cx: &mut App) {
+        if self.can_quit(cx) {
+            self.send_quit(cx);
+        } else {
+            self.quit_blocked(false, cx);
+        }
+    }
+
+    pub(crate) fn quit_blocked(&self, hide_failed: bool, cx: &mut App) {
+        let key = if hide_failed {
+            "background.hide_busy"
+        } else {
+            "background.quit_busy"
+        };
+        self.background_notice(key, cx);
+    }
+
+    pub(crate) fn background_notice(&self, key: &str, cx: &mut App) {
+        let message = t(self.locale, key);
+        self.model
+            .update(cx, |model, cx| model.push_toast(message.into(), cx));
+    }
+
+    fn send_quit(&mut self, cx: &App) {
+        #[cfg(test)]
+        {
+            self.quit_requests += 1;
+        }
+        cx.quit();
+    }
+
+    fn finish_handoff(&mut self, cx: &App) {
+        if !self.handoff_quit_sent {
+            self.handoff_quit_sent = true;
+            self.send_quit(cx);
+        }
+    }
+
     pub fn new(
         locale: Locale,
         model: Entity<LauncherModel>,
@@ -136,7 +186,7 @@ impl RootView {
     ) -> Self {
         // The theme follows the system's light or dark appearance, also while the program runs.
         let appearance = cx.observe_window_appearance(window, |this, window, cx| {
-            this.theme = Theme::resolve(window.appearance());
+            this.theme = crate::preferences::theme(window.appearance(), cx);
             cx.notify();
         });
         let observed = cx.observe(&model, |this, model, cx| {
@@ -148,9 +198,9 @@ impl RootView {
             if restart {
                 this.send(Command::Relaunch, cx);
             }
-            if quit && !this.quit_sent {
-                this.quit_sent = true;
-                cx.quit();
+            if quit {
+                // The updater has already started the replacement process.
+                this.finish_handoff(cx);
             }
             if let Some(menu) = &this.menu {
                 if model.read(cx).card(&menu.id).is_none() {
@@ -173,8 +223,12 @@ impl RootView {
         });
         // The system can change the wish for less movement while the program runs; gpui is told
         // again whenever the window is activated.
-        let activation = cx.observe_window_activation(window, |_, _, cx| {
+        let activation = cx.observe_window_activation(window, |root, _, cx| {
             cx.set_reduce_motion(motion::os_reduces_motion());
+            if root.page == Page::Settings {
+                crate::preferences::refresh_login_status(cx);
+                cx.notify();
+            }
         });
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
@@ -187,7 +241,7 @@ impl RootView {
         let news_focus = cx.focus_handle();
         let view = RootView {
             locale,
-            theme: Theme::resolve(window.appearance()),
+            theme: crate::preferences::theme(window.appearance(), cx),
             model,
             commands,
             restart: None,
@@ -209,7 +263,9 @@ impl RootView {
             detail_menu_focus: cx.focus_handle().tab_stop(true),
             news_focus,
             overlay: None,
-            quit_sent: false,
+            handoff_quit_sent: false,
+            #[cfg(test)]
+            quit_requests: 0,
             notes_scroll: ScrollHandle::new(),
             menu_busy: false,
             _subscriptions: vec![appearance, observed, activation, blur],
@@ -226,8 +282,12 @@ impl RootView {
 
     /// Tells the window how to start the backend again, for the "Try again" of a backend that
     /// could not start.
-    pub fn set_restart(&mut self, restart: RestartBackend) {
-        self.restart = Some(restart);
+    pub fn set_restart(
+        &mut self,
+        run: RestartBackend,
+        profile: Option<(PathBuf, WindowHandle<RootView>)>,
+    ) {
+        self.restart = Some(BackendRestart { run, profile });
     }
 
     /// The banner for the state of the catalog, if there is one (read by the tests).
@@ -261,9 +321,10 @@ impl RootView {
             }
             _ => {}
         }
-        self.model.update(cx, |model, cx| model.sent(&command, cx));
         // The channel has no limit; it only fails when the backend is gone.
-        let _ = self.commands.try_send(command);
+        if self.commands.try_send(command.clone()).is_ok() {
+            self.model.update(cx, |model, cx| model.sent(&command, cx));
+        }
     }
 
     fn current_primary(&self, id: &AppId, cx: &gpui::App) -> Option<ButtonModel> {
@@ -322,6 +383,14 @@ impl RootView {
         }
     }
 
+    pub(crate) fn open_favorite(&mut self, id: &AppId, cx: &mut Context<Self>) {
+        if crate::favorites::contains(id, cx) == Some(true)
+            && crate::favorites::can_open(self.model.read(cx), id)
+        {
+            self.send(Command::Open(id.clone()), cx);
+        }
+    }
+
     /// Opens the page of an app.
     pub fn on_open_detail(&mut self, id: &AppId, cx: &mut Context<Self>) {
         self.go(Page::App(id.clone()), cx);
@@ -339,11 +408,33 @@ impl RootView {
             self.back_to = self.page.clone();
         }
         self.page = page;
+        if self.page == Page::Settings {
+            crate::preferences::refresh_login_status(cx);
+        }
         // The banner is gone from the screen, and with it the hover that it would have ended.
         if self.page != Page::Home {
             self.carousel.hover = false;
         }
         cx.notify();
+    }
+
+    pub(crate) fn go_from_status_menu(
+        &mut self,
+        page: Page,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.page == page {
+            return;
+        }
+        self.go(page, cx);
+        if let Some(overlay) = self.overlay.as_mut() {
+            overlay.restore = Some(self.focus.clone());
+            if matches!(overlay.kind, OverlayKind::Sheet(_)) {
+                return;
+            }
+        }
+        window.focus(&self.focus, cx);
     }
 
     /// Asks before an app is removed.
@@ -381,13 +472,32 @@ impl RootView {
     }
 
     fn restart_backend(&mut self, cx: &mut Context<Self>) {
-        let Some(restart) = self.restart else { return };
-        match restart() {
+        let Some(restart) = &self.restart else { return };
+        match (restart.run)() {
             Ok(handle) => {
+                let profile = self.restart.take().and_then(|restart| restart.profile);
+                if let Some((directory, window)) = profile {
+                    self.locale = crate::setup_production_services(directory, self.locale, cx);
+                    cx.defer(move |cx| {
+                        let _ = window.update(cx, |root, window, cx| {
+                            root.theme = crate::preferences::theme(window.appearance(), cx);
+                            #[cfg(target_os = "macos")]
+                            cx.set_menus(crate::actions::app_menus(
+                                root.locale,
+                                !root.model.read(cx).self_update.is_busy(),
+                            ));
+                            cx.notify();
+                        });
+                        crate::background::attach(window, false, cx);
+                    });
+                }
                 self.commands = handle.commands;
+                if let Some(preferences) = crate::preferences::current(cx) {
+                    self.send(Command::SetCatalogInterval(preferences.interval), cx);
+                }
                 self.model.update(cx, |model, cx| {
+                    model.locale = self.locale;
                     model.startup_error = None;
-                    model.refreshing = true;
                     cx.notify();
                 });
                 LauncherModel::pump(&self.model, handle.events, cx);
@@ -564,7 +674,6 @@ impl Render for RootView {
             .on_action(
                 cx.listener(|this, _: &FocusPrev, window, cx| this.cycle_focus(false, window, cx)),
             )
-            .on_action(cx.listener(|_, _: &Quit, _, cx| cx.quit()))
             .relative()
             .size_full()
             .flex()

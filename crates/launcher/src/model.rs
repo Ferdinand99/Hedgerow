@@ -80,16 +80,16 @@ pub struct LauncherModel {
     pub progress: HashMap<AppId, OpEvent>,
     installing_slot: Option<AppId>,
     install_releases: HashMap<AppId, InstallSelection>,
-    requested_updates: HashSet<AppId>,
+    requested_updates: HashMap<AppId, Option<String>>,
     /// Apps that are being removed.
     pub uninstalling: HashSet<AppId>,
     pub update_queue: UpdateQueue,
-    queue_requested: bool,
+    queue_requested: Option<HashSet<AppId>>,
     pub restart_requested: bool,
     pub toasts: Vec<Toast>,
     pub sheet: Option<Sheet>,
-    /// An app update check requested by the window or reported by the backend.
-    pub refreshing: bool,
+    /// Requests awaiting admission, independent of the last snapshot.
+    pending_refreshes: usize,
     /// Why the backend could not be started, until it has been started again. The window shows
     /// it as a banner and does not wait for a catalog that can not come.
     pub startup_error: Option<OpError>,
@@ -114,13 +114,26 @@ pub struct LauncherModel {
 }
 
 impl LauncherModel {
+    pub fn is_refreshing(&self) -> bool {
+        self.pending_refreshes != 0
+            || self
+                .state
+                .as_ref()
+                .is_some_and(|state| state.update_check.status == UpdateCheckStatus::Checking)
+    }
+
     pub fn app_updates(&self) -> UpdatesModel<'_> {
         updates_status(
             self.state.as_ref(),
-            self.refreshing,
+            self.is_refreshing(),
             self.startup_error.is_some(),
             (self.clock)(),
         )
+    }
+
+    #[cfg(any(windows, target_os = "macos", test))]
+    pub(crate) fn notification_clock(&self) -> fn() -> Timestamp {
+        self.clock
     }
 
     pub fn new(locale: Locale) -> LauncherModel {
@@ -131,14 +144,14 @@ impl LauncherModel {
             progress: HashMap::new(),
             installing_slot: None,
             install_releases: HashMap::new(),
-            requested_updates: HashSet::new(),
+            requested_updates: HashMap::new(),
             uninstalling: HashSet::new(),
             update_queue: UpdateQueue::default(),
-            queue_requested: false,
+            queue_requested: None,
             restart_requested: false,
             toasts: Vec::new(),
             sheet: None,
-            refreshing: false,
+            pending_refreshes: 0,
             startup_error: None,
             self_update: SelfUpdateTracker::new(),
             quit_requested: false,
@@ -169,9 +182,21 @@ impl LauncherModel {
             while let Ok(event) = events.recv().await {
                 let alive = model.update(cx, |model, cx| model.apply(event, cx));
                 if alive.is_err() {
-                    break;
+                    return;
                 }
             }
+            model
+                .update(cx, |model, cx| {
+                    if model.is_refreshing() {
+                        model.pending_refreshes = 0;
+                        if let Some(state) = &mut model.state {
+                            state.update_check.status =
+                                UpdateCheckStatus::Failed(OpErrorKind::Other);
+                        }
+                        cx.notify();
+                    }
+                })
+                .ok();
         })
         .detach();
     }
@@ -239,11 +264,12 @@ impl LauncherModel {
         self.install_release(id)
             .is_some_and(|release| release.installed.is_some())
             || (self.progress.contains_key(id)
-                && (self.requested_updates.contains(id) || self.update_queue.running() == Some(id)))
+                && (self.requested_updates.contains_key(id)
+                    || self.update_queue.running() == Some(id)))
     }
 
     pub fn queue_busy(&self) -> bool {
-        self.queue_requested || self.update_queue.active
+        self.queue_requested.is_some() || self.update_queue.active
     }
 
     pub fn app_commands_blocked(&self) -> bool {
@@ -251,7 +277,27 @@ impl LauncherModel {
     }
 
     pub fn open_or_uninstall_blocked(&self, id: &AppId) -> bool {
-        self.app_commands_blocked() || self.update_in_progress(id)
+        self.app_commands_blocked() || self.app_has_work(id)
+    }
+
+    pub(crate) fn app_has_work(&self, id: &AppId) -> bool {
+        self.installing_slot.as_ref() == Some(id)
+            || self
+                .queue_requested
+                .as_ref()
+                .is_some_and(|apps| apps.contains(id))
+            || self.update_queue.items.iter().any(|item| {
+                self.update_queue.active
+                    && &item.update.id == id
+                    && matches!(
+                        item.status,
+                        hedgerow_backend::QueueItemStatus::Waiting
+                            | hedgerow_backend::QueueItemStatus::Running
+                    )
+            })
+            || self.install_releases.contains_key(id)
+            || self.progress.contains_key(id)
+            || self.uninstalling.contains(id)
     }
 
     pub fn install_blocked(&self) -> bool {
@@ -304,7 +350,8 @@ impl LauncherModel {
         match command {
             Command::Install(id) | Command::Update(hedgerow_backend::AppUpdate { id, .. }) => {
                 if matches!(command, Command::Update(_)) {
-                    self.requested_updates.insert(id.clone());
+                    let installed = self.installed_version(id);
+                    self.requested_updates.insert(id.clone(), installed);
                 }
                 self.last_command.insert(id.clone(), command.clone());
                 // Shown at once, before the first word from the backend.
@@ -322,8 +369,24 @@ impl LauncherModel {
                 self.last_command.insert(id.clone(), command.clone());
                 self.uninstalling.insert(id.clone());
             }
-            Command::Refresh => self.refreshing = true,
-            Command::StartUpdates(_) | Command::RetryUpdates => self.queue_requested = true,
+            Command::Refresh => self.pending_refreshes += 1,
+            Command::StartUpdates(updates) => {
+                self.queue_requested =
+                    Some(updates.iter().map(|update| update.id.clone()).collect());
+            }
+            Command::RetryUpdates => {
+                self.queue_requested = Some(
+                    self.update_queue
+                        .items
+                        .iter()
+                        .filter(|item| {
+                            item.status.can_retry()
+                                || item.status == hedgerow_backend::QueueItemStatus::Waiting
+                        })
+                        .map(|item| item.update.id.clone())
+                        .collect(),
+                );
+            }
             Command::Relaunch => self.restart_requested = true,
             Command::InstallSelfUpdate => {
                 self.restart_when_ready = true;
@@ -346,6 +409,7 @@ impl LauncherModel {
                             this.self_generation += 1;
                             this.restart_when_ready = false;
                             this.self_update = before;
+                            this.publish_termination_policy();
                             cx.notify();
                         }
                     })
@@ -355,6 +419,8 @@ impl LauncherModel {
             }
             _ => {}
         }
+        self.publish_termination_policy();
+        crate::notifications::invalidate(self, cx);
         cx.notify();
     }
 
@@ -381,9 +447,9 @@ impl LauncherModel {
     /// One event of the backend.
     pub fn apply(&mut self, event: Event, cx: &mut Context<Self>) {
         match event {
-            Event::State(state) => {
-                self.refreshing = state.update_check.status == UpdateCheckStatus::Checking;
-                self.state = Some(state);
+            Event::State(state) => self.state = Some(state),
+            Event::RefreshHandled => {
+                self.pending_refreshes = self.pending_refreshes.saturating_sub(1);
             }
             Event::InstallSlot(id) => {
                 self.installing_slot = id;
@@ -399,10 +465,17 @@ impl LauncherModel {
                 self.progress.insert(id, ev);
             }
             Event::Done { id } => {
+                let outcome = if self.progress.get(&id) == Some(&OpEvent::Installing) {
+                    crate::history::Outcome::Updated
+                } else {
+                    crate::history::Outcome::Current
+                };
+                self.record_individual_result(&id, outcome, None, cx);
                 self.finish(&id);
                 self.restart_if_free();
             }
             Event::AppOfferChanged(id) => {
+                self.record_individual_result(&id, crate::history::Outcome::Changed, None, cx);
                 self.finish(&id);
                 self.push_toast(t(self.locale, "queue.offer_changed").into(), cx);
                 self.restart_if_free();
@@ -423,7 +496,10 @@ impl LauncherModel {
                 );
             }
             Event::UpdateQueue(queue) => {
-                self.queue_requested = false;
+                self.record_queue_results(&queue, cx);
+                if queue.active {
+                    self.queue_requested = None;
+                }
                 if let Some(previous) = self.update_queue.running().cloned() {
                     if queue.running() != Some(&previous) {
                         self.finish(&previous);
@@ -436,7 +512,7 @@ impl LauncherModel {
                 self.update_queue = queue;
             }
             Event::UpdateQueueRejected(kind) => {
-                self.queue_requested = false;
+                self.queue_requested = None;
                 let key = match kind {
                     OpErrorKind::Busy => "queue.busy",
                     OpErrorKind::NotAvailable => "queue.no_items",
@@ -447,6 +523,11 @@ impl LauncherModel {
             Event::Failed { id, err } => {
                 self.failed(id, err, cx);
                 self.restart_if_free();
+            }
+            Event::AppActionRejected { id, err } => {
+                let name = self.app_name(&id);
+                eprintln!("hedgerow: {err}");
+                self.push_toast(message_for(&err, Some(&name), self.locale), cx);
             }
             Event::LinkFailed { id, err } => {
                 eprintln!("hedgerow: {err}");
@@ -462,6 +543,8 @@ impl LauncherModel {
             }
             Event::ImageReady { url, path } => self.load_picture(url, path, cx),
         }
+        self.publish_termination_policy();
+        crate::notifications::invalidate(self, cx);
         cx.notify();
     }
 
@@ -513,6 +596,23 @@ impl LauncherModel {
             || !self.uninstalling.is_empty()
     }
 
+    pub fn can_quit(&self) -> bool {
+        !self.apps_busy() && !self.self_update.is_busy() && !self.restart_requested
+    }
+
+    #[cfg(any(target_os = "macos", all(test, not(windows))))]
+    pub(crate) fn permits_native_termination(&self) -> bool {
+        self.quit_requested || self.can_quit()
+    }
+
+    fn publish_termination_policy(&self) {
+        #[cfg(target_os = "macos")]
+        // AppKit can call into the delegate while GPUI is already borrowed.
+        crate::background::macos_termination::set_termination_allowed(
+            self.permits_native_termination(),
+        );
+    }
+
     /// The restart that the user asked for is due when the update is in place and no app is being
     /// installed or removed: an install is never cut short.
     fn restart_if_free(&mut self) {
@@ -537,6 +637,91 @@ impl LauncherModel {
         cx.notify();
     }
 
+    fn installed_version(&self, id: &AppId) -> Option<String> {
+        match &self.card(id)?.view.status {
+            hedgerow_core::AppStatus::Installed { version, .. } => {
+                version.as_ref().map(ToString::to_string)
+            }
+            hedgerow_core::AppStatus::UpdateAvailable { installed, .. } => {
+                Some(installed.to_string())
+            }
+            _ => None,
+        }
+    }
+
+    fn record_individual_result(
+        &self,
+        id: &AppId,
+        outcome: crate::history::Outcome,
+        reason: Option<crate::history::FailureReason>,
+        cx: &mut App,
+    ) {
+        let Some(Command::Update(update)) = self.last_command.get(id) else {
+            return;
+        };
+        self.record_result(update, outcome, reason, cx);
+    }
+
+    fn record_queue_results(&self, queue: &UpdateQueue, cx: &mut App) {
+        use crate::history::Outcome;
+        use hedgerow_backend::QueueItemStatus as Status;
+        for row in &queue.items {
+            let previous = self
+                .update_queue
+                .items
+                .iter()
+                .find(|item| item.update == row.update);
+            let (result, reason) = match (previous.map(|row| row.status), row.status) {
+                (Some(Status::Running), Status::Updated) => (Outcome::Updated, None),
+                (Some(Status::Running), Status::AlreadyCurrent) => (Outcome::Current, None),
+                (Some(Status::Running), Status::OfferChanged) => (Outcome::Changed, None),
+                (Some(Status::Running), Status::Failed(kind)) => {
+                    (Outcome::Failed, Some(kind.into()))
+                }
+                (Some(Status::Waiting), Status::Stopped) => (Outcome::Stopped, None),
+                _ => continue,
+            };
+            self.record_result(&row.update, result, reason, cx);
+        }
+    }
+
+    fn record_result(
+        &self,
+        update: &hedgerow_backend::AppUpdate,
+        outcome: crate::history::Outcome,
+        reason: Option<crate::history::FailureReason>,
+        cx: &mut App,
+    ) {
+        let id = &update.id;
+        let release = self.install_releases.get(id);
+        let from = release
+            .and_then(|release| release.installed.as_ref())
+            .map(ToString::to_string)
+            .or_else(|| self.requested_updates.get(id).cloned().flatten())
+            .or_else(|| {
+                (outcome != crate::history::Outcome::Updated)
+                    .then(|| self.installed_version(id))
+                    .flatten()
+            });
+        let to = if outcome == crate::history::Outcome::Current {
+            self.installed_version(id)
+                .unwrap_or_else(|| update.version.to_string())
+        } else {
+            update.version.to_string()
+        };
+        crate::history::record(
+            crate::history::Entry {
+                app: id.clone(),
+                from,
+                to,
+                outcome,
+                reason,
+                at: (self.clock)().to_string(),
+            },
+            cx,
+        );
+    }
+
     fn finish(&mut self, id: &AppId) {
         self.install_releases.remove(id);
         self.requested_updates.remove(id);
@@ -549,22 +734,24 @@ impl LauncherModel {
     fn failed(&mut self, id: Option<AppId>, err: OpError, cx: &mut Context<Self>) {
         // The detail is for whoever reads the log; the user gets the message of the kind.
         eprintln!("hedgerow: {err}");
-        self.refreshing = false;
         let name = id.as_ref().map(|id| self.app_name(id));
-        if err.kind == OpErrorKind::Busy && id.is_some() && id == self.installing_slot {
-            self.push_toast(message_for(&err, name.as_deref(), self.locale), cx);
-            return;
-        }
         if let Some(id) = &id {
+            let outcome = if err.kind == OpErrorKind::Cancelled {
+                crate::history::Outcome::Stopped
+            } else {
+                crate::history::Outcome::Failed
+            };
+            let reason = (outcome == crate::history::Outcome::Failed).then(|| err.kind.into());
+            self.record_individual_result(id, outcome, reason, cx);
             self.install_releases.remove(id);
             self.requested_updates.remove(id);
             self.progress.remove(id);
             self.uninstalling.remove(id);
             self.tracks.remove(id);
         }
+        let retry = id.as_ref().and_then(|id| self.last_command.remove(id));
         match (err.kind, id) {
             (OpErrorKind::AppRunning, Some(id)) => {
-                let retry = self.last_command.remove(&id);
                 let name = name.unwrap_or_else(|| id.to_string());
                 self.sheet = Some(Sheet::CloseApp { id, name, retry });
             }
@@ -572,10 +759,7 @@ impl LauncherModel {
             (OpErrorKind::Cancelled, _) => {}
             // The banner says that the catalog could not be fetched.
             (OpErrorKind::Offline, None) => {}
-            (_, id) => {
-                if let Some(id) = &id {
-                    self.last_command.remove(id);
-                }
+            _ => {
                 let text = message_for(&err, name.as_deref(), self.locale);
                 self.push_toast(text, cx);
             }

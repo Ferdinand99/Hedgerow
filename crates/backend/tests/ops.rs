@@ -698,6 +698,47 @@ async fn wait_for_signal(started: &tokio::sync::Notify) {
         .unwrap();
 }
 
+#[tokio::test]
+async fn each_manual_refresh_is_acknowledged_even_when_it_joins_an_active_check() {
+    let w = target_world(Target::WindowsX64).await;
+    let manifest = target_manifest(&w, Target::WindowsX64);
+    let (requested, release) = hold_manifest(&w, manifest.clone());
+    w.send(Command::Refresh);
+    wait_for_signal(&requested).await;
+    w.send(Command::Refresh);
+
+    let mut admitted = Vec::new();
+    for _ in 0..2 {
+        let events = collect_until(&w.handle, |event| matches!(event, Event::RefreshHandled)).await;
+        let checking = events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                Event::State(state) => Some(&state.update_check),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(checking.status, UpdateCheckStatus::Checking);
+        admitted.push(checking.generation);
+    }
+    assert_eq!(admitted[0], admitted[1]);
+
+    w.routes.set(NEWT_LATEST, Reply::Ok(manifest));
+    release.notify_one();
+    let complete = wait_state(&w.handle, |state| {
+        state.update_check.generation == admitted[0]
+            && state.update_check.status == UpdateCheckStatus::Complete
+    })
+    .await;
+    let next = refresh_apps(&w).await;
+    assert_eq!(next.update_check.generation, admitted[0] + 1);
+    assert_eq!(next.update_check.status, UpdateCheckStatus::Complete);
+    assert_eq!(
+        next.update_check.last_success,
+        complete.update_check.last_success
+    );
+}
+
 async fn target_world(target: Target) -> World {
     let w = World::start(Options {
         installed: Some(Installation {
@@ -1015,9 +1056,12 @@ async fn assert_returning_target_rejects_pending_detection(mutation: bool) {
     wait_for_signal(&requested).await;
     release_detection.send(()).unwrap();
     let events = w.until_end(NN).await;
-    assert!(
-        matches!(events.last(), Some(Event::Failed { err, .. }) if err.kind == OpErrorKind::CatalogInvalid)
-    );
+    let failed = match (mutation, events.last()) {
+        (true, Some(Event::Failed { err, .. }))
+        | (false, Some(Event::AppActionRejected { err, .. })) => err,
+        _ => panic!("unexpected terminal event: {:?}", events.last()),
+    };
+    assert_eq!(failed.kind, OpErrorKind::CatalogInvalid);
     let state = terminal_state(&events);
     assert!(state.apps[0].install_location.is_none());
     assert_eq!(state.apps[0].view.status, AppStatus::NotInstalled);
@@ -1306,6 +1350,34 @@ async fn install_refused_when_the_clock_is_behind_the_catalog() {
     let err = w.expect_error(NN, OpErrorKind::CatalogOutdated).await;
     assert!(err.detail.contains("clock"), "{err}");
     assert!(w.fake.installed_versions().is_empty());
+}
+
+#[tokio::test]
+async fn a_rejected_open_does_not_end_a_held_uninstall() {
+    let w = World::start(Options {
+        installed: Some(nsis_user("1.2.2")),
+        ..Options::default()
+    })
+    .await;
+    w.ready().await;
+    let (started, release) = hold_mutation(&w);
+    w.send(Command::Uninstall(id(NN)));
+    wait_for_signal(&started).await;
+    w.send(Command::Open(id(NN)));
+    let rejected = collect_until(&w.handle, |event| {
+        matches!(
+            event,
+            Event::AppActionRejected { .. } | Event::Failed { .. } | Event::Done { .. }
+        )
+    })
+    .await;
+    assert!(
+        matches!(rejected.last(), Some(Event::AppActionRejected { id: app, err })
+        if *app == id(NN) && err.kind == OpErrorKind::Busy)
+    );
+    release.send(()).unwrap();
+    let terminal = w.until_end(NN).await;
+    assert!(matches!(terminal.last(), Some(Event::Done { id: app }) if *app == id(NN)));
 }
 
 #[tokio::test]
