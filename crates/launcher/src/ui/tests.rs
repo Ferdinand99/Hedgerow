@@ -1852,6 +1852,55 @@ fn the_release_notes_open_in_a_sheet_and_the_button_there_updates(cx: &mut TestA
 }
 
 #[gpui::test]
+fn notes_wait_for_the_app_queue_without_closing_or_taking_button_focus(cx: &mut TestAppContext) {
+    for locale in [Locale::En, Locale::Nb] {
+        let mut h = Harness::new(cx, locale);
+        h.push(Event::State(state()));
+        h.push(offered("1.2.0", "Release notes"));
+        h.push(Event::UpdateQueue(hedgerow_backend::UpdateQueue {
+            active: true,
+            ..Default::default()
+        }));
+        h.root(|v, cx| v.on_show_self_notes(cx));
+        h.draw();
+        h.cx.run_until_parked();
+
+        let view = h.root(|v, cx| v.self_update_view(cx)).unwrap();
+        assert!(!view.button.unwrap().enabled);
+        assert_eq!(
+            view.hint.as_deref(),
+            Some(hedgerow_ui_model::t(locale, "queue.wait"))
+        );
+        assert_eq!(h.root(|v, _| v.overlay.as_ref().unwrap().handles.len()), 2);
+        let button = h.cx.debug_bounds("sheet-self-install").unwrap();
+        h.cx.simulate_click(button.center(), gpui::Modifiers::default());
+        h.cx.simulate_keystrokes("tab");
+        assert_eq!(focused_overlay_button(&mut h), Some(1));
+        h.cx.simulate_keystrokes("enter");
+        h.cx.update(|window, cx| {
+            let keystroke = gpui::Keystroke::parse("enter").unwrap();
+            window.dispatch_event(
+                gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
+                cx,
+            );
+        });
+        h.cx.run_until_parked();
+        assert!(h.sent().is_empty());
+        h.model.read_with(h.cx, |m, _| assert!(m.sheet.is_some()));
+
+        h.push(Event::UpdateQueue(hedgerow_backend::UpdateQueue::default()));
+        h.draw();
+        h.cx.run_until_parked();
+        assert_eq!(h.root(|v, _| v.overlay.as_ref().unwrap().handles.len()), 3);
+        let button = h.cx.debug_bounds("sheet-self-install").unwrap();
+        h.cx.simulate_click(button.center(), gpui::Modifiers::default());
+        h.cx.run_until_parked();
+        assert_eq!(h.sent(), [Command::InstallSelfUpdate]);
+        h.model.read_with(h.cx, |m, _| assert!(m.sheet.is_none()));
+    }
+}
+
+#[gpui::test]
 fn release_notes_with_headings_and_long_items_draw_and_scroll(cx: &mut TestAppContext) {
     let mut h = Harness::new(cx, Locale::En);
     h.push(Event::State(state()));

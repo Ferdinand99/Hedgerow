@@ -42,13 +42,17 @@ impl RootView {
         self.send(Command::CheckSelfUpdate { manual: true }, cx);
     }
 
-    /// "Update and restart": downloads the new version and puts it in place. Does nothing when
-    /// there is no update to ask for.
+    pub(crate) fn self_install_enabled(&self, cx: &gpui::App) -> bool {
+        let model = self.model.read(cx);
+        model.self_update.can_install() && !model.app_commands_blocked()
+    }
+
+    /// "Update and restart": downloads the new version and puts it in place.
     pub fn on_self_install(&mut self, cx: &mut Context<Self>) {
-        self.close_notes_sheet(cx);
-        if !self.model.read(cx).self_update.can_install() {
+        if !self.self_install_enabled(cx) {
             return;
         }
+        self.close_notes_sheet(cx);
         self.send(Command::InstallSelfUpdate, cx);
     }
 

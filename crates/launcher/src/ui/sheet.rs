@@ -25,7 +25,7 @@ impl RootView {
         let sheet_open = self.model.read(cx).sheet.is_some();
         // The release notes are a third stop of the keyboard (they scroll).
         let sheet_stops = match self.model.read(cx).sheet {
-            Some(Sheet::SelfUpdateNotes { .. }) => 3,
+            Some(Sheet::SelfUpdateNotes { .. }) if self.self_install_enabled(cx) => 3,
             _ => 2,
         };
         // Whatever is on top has the keyboard: a sheet before a menu.
@@ -280,15 +280,22 @@ impl RootView {
                     &th,
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.close_sheet(cx)));
+                let update_enabled = self.self_install_enabled(cx);
                 let update = button(
                     "sheet-self-install",
                     t(locale, "selfupdate.install"),
                     ButtonKind::Primary,
-                    true,
+                    update_enabled,
                     40.0,
                     &th,
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.on_self_install(cx)));
+                .debug_selector(|| "sheet-self-install".into());
+                let update = if update_enabled {
+                    track(update, &other)
+                        .on_click(cx.listener(|this, _, _, cx| this.on_self_install(cx)))
+                } else {
+                    update
+                };
                 // Plain text, line by line: nothing in the notes is read as markup. A list item
                 // has a bullet of its own, so that a long one wraps under its first word.
                 let lines = notes_view(&notes, locale)
@@ -314,7 +321,7 @@ impl RootView {
                         NoteLine::Text(text) => div().w_full().child(text).into_any_element(),
                     });
                 let ring = th.brand;
-                let notes_stop = handles.get(2).cloned();
+                let notes_stop = handles.get(if update_enabled { 2 } else { 1 }).cloned();
                 body = Some(
                     div()
                         .id("sheet-notes")
@@ -341,10 +348,14 @@ impl RootView {
                 );
                 (
                     notes_title(&version, locale),
-                    String::new(),
+                    if self.model.read(cx).queue_busy() {
+                        t(locale, "queue.wait").into()
+                    } else {
+                        String::new()
+                    },
                     vec![
                         track(close, &safe).into_any_element(),
-                        track(update, &other).into_any_element(),
+                        update.into_any_element(),
                     ],
                 )
             }
