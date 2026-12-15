@@ -1193,7 +1193,7 @@ fn update_failure_history_writes_versions_without_raw_error_details(cx: &mut Tes
     };
     assert_eq!(
         serde_json::from_str::<Vec<crate::history::Entry>>(&saved).unwrap(),
-        [row.clone()]
+        std::slice::from_ref(&row)
     );
 
     h.root(|root, cx| root.on_primary(&app, cx));
