@@ -730,6 +730,23 @@ fn exchange_repair(
 }
 
 #[cfg(target_os = "macos")]
+fn verify_repair_signature(bundle: &Path) -> Result<(), PlatformError> {
+    verify_repair_executable(bundle)?;
+    let status = std::process::Command::new("/usr/bin/codesign")
+        .args(["--verify", "--strict", "--deep"])
+        .arg(bundle)
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(PlatformError::IdentityMismatch {
+            expected: "a valid macOS bundle signature".into(),
+            found: "system code verification failed".into(),
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn rename_bundle(staged: &Path, target: &Path, flag: u32) -> Result<(), PlatformError> {
     use std::ffi::{c_char, c_int, c_uint, CString};
     use std::os::unix::ffi::OsStrExt;
@@ -865,13 +882,14 @@ impl crate::types::Platform for MacPlatform {
                 }
                 // A failed or unsupported exchange leaves the original at its place. There is
                 // no fallback to removing it first. Both entries are on the same volume.
+                verify_repair_signature(staged)?;
                 const RENAME_SWAP: u32 = 0x0000_0002;
                 exchange_repair(
                     staged,
                     target,
                     |from, to| rename_bundle(from, to, RENAME_SWAP),
                     |placed| {
-                        verify_repair_executable(placed)?;
+                        verify_repair_signature(placed)?;
                         let info = read_bundle_info(placed)?;
                         if info.bundle_id != mac.bundle_id
                             || !info.version.cmp_precedence(&approved).is_eq()
@@ -1004,6 +1022,41 @@ mod repair_tests {
         .is_err());
         assert_eq!(repair_identity(&target).unwrap(), before);
         assert_eq!(fs::read(dir.path().join("data")).unwrap(), b"user");
+    }
+
+    #[test]
+    fn interrupted_final_check_leaves_the_original_outside_disposable_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("staged");
+        let target = dir.path().join("target");
+        bundle(&staged, true);
+        bundle(&target, true);
+        let before = repair_identity(&target).unwrap();
+        let swap = |from: &Path, to: &Path| {
+            let temporary = dir.path().join("exchange");
+            fs::rename(to, &temporary)?;
+            fs::rename(from, to)?;
+            fs::rename(temporary, from)?;
+            Ok(())
+        };
+        let interrupted = std::panic::catch_unwind(|| {
+            let _ = exchange_repair(&staged, &target, swap, |_| panic!("synthetic interruption"));
+        });
+        assert!(interrupted.is_err());
+        let rescue = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".hedgerow-repair-")
+            })
+            .unwrap();
+        assert_eq!(
+            repair_identity(&rescue.path().join("bundle")).unwrap(),
+            before
+        );
     }
 
     #[test]
