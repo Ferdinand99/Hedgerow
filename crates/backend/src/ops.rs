@@ -315,14 +315,25 @@ impl Ctx {
         } else {
             None
         };
-        self.send(Event::InstallSelected {
-            id: id.clone(),
-            release: InstallSelection {
-                installed: installed_version.cloned(),
-                version: version.clone(),
-                download_bytes,
-            },
-        });
+        {
+            let mut busy = self.lock_busy();
+            let shared = self.lock_shared();
+            // The manifest request may have been pending while a catalog rejection stopped the
+            // queue. Admit the transfer at this boundary, with no network I/O under either lock.
+            let (_, fresh) =
+                self.install_entry_locked(&mut busy, &shared, id, approved.is_some())?;
+            if fresh != Freshness::Fresh {
+                return Err(outdated(fresh));
+            }
+            self.send(Event::InstallSelected {
+                id: id.clone(),
+                release: InstallSelection {
+                    installed: installed_version.cloned(),
+                    version: version.clone(),
+                    download_bytes,
+                },
+            });
+        }
         self.download(id, &asset.url, &path, cancel).await?;
 
         self.send(Event::Progress {
@@ -359,10 +370,6 @@ impl Ctx {
         } else {
             existing
         };
-        self.send(Event::Progress {
-            id: id.clone(),
-            ev: OpEvent::Installing,
-        });
         // The last look at the process list before the installer starts. This is the only
         // guard in some cases: the NSIS installer of a Tauri app closes the running app by force
         // when it runs silently. A window of a few milliseconds is left between this check and
@@ -373,26 +380,43 @@ impl Ctx {
                 return Err(app_running());
             }
         }
-        // The catalog may have been replaced while the file came down (it takes up to 45 minutes):
-        // the app must still be in a fresh catalog, with the key the file was verified with.
-        let (current, now_fresh) = self.app_entry_for_install(id, approved.is_some())?;
-        if now_fresh != Freshness::Fresh {
-            return Err(outdated(now_fresh));
+        #[cfg(feature = "test-support")]
+        if let Some(barrier) = self.before_install_admission.clone() {
+            self.blocking(INSTALL_TIMEOUT, move || barrier()).await?;
         }
-        if !same_install_entry(&current, &app) {
-            return Err(OpError::new(
-                OpErrorKind::CatalogInvalid,
-                "the catalog changed while the file was downloaded; nothing was installed, try again",
-            ));
-        }
-        if approved.is_some() && version.cmp_precedence(&current.latest_version).is_lt() {
-            return Ok(InstallOutcome::OfferChanged);
-        }
+
+        // The catalog must still authorize this installer. Check and reserve the platform
+        // operation under the same locks as the catalog stop. After admission the operation
+        // settles independently, with both locks released before the platform job.
+        let revision = {
+            let mut busy = self.lock_busy();
+            let mut shared = self.lock_shared();
+            let (current, fresh) =
+                self.install_entry_locked(&mut busy, &shared, id, approved.is_some())?;
+            if fresh != Freshness::Fresh {
+                return Err(outdated(fresh));
+            }
+            if !same_install_entry(&current, &app) {
+                return Err(OpError::new(
+                    OpErrorKind::CatalogInvalid,
+                    "the catalog changed while the file was downloaded; nothing was installed, try again",
+                ));
+            }
+            if approved.is_some() && version.cmp_precedence(&current.latest_version).is_lt() {
+                return Ok(InstallOutcome::OfferChanged);
+            }
+            shared.reserve_mutation(&app, self.target)?
+        };
+        self.send(Event::Progress {
+            id: id.clone(),
+            ev: OpEvent::Installing,
+        });
         let platform = self.platform.clone();
         let entry = app.clone();
         let platform_guard = Arc::clone(&guard);
         self.mutate_app(
             &app,
+            revision,
             INSTALL_TIMEOUT,
             move || {
                 // The platform task also retains the slot if its caller is dropped.
@@ -499,9 +523,11 @@ impl Ctx {
         let platform = self.platform.clone();
         let (entry, found) = (app.clone(), inst.clone());
         let platform_guard = Arc::clone(&guard);
+        let revision = self.lock_shared().reserve_mutation(&app, self.target)?;
         // The uninstaller said it worked: look, rather than believe it.
         self.mutate_app(
             &app,
+            revision,
             UNINSTALL_TIMEOUT,
             move || {
                 let _guard = platform_guard;

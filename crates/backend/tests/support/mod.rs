@@ -516,6 +516,7 @@ pub struct Options {
     /// The clock when the backend starts.
     pub clock: &'static str,
     pub mutation_timeout: Option<Duration>,
+    pub before_install_admission: Option<Arc<dyn Fn() + Send + Sync>>,
     pub self_update: Option<SelfUpdateDeps>,
 }
 
@@ -533,6 +534,7 @@ impl Default for Options {
             fail_detect: false,
             clock: "2026-12-14T00:00:00Z",
             mutation_timeout: None,
+            before_install_admission: None,
             self_update: None,
         }
     }
@@ -606,6 +608,7 @@ impl World {
             self_update: options.self_update.unwrap_or_else(SelfUpdateDeps::disabled),
             url_map: Some(url_map(port)),
             mutation_timeout: options.mutation_timeout,
+            before_install_admission: options.before_install_admission,
         };
         let handle = spawn_backend(deps);
         World {

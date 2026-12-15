@@ -95,6 +95,19 @@ impl Shared {
             .then(|| self.installations.target_revision(&app.id))
     }
 
+    /// Called with the state lock held before the platform job can start.
+    pub(crate) fn reserve_mutation(
+        &mut self,
+        app: &AppEntry,
+        target: Option<Target>,
+    ) -> Result<u64, OpError> {
+        let revision = self
+            .detection_revision(app, target)
+            .ok_or_else(changed_detection_target)?;
+        self.installations.mutating.insert(app.id.clone());
+        Ok(revision)
+    }
+
     fn set_catalog(&mut self, verified: VerifiedCatalog, target: Option<Target>) {
         if let Some(previous) = &self.catalog {
             for old in &previous.catalog().apps {
@@ -258,6 +271,8 @@ pub(crate) struct Ctx {
     pub url_map: Option<crate::deps::UrlMap>,
     #[cfg(feature = "test-support")]
     mutation_timeout: Option<Duration>,
+    #[cfg(feature = "test-support")]
+    pub before_install_admission: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// The slot of one operation on one app. Dropping it, however the operation ended, frees the app
@@ -350,6 +365,8 @@ impl Ctx {
             url_map: deps.url_map,
             #[cfg(feature = "test-support")]
             mutation_timeout: deps.mutation_timeout,
+            #[cfg(feature = "test-support")]
+            before_install_admission: deps.before_install_admission,
         }
     }
 
@@ -437,20 +454,32 @@ impl Ctx {
         id: &AppId,
         check_catalog_block: bool,
     ) -> Result<(AppEntry, Freshness), OpError> {
-        let mut busy = check_catalog_block.then(|| self.lock_busy());
-        if let Some(kind) = busy.as_ref().and_then(|busy| {
-            if busy.queue.active {
+        let mut busy = self.lock_busy();
+        let shared = self.lock_shared();
+        self.install_entry_locked(&mut busy, &shared, id, check_catalog_block)
+    }
+
+    /// The caller holds Busy before Shared, in the same order as catalog rejection.
+    pub(crate) fn install_entry_locked(
+        &self,
+        busy: &mut Busy,
+        shared: &Shared,
+        id: &AppId,
+        check_catalog_block: bool,
+    ) -> Result<(AppEntry, Freshness), OpError> {
+        if check_catalog_block {
+            let blocked = if busy.queue.active {
                 busy.queue_catalog_stop.or(busy.catalog_block)
             } else {
                 busy.catalog_block
+            };
+            if let Some(kind) = blocked {
+                return Err(OpError::new(
+                    kind,
+                    "the catalog must be verified before updating apps",
+                ));
             }
-        }) {
-            return Err(OpError::new(
-                kind,
-                "the catalog must be verified before updating apps",
-            ));
         }
-        let shared = self.lock_shared();
         let verified = shared.catalog.as_ref().ok_or_else(|| {
             OpError::new(OpErrorKind::CatalogOutdated, "there is no catalog to go by")
         })?;
@@ -467,7 +496,7 @@ impl Ctx {
                 )
             })?;
         let fresh = freshness(verified.catalog(), self.now());
-        if let Some(busy) = busy.as_mut().filter(|_| fresh != Freshness::Fresh) {
+        if check_catalog_block && fresh != Freshness::Fresh {
             self.block_catalog_updates(busy, OpErrorKind::CatalogOutdated);
         }
         Ok((app, fresh))
@@ -547,20 +576,13 @@ impl Ctx {
     pub(crate) async fn mutate_app(
         &self,
         app: &AppEntry,
+        original_revision: u64,
         deadline: Duration,
         change: impl FnOnce() -> Result<(), PlatformError> + Send + 'static,
         confirm: impl FnOnce(Option<Installation>) -> Result<(), OpError>,
     ) -> Result<(), OpError> {
         #[cfg(feature = "test-support")]
         let deadline = self.mutation_timeout.unwrap_or(deadline);
-        let original_revision = {
-            let mut shared = self.lock_shared();
-            let revision = shared
-                .detection_revision(app, self.target)
-                .ok_or_else(changed_detection_target)?;
-            shared.installations.mutating.insert(app.id.clone());
-            revision
-        };
         let mut worker = tokio::task::spawn_blocking(change);
         let result = match tokio::time::timeout(deadline, &mut worker).await {
             Ok(result) => result,

@@ -214,6 +214,7 @@ async fn offline_start_uses_cache() {
         // The addresses lead to a port where nobody listens.
         url_map: Some(url_map(port)),
         mutation_timeout: None,
+        before_install_admission: None,
     };
     let handle = hedgerow_backend::spawn_backend(deps);
 

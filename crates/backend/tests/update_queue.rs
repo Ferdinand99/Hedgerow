@@ -206,6 +206,7 @@ async fn reopening_the_same_data_folder_does_not_resume_a_stopped_queue() {
         self_update: SelfUpdateDeps::disabled(),
         url_map: Some(url_map(w.server.port)),
         mutation_timeout: None,
+        before_install_admission: None,
     });
     let events = collect_until(&handle, |event| {
         matches!(event, Event::State(s) if s.update_check.status == UpdateCheckStatus::Complete)
@@ -506,6 +507,101 @@ async fn assert_catalog_rejection_with_503(signature: Vec<u8>) {
     let recovered = queue_event(&w, |q| !q.active).await;
     assert_eq!(statuses(&recovered), [Status::Updated, Status::Updated]);
     assert_eq!(&*order.lock().unwrap(), &[NEWT, PARTRIDGE]);
+}
+
+fn newt_manifest(port: u16, version: &str) -> Vec<u8> {
+    let signature = sign_app_file(&payload(), app_key(), &setup_name(version), version);
+    bytes_of(&serde_json::json!({
+        "version": version,
+        "platforms": {
+            "windows-x86_64": {
+                "signature": signature,
+                "url": format!("https://localhost:{port}/dl/{NEWT}/setup.exe"),
+            }
+        }
+    }))
+}
+
+#[tokio::test]
+async fn a_catalog_stop_during_a_held_manifest_prevents_the_download() {
+    let w = World::start(options()).await;
+    checked(&w).await;
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    w.routes.set(
+        NEWT_LATEST,
+        Reply::Held {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+            bytes: newt_manifest(w.server.port, "1.2.3"),
+        },
+    );
+    let other_manifest_hits = requests_for(&w, PARTRIDGE_LATEST);
+    w.send(updates());
+    wait_started(&started).await;
+    w.routes
+        .set(CATALOG_SIGNATURE, Reply::Ok(b"bad signature".to_vec()));
+    let rejected = refresh(&w).await;
+    assert_eq!(
+        rejected.update_check.status,
+        UpdateCheckStatus::Failed(OpErrorKind::SignatureInvalid)
+    );
+    release.notify_one();
+    let done = queue_event(&w, |q| !q.active).await;
+    assert_eq!(
+        statuses(&done),
+        [
+            Status::Failed(OpErrorKind::SignatureInvalid),
+            Status::Stopped
+        ]
+    );
+    assert_eq!(requests_for(&w, PARTRIDGE_LATEST), other_manifest_hits);
+    assert_eq!(w.download_hits(), 0);
+    assert!(w.fake.installed_versions().is_empty());
+}
+
+#[tokio::test]
+async fn a_catalog_stop_at_the_platform_boundary_prevents_installer_admission() {
+    let started = Arc::new(Notify::new());
+    let (release, released) = mpsc::channel();
+    let released = Mutex::new(Some(released));
+    let w = World::start(Options {
+        before_install_admission: Some(Arc::new({
+            let started = Arc::clone(&started);
+            move || {
+                if let Some(released) = released.lock().unwrap().take() {
+                    started.notify_one();
+                    released.recv_timeout(Duration::from_secs(15)).unwrap();
+                }
+            }
+        })),
+        ..options()
+    })
+    .await;
+    checked(&w).await;
+    let other_manifest_hits = requests_for(&w, PARTRIDGE_LATEST);
+    w.send(updates());
+    wait_started(&started).await;
+    assert_eq!(w.download_hits(), 1);
+    w.routes
+        .set(CATALOG_SIGNATURE, Reply::Ok(b"bad signature".to_vec()));
+    let rejected = refresh(&w).await;
+    assert_eq!(
+        rejected.update_check.status,
+        UpdateCheckStatus::Failed(OpErrorKind::SignatureInvalid)
+    );
+    release.send(()).unwrap();
+    let done = queue_event(&w, |q| !q.active).await;
+    assert_eq!(
+        statuses(&done),
+        [
+            Status::Failed(OpErrorKind::SignatureInvalid),
+            Status::Stopped
+        ]
+    );
+    assert_eq!(requests_for(&w, PARTRIDGE_LATEST), other_manifest_hits);
+    assert_eq!(w.download_hits(), 1);
+    assert!(w.fake.installed_versions().is_empty());
 }
 
 #[tokio::test]

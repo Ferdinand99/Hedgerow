@@ -259,6 +259,7 @@ impl SelfWorld {
             },
             url_map: Some(url_map(port)),
             mutation_timeout: None,
+            before_install_admission: None,
         };
         let handle = spawn_backend(deps);
         SelfWorld {

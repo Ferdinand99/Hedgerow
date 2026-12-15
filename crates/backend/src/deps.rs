@@ -51,6 +51,9 @@ pub struct AppDeps {
     /// The test deadline for a platform install or uninstall.
     #[cfg(feature = "test-support")]
     pub mutation_timeout: Option<std::time::Duration>,
+    /// Test barrier immediately before the final install admission.
+    #[cfg(feature = "test-support")]
+    pub before_install_admission: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl AppDeps {
@@ -85,6 +88,8 @@ impl AppDeps {
             url_map: None,
             #[cfg(feature = "test-support")]
             mutation_timeout: None,
+            #[cfg(feature = "test-support")]
+            before_install_admission: None,
         })
     }
 }
