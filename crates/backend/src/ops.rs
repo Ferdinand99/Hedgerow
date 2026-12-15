@@ -203,11 +203,15 @@ impl Ctx {
             OpError::new(OpErrorKind::NotAvailable, "this system is not supported")
         })?;
         if repair && target != Target::MacUniversal {
-            return Err(OpError::new(OpErrorKind::NotAvailable, "safe repair is not available on this platform"));
+            return Err(OpError::new(
+                OpErrorKind::NotAvailable,
+                "safe repair is not available on this platform",
+            ));
         }
         let existing = self.detect_one(&app).await?;
         if repair {
-            if !repair_matches(existing.as_ref(), approved) || approved != Some(&app.latest_version) {
+            if !repair_matches(existing.as_ref(), approved) || approved != Some(&app.latest_version)
+            {
                 return Ok(InstallOutcome::OfferChanged);
             }
         } else if let Some(approved) = approved {
@@ -287,7 +291,11 @@ impl Ctx {
             return Ok(InstallOutcome::OfferChanged);
         }
         let installed_version = existing.as_ref().and_then(|i| i.version.as_ref());
-        let version = match check_offer(&manifest, &app.min_version, if repair { None } else { installed_version })? {
+        let version = match check_offer(
+            &manifest,
+            &app.min_version,
+            if repair { None } else { installed_version },
+        )? {
             Offer::UpToDate => {
                 let installed =
                     installed_version.expect("an up-to-date offer has an installed version");
@@ -336,6 +344,20 @@ impl Ctx {
         } else {
             None
         };
+        if let Some(bytes) = download_bytes.filter(|_| new_install || repair) {
+            self.blocking(OPEN_TIMEOUT, move || {
+                let available = hedgerow_platform::available_bytes(&downloads)?;
+                if available.is_some_and(|available| bytes > available) {
+                    Err(OpError::new(
+                        OpErrorKind::DiskFull,
+                        "there is not enough space for the confirmed download",
+                    ))
+                } else {
+                    Ok(())
+                }
+            })
+            .await??;
+        }
         {
             let mut busy = self.lock_busy();
             let shared = self.lock_shared();
@@ -343,11 +365,13 @@ impl Ctx {
             // queue. Admit the transfer at this boundary, with no network I/O under either lock.
             let (current, fresh) =
                 self.install_entry_locked(&mut busy, &shared, id, approved.is_some())?;
-            if (new_install || repair) && (current.latest_version != version || !same_install_entry(&current, &app)) {
-                return Ok(InstallOutcome::OfferChanged);
-            }
             if fresh != Freshness::Fresh {
                 return Err(outdated(fresh));
+            }
+            if (new_install || repair)
+                && (current.latest_version != version || !same_install_entry(&current, &app))
+            {
+                return Ok(InstallOutcome::OfferChanged);
             }
             self.send(Event::InstallSelected {
                 id: id.clone(),
@@ -391,7 +415,8 @@ impl Ctx {
                 if observed != existing || !repair_matches(observed.as_ref(), Some(approved)) {
                     return Ok(InstallOutcome::OfferChanged);
                 }
-            } else if let Some(outcome) = queued_position(observed.as_ref(), approved, new_install)? {
+            } else if let Some(outcome) = queued_position(observed.as_ref(), approved, new_install)?
+            {
                 return Ok(outcome);
             }
             observed
@@ -456,6 +481,8 @@ impl Ctx {
                 if repair {
                     let installed = existing.as_ref().ok_or(hedgerow_platform::PlatformError::NotSupported)?;
                     platform.repair(&entry, verified, installed).map(|_| ())
+                } else if new_install {
+                    platform.install_new(&entry, verified).map(|_| ())
                 } else {
                     platform.install(&entry, verified, existing.as_ref()).map(|_| ())
                 }
@@ -604,13 +631,17 @@ impl Ctx {
         guard: Arc<OpGuard>,
     ) -> Result<(), OpError> {
         let (app, _) = self.app_entry(id)?;
-        let installed = self.detect_one(&app).await?
+        let installed = self
+            .detect_one(&app)
+            .await?
             .ok_or_else(|| OpError::new(OpErrorKind::NotAvailable, "the app is not installed"))?;
         let platform = self.platform.clone();
         self.blocking(OPEN_TIMEOUT, move || {
             let _guard = guard;
             platform.reveal(&app, &installed)
-        }).await?.map_err(OpError::from)
+        })
+        .await?
+        .map_err(OpError::from)
     }
 
     /// Opens an address that the catalog names (a news link or the page of an app) in the
@@ -665,9 +696,11 @@ fn same_install_entry(a: &hedgerow_catalog::AppEntry, b: &hedgerow_catalog::AppE
 fn repair_matches(installed: Option<&Installation>, version: Option<&Version>) -> bool {
     installed.is_some_and(|installed| {
         installed.managed == Managed::ByLauncher
-            && installed.version.as_ref().zip(version).is_some_and(|(installed, approved)| {
-                installed.cmp_precedence(approved).is_eq()
-            })
+            && installed
+                .version
+                .as_ref()
+                .zip(version)
+                .is_some_and(|(installed, approved)| installed.cmp_precedence(approved).is_eq())
     })
 }
 
@@ -691,14 +724,29 @@ mod install_position_tests {
             version: Some(Version::parse("1.2.3+installed").unwrap()),
             location: PathBuf::from("App.app"),
         };
-        assert!(repair_matches(Some(&installed), Some(&Version::new(1, 2, 3))));
-        assert!(!repair_matches(Some(&installed), Some(&Version::new(1, 2, 2))));
-        assert!(!repair_matches(Some(&installed), Some(&Version::new(1, 2, 4))));
+        assert!(repair_matches(
+            Some(&installed),
+            Some(&Version::new(1, 2, 3))
+        ));
+        assert!(!repair_matches(
+            Some(&installed),
+            Some(&Version::new(1, 2, 2))
+        ));
+        assert!(!repair_matches(
+            Some(&installed),
+            Some(&Version::new(1, 2, 4))
+        ));
         installed.managed = Managed::ByApp;
-        assert!(!repair_matches(Some(&installed), Some(&Version::new(1, 2, 3))));
+        assert!(!repair_matches(
+            Some(&installed),
+            Some(&Version::new(1, 2, 3))
+        ));
         installed.managed = Managed::ByLauncher;
         installed.version = None;
-        assert!(!repair_matches(Some(&installed), Some(&Version::new(1, 2, 3))));
+        assert!(!repair_matches(
+            Some(&installed),
+            Some(&Version::new(1, 2, 3))
+        ));
     }
 
     #[test]
@@ -710,8 +758,10 @@ mod install_position_tests {
             version: Some(version.clone()),
             location: PathBuf::from("app"),
         };
-        assert!(matches!(queued_position(Some(&existing), &version, true),
-            Ok(Some(InstallOutcome::OfferChanged))));
+        assert!(matches!(
+            queued_position(Some(&existing), &version, true),
+            Ok(Some(InstallOutcome::OfferChanged))
+        ));
         assert!(matches!(queued_position(None, &version, true), Ok(None)));
         assert!(queued_position(None, &version, false).is_err());
     }

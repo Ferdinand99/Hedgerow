@@ -616,20 +616,21 @@ impl MacPlatform {
 }
 
 #[cfg(target_os = "macos")]
-fn exchange_bundles(staged: &Path, target: &Path) -> Result<(), PlatformError> {
+fn rename_bundle(staged: &Path, target: &Path, flag: u32) -> Result<(), PlatformError> {
     use std::ffi::{c_char, c_int, c_uint, CString};
     use std::os::unix::ffi::OsStrExt;
 
     extern "C" {
         fn renamex_np(from: *const c_char, to: *const c_char, flags: c_uint) -> c_int;
     }
-    const RENAME_SWAP: c_uint = 0x0000_0002;
-    let path = |path: &Path| CString::new(path.as_os_str().as_bytes())
-        .map_err(|error| PlatformError::Io(error.to_string()));
+    let path = |path: &Path| {
+        CString::new(path.as_os_str().as_bytes())
+            .map_err(|error| PlatformError::Io(error.to_string()))
+    };
     let staged = path(staged)?;
     let target = path(target)?;
     // Both pointers name live NUL-terminated strings for this call.
-    if unsafe { renamex_np(staged.as_ptr(), target.as_ptr(), RENAME_SWAP) } == 0 {
+    if unsafe { renamex_np(staged.as_ptr(), target.as_ptr(), flag) } == 0 {
         Ok(())
     } else {
         Err(std::io::Error::last_os_error().into())
@@ -679,6 +680,37 @@ impl crate::types::Platform for MacPlatform {
     /// as an option). The path is used and not `open -b <bundle id>`, which asks the system for
     /// any copy of the app and may find another one, or none while a new install has not been
     /// indexed yet.
+    fn install_new(
+        &self,
+        app: &AppEntry,
+        artifact: VerifiedArtifact,
+    ) -> Result<Installation, PlatformError> {
+        let mac = Self::mac_target(app)?;
+        let system = self
+            .search_dirs
+            .first()
+            .ok_or(PlatformError::NotSupported)?;
+        let user = self.search_dirs.last().ok_or(PlatformError::NotSupported)?;
+        let mut folder = choose_install_dir(None, system, user);
+        if folder != *user && fs::symlink_metadata(folder.join(&mac.app_name)).is_ok() {
+            folder = user.clone();
+        }
+        let location = folder.join(&mac.app_name);
+        let info = place_bundle(artifact, &location, &mac.bundle_id, |staged, target| {
+            if self.detect_impl(app)?.is_some() {
+                return Err(PlatformError::NotManagedByLauncher);
+            }
+            const RENAME_EXCL: u32 = 0x0000_0004;
+            rename_bundle(staged, target, RENAME_EXCL)
+        })?;
+        Ok(Installation {
+            kind: InstallKind::MacApp,
+            managed: Managed::ByLauncher,
+            version: Some(info.version),
+            location,
+        })
+    }
+
     fn repair(
         &self,
         app: &AppEntry,
@@ -694,35 +726,59 @@ impl crate::types::Platform for MacPlatform {
             return Err(PlatformError::NotSupported);
         }
         let approved = artifact.version().clone();
-        let info = place_bundle(artifact, &existing.location, &mac.bundle_id, |staged, target| {
-            let metadata = fs::symlink_metadata(target)?;
-            if !metadata.is_dir() || metadata.file_type().is_symlink() || has_store_receipt(target) {
-                return Err(PlatformError::NotManagedByLauncher);
-            }
-            check_place(target, &mac.bundle_id)?;
-            if !read_bundle_info(target)?.version.cmp_precedence(&approved).is_eq() {
-                return Err(PlatformError::NotSupported);
-            }
-            if bundle_running(target) {
-                return Err(PlatformError::AppRunning);
-            }
-            // A failed or unsupported exchange leaves the original at its place. There is
-            // no fallback to removing it first. Both entries are on the same volume.
-            exchange_bundles(staged, target)
-        })?;
-        Ok(Installation { version: Some(info.version), ..existing.clone() })
+        let info = place_bundle(
+            artifact,
+            &existing.location,
+            &mac.bundle_id,
+            |staged, target| {
+                let metadata = fs::symlink_metadata(target)?;
+                if !metadata.is_dir()
+                    || metadata.file_type().is_symlink()
+                    || has_store_receipt(target)
+                {
+                    return Err(PlatformError::NotManagedByLauncher);
+                }
+                check_place(target, &mac.bundle_id)?;
+                if !read_bundle_info(target)?
+                    .version
+                    .cmp_precedence(&approved)
+                    .is_eq()
+                {
+                    return Err(PlatformError::NotSupported);
+                }
+                if bundle_running(target) {
+                    return Err(PlatformError::AppRunning);
+                }
+                // A failed or unsupported exchange leaves the original at its place. There is
+                // no fallback to removing it first. Both entries are on the same volume.
+                const RENAME_SWAP: u32 = 0x0000_0002;
+                rename_bundle(staged, target, RENAME_SWAP)
+            },
+        )?;
+        Ok(Installation {
+            version: Some(info.version),
+            ..existing.clone()
+        })
     }
 
     fn reveal(&self, app: &AppEntry, inst: &Installation) -> Result<(), PlatformError> {
         let mac = Self::mac_target(app)?;
-        if !inst.location.is_absolute() || !self.is_search_place(&inst.location, mac)
+        if !inst.location.is_absolute()
+            || !self.is_search_place(&inst.location, mac)
             || !fs::symlink_metadata(&inst.location)?.is_dir()
         {
             return Err(PlatformError::NotSupported);
         }
         check_place(&inst.location, &mac.bundle_id)?;
-        let result = std::process::Command::new("/usr/bin/open").arg("-R").arg(&inst.location).status()?;
-        if result.success() { Ok(()) } else { Err(PlatformError::Io("Finder could not reveal the app".into())) }
+        let result = std::process::Command::new("/usr/bin/open")
+            .arg("-R")
+            .arg(&inst.location)
+            .status()?;
+        if result.success() {
+            Ok(())
+        } else {
+            Err(PlatformError::Io("Finder could not reveal the app".into()))
+        }
     }
 
     fn open(&self, app: &AppEntry, inst: &Installation) -> Result<(), PlatformError> {
@@ -750,5 +806,27 @@ impl crate::types::Platform for MacPlatform {
                 status.code().unwrap_or(-1)
             )))
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod native_bundle_rename_tests {
+    use super::*;
+
+    #[test]
+    fn an_exclusive_install_keeps_the_existing_bundle_and_exchange_keeps_both_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("staged");
+        let target = dir.path().join("target");
+        fs::create_dir(&staged).unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(staged.join("new"), b"staged").unwrap();
+        fs::write(target.join("old"), b"existing").unwrap();
+
+        assert!(rename_bundle(&staged, &target, 0x0000_0004).is_err());
+        assert_eq!(fs::read(target.join("old")).unwrap(), b"existing");
+        rename_bundle(&staged, &target, 0x0000_0002).unwrap();
+        assert_eq!(fs::read(target.join("new")).unwrap(), b"staged");
+        assert_eq!(fs::read(staged.join("old")).unwrap(), b"existing");
     }
 }

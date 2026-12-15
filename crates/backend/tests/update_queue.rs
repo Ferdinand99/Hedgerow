@@ -1075,3 +1075,27 @@ async fn a_pending_relaunch_excludes_a_new_app_queue() {
     assert!(w.fake.installed_versions().is_empty());
     release.notify_one();
 }
+
+#[tokio::test]
+async fn a_batch_install_does_not_replace_an_app_installed_while_waiting() {
+    let w = World::start(Options::default()).await;
+    wait_state(&w.handle, |state| {
+        state.catalog.is_some() && state.apps.len() >= 2
+    })
+    .await;
+    let (started, release, order) = hold_first(&w);
+    let Command::StartUpdates(approved) = updates() else {
+        unreachable!()
+    };
+    w.send(Command::StartInstalls(approved));
+    wait_started(&started).await;
+    let mut independent = nsis_user("1.2.4");
+    independent.location = PathBuf::from("/apps/patient-partridge");
+    w.fake
+        .set_app_installation(&id(PARTRIDGE), Some(independent));
+    release.send(()).unwrap();
+
+    let complete = queue_event(&w, |queue| queue.new_installs && !queue.active).await;
+    assert_eq!(statuses(&complete), [Status::Updated, Status::OfferChanged]);
+    assert_eq!(&*order.lock().unwrap(), &[NEWT]);
+}

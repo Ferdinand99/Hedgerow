@@ -29,6 +29,32 @@ Move Hedgerow to the Applications folder before you start it for the first time,
 
 How the signing works, and what is checked, is in [docs/signing.md](docs/signing.md); how the launcher updates itself is in [docs/updates.md](docs/updates.md).
 
+## Finding and installing apps
+
+Home brings together recently opened apps, ordered favorites, unread news for installed apps, and
+suggestions available for your device. Successful app launches, including launches from the system
+status menu, update the local recent list. Viewing an app's details marks its news read. Use the
+earlier and later buttons on Home to reorder favorites.
+
+Enable **Quick launcher** in Settings to use **Ctrl+Alt+K** on Windows or **Command+Option+K** on
+macOS while Hedgerow is running. The shortcut is off by default. It opens a compact search view
+even when background mode has hidden the window. Use the arrow keys to select an installed app,
+Enter to open it, or Escape to go back. The view links to Details and Updates. If the system rejects
+the shortcut, turn it off or retry after the other registration is removed.
+
+Under **All apps**, select apps to install together and review the versions before confirming.
+Total download size is shown only when every selection has a matching measured size. Hedgerow
+installs these versions in order and stops the sequence after a trust, storage, or disk-space failure.
+**Stop after this app** keeps the current installation running. Retry uses the remaining approved
+versions. A changed offer needs a new confirmation.
+
+The app menu opens the app, checks for updates, shows its installation in Finder or File Explorer,
+or removes a launcher-managed copy with confirmation. Repair is available for a closed,
+launcher-managed macOS app at the current signed version. Hedgerow verifies and stages the same
+release, then exchanges the bundles on a filesystem that supports atomic replacement. App data
+outside the bundle stays in place. Windows installers do not provide the rollback guarantee repair
+requires, so repair is unavailable there.
+
 ## Updating apps
 
 Open **Updates**, choose **Check now**, and review the offered versions. Choose **Update** for one app or **Update all** to install the listed updates one at a time. Hedgerow checks each app again before installing its approved version. If the version offered has changed, review the new offer before updating.

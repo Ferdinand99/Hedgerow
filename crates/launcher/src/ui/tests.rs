@@ -4034,17 +4034,51 @@ fn quick_launcher_opens_installed_apps_and_escape_restores_the_page(cx: &mut Tes
     h.push(Event::State(state()));
     let root = h.root.clone();
     h.cx.update(|window, cx| {
-        root.update(cx, |root, cx| root.go_from_status_menu(Page::QuickLaunch, window, cx));
+        root.update(cx, |root, cx| {
+            root.go_from_status_menu(Page::QuickLaunch, window, cx)
+        });
     });
     h.draw();
     h.cx.simulate_keystrokes("down enter");
     assert_eq!(h.sent(), [Command::Open(id("patient-partridge"))]);
     assert_eq!(h.root(|root, _| root.page.clone()), Page::Home);
     h.cx.update(|window, cx| {
-        root.update(cx, |root, cx| root.go_from_status_menu(Page::QuickLaunch, window, cx));
+        root.update(cx, |root, cx| {
+            root.go_from_status_menu(Page::QuickLaunch, window, cx)
+        });
     });
     h.draw();
     h.cx.simulate_keystrokes("escape");
     assert!(h.sent().is_empty());
     assert_eq!(h.root(|root, _| root.page.clone()), Page::Home);
+}
+
+#[gpui::test]
+fn batch_install_waits_for_confirmation_and_rechecks_the_offered_version(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    let mut available = state();
+    h.push(Event::State(available.clone()));
+    h.root(|root, cx| root.go(Page::AllApps, cx));
+    h.draw();
+    let mark = h.cx.debug_bounds("batch-mark-nimble-newt").unwrap();
+    h.cx.simulate_click(mark.center(), gpui::Modifiers::default());
+    h.draw();
+    let review = h.cx.debug_bounds("batch-review").unwrap();
+    h.cx.simulate_click(review.center(), gpui::Modifiers::default());
+    h.draw();
+    assert!(h.sent().is_empty());
+    let model = h.model.clone();
+    h.cx.update(|_, cx| {
+        assert!(
+            matches!(&model.read(cx).sheet, Some(Sheet::ConfirmInstalls { size, .. })
+            if size == hedgerow_ui_model::t(Locale::En, "detail.unknown"))
+        );
+    });
+    available.apps[0].entry.latest_version = ver("1.1.0");
+    h.push(Event::State(available));
+    h.draw();
+    let confirm = h.cx.debug_bounds("sheet-install-apps").unwrap();
+    h.cx.simulate_click(confirm.center(), gpui::Modifiers::default());
+    assert!(h.sent().is_empty());
+    assert!(h.root(|root, _| root.install_selection.contains(&id("nimble-newt"))));
 }

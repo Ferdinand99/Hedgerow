@@ -33,7 +33,12 @@ impl Favorites {
             Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
             Err(error) => return Err(error),
         };
-        if ids.len() > LIMIT || ids.iter().enumerate().any(|(index, id)| ids[..index].contains(id)) {
+        if ids.len() > LIMIT
+            || ids
+                .iter()
+                .enumerate()
+                .any(|(index, id)| ids[..index].contains(id))
+        {
             return Err(io::Error::new(ErrorKind::InvalidData, "too many favorites"));
         }
         Ok(Self { path, ids })
@@ -65,7 +70,10 @@ impl Favorites {
         let Some(position) = self.ids.iter().position(|existing| existing == id) else {
             return Ok(());
         };
-        let Some(next) = position.checked_add_signed(offset).filter(|next| *next < self.ids.len()) else {
+        let Some(next) = position
+            .checked_add_signed(offset)
+            .filter(|next| *next < self.ids.len())
+        else {
             return Ok(());
         };
         let mut ids = self.ids.clone();

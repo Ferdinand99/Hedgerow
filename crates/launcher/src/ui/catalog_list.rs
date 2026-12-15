@@ -442,110 +442,122 @@ impl RootView {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(t(locale, "favorites.title")),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(8.0))
-                        .children(links.into_iter().enumerate().map(|(index, link)| {
-                            let selector = format!("favorite-{}", link.id);
-                            let label = if link.can_open {
-                                tf(locale, "favorites.open", &[("app", &link.title)])
-                            } else {
-                                tf(locale, "favorites.unavailable", &[("app", &link.title)])
-                            };
-                            let id = link.id.clone();
-                            let open_id = id.clone();
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .child(
+                .child(div().flex().flex_wrap().gap(px(8.0)).children(
+                    links.into_iter().enumerate().map(|(index, link)| {
+                        let selector = format!("favorite-{}", link.id);
+                        let label = if link.can_open {
+                            tf(locale, "favorites.open", &[("app", &link.title)])
+                        } else {
+                            tf(locale, "favorites.unavailable", &[("app", &link.title)])
+                        };
+                        let id = link.id.clone();
+                        let open_id = id.clone();
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                button(
+                                    SharedString::from(selector.clone()),
+                                    label,
+                                    ButtonKind::Plain,
+                                    link.can_open,
+                                    36.0,
+                                    &theme,
+                                )
+                                .debug_selector(move || selector.clone())
+                                .when(link.can_open, |button| {
+                                    button.on_click(cx.listener(move |root, _, _, cx| {
+                                        root.open_favorite(&open_id, cx)
+                                    }))
+                                }),
+                            )
+                            .children(
+                                [
+                                    (-1, "favorites.earlier", index > 0),
+                                    (1, "favorites.later", index + 1 < count),
+                                ]
+                                .into_iter()
+                                .filter_map(
+                                    |(offset, key, enabled)| {
+                                        if !enabled {
+                                            return None;
+                                        }
+                                        let moved = id.clone();
+                                        Some(
+                                            button(
+                                                SharedString::from(format!(
+                                                    "favorite-move-{offset}-{moved}"
+                                                )),
+                                                tf(locale, key, &[("app", &link.title)]),
+                                                ButtonKind::Plain,
+                                                true,
+                                                36.0,
+                                                &theme,
+                                            )
+                                            .on_click(
+                                                cx.listener(move |root, _, window, cx| {
+                                                    if let Err(error) = crate::favorites::move_by(
+                                                        &moved, offset, cx,
+                                                    ) {
+                                                        eprintln!("hedgerow: {error}");
+                                                        root.model.update(cx, |model, cx| {
+                                                            model.push_toast(
+                                                                t(root.locale, "favorites.error")
+                                                                    .into(),
+                                                                cx,
+                                                            );
+                                                        });
+                                                    } else {
+                                                        window.focus(&root.focus, cx);
+                                                    }
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                        )
+                                    },
+                                ),
+                            )
+                            .when(link.missing, |row| {
+                                let selector = format!("favorite-remove-{id}");
+                                row.child(
                                     button(
                                         SharedString::from(selector.clone()),
-                                        label,
+                                        tf(
+                                            locale,
+                                            "favorites.remove_missing",
+                                            &[("app", &link.title)],
+                                        ),
                                         ButtonKind::Plain,
-                                        link.can_open,
+                                        true,
                                         36.0,
                                         &theme,
                                     )
                                     .debug_selector(move || selector.clone())
-                                    .when(
-                                        link.can_open,
-                                        |button| {
-                                            button.on_click(cx.listener(move |root, _, _, cx| {
-                                                root.open_favorite(&open_id, cx)
-                                            }))
-                                        },
-                                    ),
-                                )
-                                .children([(-1, "favorites.earlier", index > 0),
-                                    (1, "favorites.later", index + 1 < count)].into_iter().filter_map(
-                                    |(offset, key, enabled)| {
-                                        if !enabled { return None; }
-                                        let moved = id.clone();
-                                        Some(button(
-                                            SharedString::from(format!("favorite-move-{offset}-{moved}")),
-                                            tf(locale, key, &[("app", &link.title)]),
-                                            ButtonKind::Plain, true, 36.0, &theme,
-                                        ).on_click(cx.listener(move |root, _, window, cx| {
-                                            if let Err(error) = crate::favorites::move_by(&moved, offset, cx) {
+                                    .on_click(cx.listener(
+                                        move |root, _, window, cx| {
+                                            if !crate::favorites::missing(root.model.read(cx), &id)
+                                            {
+                                                return;
+                                            }
+                                            if let Err(error) = crate::favorites::remove(&id, cx) {
                                                 eprintln!("hedgerow: {error}");
                                                 root.model.update(cx, |model, cx| {
-                                                    model.push_toast(t(root.locale, "favorites.error").into(), cx);
+                                                    model.push_toast(
+                                                        t(root.locale, "favorites.error").into(),
+                                                        cx,
+                                                    );
                                                 });
                                             } else {
                                                 window.focus(&root.focus, cx);
                                             }
                                             cx.notify();
-                                        })))
-                                    },
-                                ))
-                                .when(link.missing, |row| {
-                                    let selector = format!("favorite-remove-{id}");
-                                    row.child(
-                                        button(
-                                            SharedString::from(selector.clone()),
-                                            tf(
-                                                locale,
-                                                "favorites.remove_missing",
-                                                &[("app", &link.title)],
-                                            ),
-                                            ButtonKind::Plain,
-                                            true,
-                                            36.0,
-                                            &theme,
-                                        )
-                                        .debug_selector(move || selector.clone())
-                                        .on_click(
-                                            cx.listener(move |root, _, window, cx| {
-                                                if !crate::favorites::missing(
-                                                    root.model.read(cx),
-                                                    &id,
-                                                ) {
-                                                    return;
-                                                }
-                                                if let Err(error) =
-                                                    crate::favorites::remove(&id, cx)
-                                                {
-                                                    eprintln!("hedgerow: {error}");
-                                                    root.model.update(cx, |model, cx| {
-                                                        model.push_toast(
-                                                            t(root.locale, "favorites.error")
-                                                                .into(),
-                                                            cx,
-                                                        );
-                                                    });
-                                                } else {
-                                                    window.focus(&root.focus, cx);
-                                                }
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    )
-                                })
-                        })),
-                )
+                                        },
+                                    )),
+                                )
+                            })
+                    }),
+                ))
                 .into_any_element(),
         )
     }
@@ -584,32 +596,62 @@ impl RootView {
                 suggestions.push((id.clone(), app.entry.name.clone()));
             }
         }
-        Some(div().flex().flex_col().gap(px(14.0)).children(
-            [("home.recent", recent, true), ("home.unread", news, false),
-                ("home.suggestions", suggestions, false)]
-                .into_iter()
-                .filter(|(_, rows, _)| !rows.is_empty())
-                .map(|(key, rows, open)| {
-                    div().flex().flex_col().gap(px(6.0))
-                        .child(div().id(key).role(Role::Heading).aria_level(3)
-                            .font_weight(FontWeight::SEMIBOLD).child(t(self.locale, key)))
-                        .child(div().flex().flex_wrap().gap(px(8.0)).children(
-                            rows.into_iter().map(|(id, title)| {
-                                button(SharedString::from(format!("{key}-{id}")), title,
-                                    ButtonKind::Plain, true, 36.0, &self.theme)
-                                    .on_click(cx.listener(move |root, _, _, cx| {
-                                        if open {
-                                            if crate::favorites::can_open(root.model.read(cx), &id) {
-                                                root.send(Command::Open(id.clone()), cx);
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(14.0))
+                .children(
+                    [
+                        ("home.recent", recent, true),
+                        ("home.unread", news, false),
+                        ("home.suggestions", suggestions, false),
+                    ]
+                    .into_iter()
+                    .filter(|(_, rows, _)| !rows.is_empty())
+                    .map(|(key, rows, open)| {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id(key)
+                                    .role(Role::Heading)
+                                    .aria_level(3)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(t(self.locale, key)),
+                            )
+                            .child(div().flex().flex_wrap().gap(px(8.0)).children(
+                                rows.into_iter().map(|(id, title)| {
+                                    button(
+                                        SharedString::from(format!("{key}-{id}")),
+                                        title,
+                                        ButtonKind::Plain,
+                                        true,
+                                        36.0,
+                                        &self.theme,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |root, _, _, cx| {
+                                            if open {
+                                                if crate::favorites::can_open(
+                                                    root.model.read(cx),
+                                                    &id,
+                                                ) {
+                                                    root.send(Command::Open(id.clone()), cx);
+                                                }
+                                            } else if root.model.read(cx).card(&id).is_some() {
+                                                root.on_open_detail(&id, cx);
                                             }
-                                        } else if root.model.read(cx).card(&id).is_some() {
-                                            root.on_open_detail(&id, cx);
-                                        }
-                                    }))
-                            })
-                        )
-                })
-        ).into_any_element())
+                                        },
+                                    ))
+                                }),
+                            ))
+                    }),
+                )
+                .into_any_element(),
+        )
     }
 
     /// The first start: nothing is installed yet.
@@ -654,7 +696,10 @@ impl RootView {
             )
     }
 
-    fn selected_installs(&self, cx: &gpui::App) -> Option<(Vec<hedgerow_backend::AppUpdate>, Option<u64>)> {
+    fn selected_installs(
+        &self,
+        cx: &gpui::App,
+    ) -> Option<(Vec<hedgerow_backend::AppUpdate>, Option<u64>)> {
         let model = self.model.read(cx);
         let state = model.state.as_ref()?;
         if !model.catalog_is_current() || self.install_selection.is_empty() {
@@ -665,19 +710,30 @@ impl RootView {
         for id in &self.install_selection {
             let app = model.card(id).filter(|card| card.view.actions.install)?;
             let version = app.entry.latest_version.clone();
-            let size = hedgerow_ui_model::cards::catalog_download_bytes(&app.entry, &version, state.target);
+            let size = hedgerow_ui_model::cards::catalog_download_bytes(
+                &app.entry,
+                &version,
+                state.target,
+            );
             total = total.and_then(|sum| sum.checked_add(size?));
-            apps.push(hedgerow_backend::AppUpdate { id: id.clone(), version });
+            apps.push(hedgerow_backend::AppUpdate {
+                id: id.clone(),
+                version,
+            });
         }
         Some((apps, total))
     }
 
     pub(super) fn apply_install_selection(
-        &mut self, approved: &[hedgerow_backend::AppUpdate], cx: &mut Context<Self>,
+        &mut self,
+        approved: &[hedgerow_backend::AppUpdate],
+        cx: &mut Context<Self>,
     ) {
         self.close_sheet(cx);
         if self.model.read(cx).can_start_update_queue()
-            && self.selected_installs(cx).is_some_and(|(current, _)| current.as_slice() == approved)
+            && self
+                .selected_installs(cx)
+                .is_some_and(|(current, _)| current.as_slice() == approved)
         {
             self.send(Command::StartInstalls(approved.to_vec()), cx);
             self.install_selection.clear();
@@ -690,55 +746,117 @@ impl RootView {
 
     fn render_install_selection(&self, ids: &[AppId], cx: &mut Context<Self>) -> AnyElement {
         let model = self.model.read(cx);
-        let candidates = ids.iter().chain(self.install_selection.iter().filter(|id| !ids.contains(id)))
+        let candidates = ids
+            .iter()
+            .chain(self.install_selection.iter().filter(|id| !ids.contains(id)))
             .filter_map(|id| {
                 let selected = self.install_selection.contains(id);
                 let available = model.card(id).is_some_and(|card| card.view.actions.install);
                 (selected || available).then(|| (id.clone(), model.app_name(id), selected))
-            }).collect::<Vec<_>>();
+            })
+            .collect::<Vec<_>>();
         let plan = self.selected_installs(cx);
         let total = plan.as_ref().and_then(|(_, total)| *total);
-        let size = total.map_or_else(|| t(self.locale, "detail.unknown").to_owned(),
-            |bytes| format::bytes_label(bytes, self.locale));
+        let size = total.map_or_else(
+            || t(self.locale, "detail.unknown").to_owned(),
+            |bytes| format::bytes_label(bytes, self.locale),
+        );
         let enabled = plan.is_some() && model.can_start_update_queue();
         let locale = self.locale;
-        div().flex().flex_col().gap(px(8.0))
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
             .when(!candidates.is_empty(), |panel| {
-                panel.child(div().id("batch-install-heading").role(Role::Heading).aria_level(2)
-                    .font_weight(FontWeight::SEMIBOLD).child(t(locale, "install_queue.select")))
+                panel.child(
+                    div()
+                        .id("batch-install-heading")
+                        .role(Role::Heading)
+                        .aria_level(2)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(t(locale, "install_queue.select")),
+                )
             })
-            .child(div().flex().flex_wrap().gap(px(8.0)).children(
-                candidates.into_iter().map(|(id, name, selected)| {
-                    let key = if selected { "install_queue.unselect" } else { "install_queue.mark" };
-                    button(SharedString::from(format!("batch-mark-{id}")),
-                        tf(locale, key, &[("app", &name)]), ButtonKind::Plain, true, 36.0, &self.theme)
-                        .aria_toggled(if selected { gpui::Toggled::True } else { gpui::Toggled::False })
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .children(candidates.into_iter().map(|(id, name, selected)| {
+                        let key = if selected {
+                            "install_queue.unselect"
+                        } else {
+                            "install_queue.mark"
+                        };
+                        let selector = format!("batch-mark-{id}");
+                        button(
+                            SharedString::from(selector.clone()),
+                            tf(locale, key, &[("app", &name)]),
+                            ButtonKind::Plain,
+                            true,
+                            36.0,
+                            &self.theme,
+                        )
+                        .debug_selector(move || selector.clone())
+                        .aria_toggled(if selected {
+                            gpui::Toggled::True
+                        } else {
+                            gpui::Toggled::False
+                        })
                         .on_click(cx.listener(move |root, _, _, cx| {
                             if !root.install_selection.remove(&id)
-                                && root.model.read(cx).card(&id).is_some_and(|app| app.view.actions.install)
+                                && root
+                                    .model
+                                    .read(cx)
+                                    .card(&id)
+                                    .is_some_and(|app| app.view.actions.install)
                             {
                                 root.install_selection.insert(id.clone());
                             }
                             cx.notify();
                         }))
-                })
-            ))
+                    })),
+            )
             .when(!self.install_selection.is_empty(), |panel| {
-                panel.child(div().flex().items_center().flex_wrap().gap(px(8.0))
-                    .child(tf(locale, "install_queue.size", &[("size", &size)]))
-                    .child(button("batch-review", t(locale, "install_queue.review"), ButtonKind::Primary,
-                        enabled, 36.0, &self.theme)
-                        .when(enabled, |button| button.on_click(cx.listener(move |root, _, _, cx| {
-                            if let Some((apps, total)) = root.selected_installs(cx) {
-                                let size = total.map_or_else(|| t(root.locale, "detail.unknown").to_owned(),
-                                    |bytes| format::bytes_label(bytes, root.locale));
-                                root.model.update(cx, |model, cx| {
-                                    model.sheet = Some(crate::model::Sheet::ConfirmInstalls { apps, size });
-                                    cx.notify();
-                                });
-                            }
-                        })))))
-            }).into_any_element()
+                panel.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .child(tf(locale, "install_queue.size", &[("size", &size)]))
+                        .child(
+                            button(
+                                "batch-review",
+                                t(locale, "install_queue.review"),
+                                ButtonKind::Primary,
+                                enabled,
+                                36.0,
+                                &self.theme,
+                            )
+                            .debug_selector(|| "batch-review".into())
+                            .when(enabled, |button| {
+                                button.on_click(cx.listener(move |root, _, _, cx| {
+                                    if let Some((apps, total)) = root.selected_installs(cx) {
+                                        let size = total.map_or_else(
+                                            || t(root.locale, "detail.unknown").to_owned(),
+                                            |bytes| format::bytes_label(bytes, root.locale),
+                                        );
+                                        root.model.update(cx, |model, cx| {
+                                            model.sheet =
+                                                Some(crate::model::Sheet::ConfirmInstalls {
+                                                    apps,
+                                                    size,
+                                                });
+                                            cx.notify();
+                                        });
+                                    }
+                                }))
+                            }),
+                        ),
+                )
+            })
+            .into_any_element()
     }
 
     pub(crate) fn render_all_apps(

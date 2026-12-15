@@ -2518,6 +2518,7 @@ dependencies = [
  "flate2",
  "hedgerow-catalog",
  "hedgerow-core",
+ "libc",
  "plist",
  "semver",
  "serde_json",

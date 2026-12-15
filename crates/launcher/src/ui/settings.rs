@@ -64,22 +64,26 @@ impl RootView {
                 eprintln!("hedgerow: global shortcut could not be registered: {error}");
                 Some("quick.conflict")
             }
-            Ok(()) => match preferences::change(cx, |prefs| prefs.quick_shortcut = enabled, false) {
-                Ok(_) => {
-                    if !enabled {
-                        let _ = crate::quick_shortcut::set(false, cx);
+            Ok(()) => {
+                match preferences::change(cx, |prefs| prefs.quick_shortcut = enabled, false) {
+                    Ok(_) => {
+                        if !enabled {
+                            let _ = crate::quick_shortcut::set(false, cx);
+                        }
+                        None
                     }
-                    None
+                    Err(error) => {
+                        let _ = crate::quick_shortcut::set(was_active, cx);
+                        eprintln!("hedgerow: global shortcut choice could not be saved: {error}");
+                        Some("preferences.error")
+                    }
                 }
-                Err(error) => {
-                    let _ = crate::quick_shortcut::set(was_active, cx);
-                    eprintln!("hedgerow: global shortcut choice could not be saved: {error}");
-                    Some("preferences.error")
-                }
-            },
+            }
         };
         if let Some(key) = key {
-            self.model.update(cx, |model, cx| model.push_toast(t(self.locale, key).into(), cx));
+            self.model.update(cx, |model, cx| {
+                model.push_toast(t(self.locale, key).into(), cx)
+            });
         }
         cx.notify();
     }
@@ -405,22 +409,60 @@ impl RootView {
                     ],
                 ))
             })
-            .when_some(preferences::current(cx).filter(|_| crate::quick_shortcut::supported()), |page, prefs| {
-                let active = crate::quick_shortcut::active(cx);
-                let rows = vec![
-                    div().child(hedgerow_ui_model::tf(locale, "quick.shortcut_hint",
-                        &[("shortcut", crate::quick_shortcut::label())])),
-                    div().flex().flex_wrap().gap(px(8.0))
-                        .child(button("quick-off", t(locale, "quick.off"), ButtonKind::Plain,
-                            prefs.quick_shortcut || active, 32.0, &th)
-                            .on_click(cx.listener(|root, _, _, cx| root.change_quick_shortcut(false, cx))))
-                        .child(button("quick-on", t(locale, "quick.on"), ButtonKind::Primary,
-                            !active, 32.0, &th)
-                            .on_click(cx.listener(|root, _, _, cx| root.change_quick_shortcut(true, cx)))),
-                    div().when(prefs.quick_shortcut && !active, |row| row.child(t(locale, "quick.conflict"))),
-                ];
-                page.child(section(t(locale, "quick.title"), rows))
-            })
+            .when_some(
+                preferences::current(cx).filter(|_| crate::quick_shortcut::supported()),
+                |page, prefs| {
+                    let active = crate::quick_shortcut::active(cx);
+                    let rows = vec![
+                        div().child(hedgerow_ui_model::tf(
+                            locale,
+                            "quick.shortcut_hint",
+                            &[("shortcut", crate::quick_shortcut::label())],
+                        )),
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .child(
+                                button(
+                                    "quick-off",
+                                    t(locale, "quick.off"),
+                                    ButtonKind::Plain,
+                                    prefs.quick_shortcut || active,
+                                    32.0,
+                                    &th,
+                                )
+                                .when(
+                                    prefs.quick_shortcut || active,
+                                    |button| {
+                                        button.on_click(cx.listener(|root, _, _, cx| {
+                                            root.change_quick_shortcut(false, cx)
+                                        }))
+                                    },
+                                ),
+                            )
+                            .child(
+                                button(
+                                    "quick-on",
+                                    t(locale, "quick.on"),
+                                    ButtonKind::Primary,
+                                    !active,
+                                    32.0,
+                                    &th,
+                                )
+                                .when(!active, |button| {
+                                    button.on_click(cx.listener(|root, _, _, cx| {
+                                        root.change_quick_shortcut(true, cx)
+                                    }))
+                                }),
+                            ),
+                        div().when(prefs.quick_shortcut && !active, |row| {
+                            row.child(t(locale, "quick.conflict"))
+                        }),
+                    ];
+                    page.child(section(t(locale, "quick.title"), rows))
+                },
+            )
             .when_some(
                 preferences::current(cx).filter(|_| crate::notifications::supported()),
                 |page, preferences| {

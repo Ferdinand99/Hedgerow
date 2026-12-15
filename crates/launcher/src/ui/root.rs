@@ -116,6 +116,7 @@ pub struct RootView {
     pub(crate) view_mode: ViewMode,
     pub(crate) install_selection: std::collections::BTreeSet<AppId>,
     pub(crate) quick_index: usize,
+    pub(crate) quick_return_hidden: bool,
     quick_previous: Option<(Page, hedgerow_ui_model::search::Search)>,
     pub(crate) query: hedgerow_ui_model::search::Search,
     pub(crate) search_layout: Option<super::search::Layout>,
@@ -254,6 +255,7 @@ impl RootView {
             view_mode: ViewMode::Grid,
             install_selection: Default::default(),
             quick_index: 0,
+            quick_return_hidden: false,
             quick_previous: None,
             query: Default::default(),
             search_layout: None,
@@ -316,11 +318,19 @@ impl RootView {
     pub fn send(&mut self, command: Command, cx: &mut Context<Self>) {
         let model = self.model.read(cx);
         match &command {
-            Command::StartUpdates(_) | Command::StartInstalls(_) | Command::RetryUpdates if !model.can_start_update_queue() => {
+            Command::StartUpdates(_) | Command::StartInstalls(_) | Command::RetryUpdates
+                if !model.can_start_update_queue() =>
+            {
                 return
             }
-            Command::Install(_) | Command::Update(_) | Command::Repair(_) if model.install_blocked() => return,
-            Command::Uninstall(id) | Command::Open(id) | Command::Reveal(id) if model.open_or_uninstall_blocked(id) => {
+            Command::Install(_) | Command::Update(_) | Command::Repair(_)
+                if model.install_blocked() =>
+            {
+                return
+            }
+            Command::Uninstall(id) | Command::Open(id) | Command::Reveal(id)
+                if model.open_or_uninstall_blocked(id) =>
+            {
                 return
             }
             Command::InstallSelfUpdate | Command::Relaunch if model.app_commands_blocked() => {
@@ -400,9 +410,12 @@ impl RootView {
 
     /// Opens the page of an app.
     pub fn on_open_detail(&mut self, id: &AppId, cx: &mut Context<Self>) {
-        let news = self.model.read(cx).state.as_ref().and_then(|state| {
-            crate::personal_home::latest_for(state, id).cloned()
-        });
+        let news = self
+            .model
+            .read(cx)
+            .state
+            .as_ref()
+            .and_then(|state| crate::personal_home::latest_for(state, id).cloned());
         if let Some(news) = news {
             crate::personal_home::read(id.clone(), &news, cx);
         }
@@ -417,6 +430,7 @@ impl RootView {
     pub fn go(&mut self, page: Page, cx: &mut Context<Self>) {
         self.menu = None;
         if self.page == Page::QuickLaunch && page != Page::QuickLaunch {
+            self.quick_return_hidden = false;
             if let Some((previous_page, query)) = self.quick_previous.take() {
                 self.page = previous_page;
                 self.query = query;
@@ -451,6 +465,7 @@ impl RootView {
                 self.quick_previous = Some((self.page.clone(), std::mem::take(&mut self.query)));
                 self.quick_index = 0;
                 self.go(Page::QuickLaunch, cx);
+                self.overlay = None;
             }
             window.focus(&self.search_focus, cx);
             return;
@@ -472,17 +487,28 @@ impl RootView {
     fn repair_candidate(&self, id: &AppId, cx: &App) -> Option<AppUpdate> {
         use hedgerow_core::{AppStatus, Managed, Target};
         let model = self.model.read(cx);
-        if model.install_blocked() || !model.catalog_is_current()
+        if model.install_blocked()
+            || !model.catalog_is_current()
             || model.state.as_ref()?.target != Some(Target::MacUniversal)
         {
             return None;
         }
         let app = model.card(id)?;
-        let AppStatus::Installed { version: Some(installed), managed: Managed::ByLauncher } = &app.view.status else {
+        let AppStatus::Installed {
+            version: Some(installed),
+            managed: Managed::ByLauncher,
+        } = &app.view.status
+        else {
             return None;
         };
         let version = &app.entry.latest_version;
-        installed.cmp_precedence(version).is_eq().then(|| AppUpdate { id: id.clone(), version: version.clone() })
+        installed
+            .cmp_precedence(version)
+            .is_eq()
+            .then(|| AppUpdate {
+                id: id.clone(),
+                version: version.clone(),
+            })
     }
 
     pub(crate) fn on_repair_requested(&mut self, id: &AppId, cx: &mut Context<Self>) {
@@ -616,6 +642,11 @@ impl RootView {
             self.page = Page::Home;
         }
         window.focus(&self.focus, cx);
+        if std::mem::take(&mut self.quick_return_hidden)
+            && !crate::background::hide_after_quick_launch(window, cx)
+        {
+            self.background_notice("background.hide_failed", cx);
+        }
         cx.notify();
     }
 
@@ -665,7 +696,7 @@ impl RootView {
         if self.menu.is_some() || self.model.read(cx).sheet.is_some() {
             return;
         }
-        if !matches!(self.page, Page::Home | Page::AllApps) {
+        if !matches!(self.page, Page::Home | Page::AllApps | Page::QuickLaunch) {
             self.page = Page::Home;
         }
         window.focus(&self.search_focus, cx);
@@ -740,8 +771,7 @@ impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let th = self.theme;
         self.carousel.focus_within = self.news_focus.contains_focused(window, cx);
-        let sidebar = (self.page != Page::QuickLaunch)
-            .then(|| self.render_sidebar(window, cx));
+        let sidebar = (self.page != Page::QuickLaunch).then(|| self.render_sidebar(window, cx));
         let content = self.render_content(window, cx);
         let overlays = self.render_overlays(window, cx);
 

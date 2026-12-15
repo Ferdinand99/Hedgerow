@@ -497,13 +497,29 @@ pub fn bind_quit(cx: &mut App) {
     });
 }
 
+pub(crate) fn hide_after_quick_launch(window: &Window, cx: &mut App) -> bool {
+    if !status_menu_ready(cx) || !set_window_visible(window, false, cx) {
+        return false;
+    }
+    let background = cx.global_mut::<Background>();
+    background.hidden = true;
+    background.probe_at = Instant::now() + PROBE_INTERVAL;
+    true
+}
+
 fn show(handle: WindowHandle<RootView>, page: Option<Page>, cx: &mut App) -> bool {
+    let was_hidden = cx.global::<Background>().hidden;
     let visible = handle
         .update(cx, |root, window, cx| {
             let visible = set_window_visible(window, true, cx);
             if visible {
                 if let Some(page) = page {
+                    let remember_hidden =
+                        page == Page::QuickLaunch && root.page != Page::QuickLaunch && was_hidden;
                     root.go_from_status_menu(page, window, cx);
+                    if remember_hidden && root.page == Page::QuickLaunch {
+                        root.quick_return_hidden = true;
+                    }
                 }
                 #[cfg(all(test, not(any(windows, target_os = "macos"))))]
                 {

@@ -1136,7 +1136,14 @@ impl Ctx {
                             // Keep the app reserved through the queue update so a retry cannot
                             // take the old result between completion and reconciliation.
                             let outcome = ctx
-                                .install(&id, Arc::clone(&guard), cancel, approved.as_ref(), false, false)
+                                .install(
+                                    &id,
+                                    Arc::clone(&guard),
+                                    cancel,
+                                    approved.as_ref(),
+                                    false,
+                                    false,
+                                )
                                 .await?;
                             match outcome {
                                 InstallOutcome::OfferChanged => {
@@ -1156,7 +1163,9 @@ impl Ctx {
                             .install(&id, guard, cancel, Some(&version), false, true)
                             .await
                             .map(|outcome| matches!(outcome, InstallOutcome::OfferChanged)),
-                        (Op::Reveal, Some((guard, _))) => ctx.reveal(&id, guard).await.map(|()| false),
+                        (Op::Reveal, Some((guard, _))) => {
+                            ctx.reveal(&id, guard).await.map(|()| false)
+                        }
                         (Op::Uninstall, Some((guard, _))) => {
                             ctx.uninstall(&id, guard).await.map(|()| false)
                         }

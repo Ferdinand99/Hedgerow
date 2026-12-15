@@ -52,12 +52,21 @@ pub enum Sheet {
         retry: Option<Command>,
     },
     /// Asks before an app is removed ("Your data is kept").
-    ConfirmUninstall { id: AppId, name: String },
+    ConfirmUninstall {
+        id: AppId,
+        name: String,
+    },
     ConfirmRepair(hedgerow_backend::AppUpdate),
-    ConfirmInstalls { apps: Vec<hedgerow_backend::AppUpdate>, size: String },
+    ConfirmInstalls {
+        apps: Vec<hedgerow_backend::AppUpdate>,
+        size: String,
+    },
     /// What is new in the version of Hedgerow that is on offer: the notes of the release, as plain
     /// text.
-    SelfUpdateNotes { version: String, notes: String },
+    SelfUpdateNotes {
+        version: String,
+        notes: String,
+    },
 }
 
 /// A picture that is ready to be drawn.
@@ -125,11 +134,14 @@ impl LauncherModel {
     }
 
     pub(crate) fn catalog_is_current(&self) -> bool {
-        self.state.as_ref().and_then(|state| state.catalog.as_ref()).is_some_and(|catalog| {
-            catalog.freshness == hedgerow_catalog::Freshness::Fresh
-                && catalog.expires_at > (self.clock)()
-                && catalog.last_error.is_none()
-        })
+        self.state
+            .as_ref()
+            .and_then(|state| state.catalog.as_ref())
+            .is_some_and(|catalog| {
+                catalog.freshness == hedgerow_catalog::Freshness::Fresh
+                    && catalog.expires_at > (self.clock)()
+                    && catalog.last_error.is_none()
+            })
     }
 
     pub fn app_updates(&self) -> UpdatesModel<'_> {
@@ -358,7 +370,8 @@ impl LauncherModel {
     /// Notes that a command is about to be sent, so that the window shows what it will cause.
     pub fn sent(&mut self, command: &Command, cx: &mut Context<Self>) {
         match command {
-            Command::Install(id) | Command::Update(hedgerow_backend::AppUpdate { id, .. })
+            Command::Install(id)
+            | Command::Update(hedgerow_backend::AppUpdate { id, .. })
             | Command::Repair(hedgerow_backend::AppUpdate { id, .. }) => {
                 if matches!(command, Command::Update(_)) {
                     let installed = self.installed_version(id);
@@ -675,6 +688,9 @@ impl LauncherModel {
     }
 
     fn record_queue_results(&self, queue: &UpdateQueue, cx: &mut App) {
+        if queue.new_installs {
+            return;
+        }
         use crate::history::Outcome;
         use hedgerow_backend::QueueItemStatus as Status;
         for row in &queue.items {

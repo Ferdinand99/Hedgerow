@@ -721,6 +721,17 @@ impl WindowsPlatform {
         existing: Option<&Installation>,
         run: Runner<'_>,
     ) -> Result<Installation, PlatformError> {
+        self.install_checked(app, artifact, existing, run, false)
+    }
+
+    fn install_checked(
+        &self,
+        app: &AppEntry,
+        artifact: VerifiedArtifact,
+        existing: Option<&Installation>,
+        run: Runner<'_>,
+        new_only: bool,
+    ) -> Result<Installation, PlatformError> {
         let t = Self::target(app)?;
         if artifact.kind() != ArtifactKind::NsisSetup {
             return Err(PlatformError::NotSupported);
@@ -730,6 +741,9 @@ impl WindowsPlatform {
         // name that the signature gave it, and be the installer of this app (`<product>_...`).
         check_installer_path(artifact.path(), artifact.file_name(), &t.display_name)?;
         let present = self.managed_now(t, existing)?;
+        if new_only && present.is_some() {
+            return Err(PlatformError::NotManagedByLauncher);
+        }
         if let Some(found) = &present {
             let location = &found.installation.location;
             check_plain_dir(location)?;
@@ -999,14 +1013,25 @@ impl crate::types::Platform for WindowsPlatform {
         self.uninstall_impl(app, inst, &run_and_wait)
     }
 
+    fn install_new(
+        &self,
+        app: &AppEntry,
+        artifact: VerifiedArtifact,
+    ) -> Result<Installation, PlatformError> {
+        self.install_checked(app, artifact, None, &run_and_wait, true)
+    }
+
     fn reveal(&self, app: &AppEntry, inst: &Installation) -> Result<(), PlatformError> {
-        let detected = self.detect_impl(app)?.filter(|current| current == inst)
+        let detected = self
+            .detect_impl(app)?
+            .filter(|current| current == inst)
             .ok_or(PlatformError::NotSupported)?;
         if detected.kind == InstallKind::Msix {
             return Err(PlatformError::NotSupported);
         }
         exe_path(&detected, Self::target(app)?)?;
-        let root = std::env::var_os("SystemRoot").filter(|root| Path::new(root).is_absolute())
+        let root = std::env::var_os("SystemRoot")
+            .filter(|root| Path::new(root).is_absolute())
             .ok_or_else(|| PlatformError::Io("SystemRoot is not available".into()))?;
         std::process::Command::new(Path::new(&root).join("explorer.exe"))
             .arg(&detected.location)

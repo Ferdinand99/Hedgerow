@@ -43,7 +43,10 @@ impl Activity {
         {
             Ok(())
         } else {
-            Err(io::Error::new(ErrorKind::InvalidData, "invalid Home activity"))
+            Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "invalid Home activity",
+            ))
         }
     }
 }

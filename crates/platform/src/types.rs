@@ -23,6 +23,18 @@ pub trait Platform: Send + Sync {
         artifact: VerifiedArtifact,
         existing: Option<&Installation>,
     ) -> Result<Installation, PlatformError>;
+    /// Installs a verified release only if no installation was detected at admission.
+    fn install_new(
+        &self,
+        app: &AppEntry,
+        artifact: VerifiedArtifact,
+    ) -> Result<Installation, PlatformError> {
+        if self.detect(app)?.is_some() {
+            return Err(PlatformError::NotManagedByLauncher);
+        }
+        self.install(app, artifact, None)
+    }
+
     /// Removes the app. What the app keeps for the user (settings, data) is left alone.
     fn uninstall(&self, app: &AppEntry, inst: &Installation) -> Result<(), PlatformError>;
     /// Replaces the same verified release without first removing the installed app.

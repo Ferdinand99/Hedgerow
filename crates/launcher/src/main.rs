@@ -16,12 +16,12 @@ mod history;
 mod local_storage;
 mod model;
 mod motion;
-mod personal_home;
 #[cfg(any(windows, target_os = "macos", test))]
 mod notifications;
 #[cfg(not(any(windows, target_os = "macos", test)))]
 #[path = "notifications/unsupported.rs"]
 mod notifications;
+mod personal_home;
 mod preferences;
 mod quick_shortcut;
 #[cfg(feature = "smoke")]

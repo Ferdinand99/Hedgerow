@@ -8,7 +8,11 @@ use super::components::{button, ButtonKind};
 use super::root::RootView;
 
 impl RootView {
-    pub(crate) fn render_update_queue(&self, new_installs: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(crate) fn render_update_queue(
+        &self,
+        new_installs: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let locale = self.locale;
         let theme = self.theme;
         let (view, stopping, can_resume) = {
@@ -28,7 +32,11 @@ impl RootView {
                 model.can_start_update_queue(),
             )
         };
-        let title = if new_installs { "install_queue.title" } else { "queue.title" };
+        let title = if new_installs {
+            "install_queue.title"
+        } else {
+            "queue.title"
+        };
         let rows = view.rows.into_iter().map(|row| {
             div()
                 .debug_selector(move || format!("update-queue-{}", row.id))
@@ -96,7 +104,14 @@ impl RootView {
                         div().child(
                             button(
                                 "queue-retry",
-                                t(locale, if new_installs { "install_queue.retry" } else { "queue.retry" }),
+                                t(
+                                    locale,
+                                    if new_installs {
+                                        "install_queue.retry"
+                                    } else {
+                                        "queue.retry"
+                                    },
+                                ),
                                 ButtonKind::Plain,
                                 can_resume,
                                 36.0,

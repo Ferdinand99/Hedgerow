@@ -189,7 +189,10 @@ impl RootView {
         let key = event.keystroke.key.as_str();
         let m = event.keystroke.modifiers;
         if self.page == super::root::Page::QuickLaunch
-            && !m.platform && !m.control && !m.alt && !m.shift
+            && !m.platform
+            && !m.control
+            && !m.alt
+            && !m.shift
             && self.quick_key(key, window, cx)
         {
             window.prevent_default();

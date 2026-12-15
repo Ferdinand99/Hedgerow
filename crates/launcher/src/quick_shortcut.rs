@@ -17,7 +17,10 @@ mod native {
     pub(super) struct Registration;
     impl Registration {
         pub(super) fn new() -> io::Result<Self> {
-            Err(io::Error::new(io::ErrorKind::Unsupported, "no global shortcut API"))
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "no global shortcut API",
+            ))
         }
 
         pub(super) fn pressed(&self) -> bool {
@@ -34,11 +37,16 @@ pub fn supported() -> bool {
 }
 
 pub fn label() -> &'static str {
-    if cfg!(target_os = "macos") { "⌘⌥K" } else { "Ctrl+Alt+K" }
+    if cfg!(target_os = "macos") {
+        "⌘⌥K"
+    } else {
+        "Ctrl+Alt+K"
+    }
 }
 
 pub fn active(cx: &App) -> bool {
-    cx.try_global::<Shortcut>().is_some_and(|shortcut| shortcut.0.is_some())
+    cx.try_global::<Shortcut>()
+        .is_some_and(|shortcut| shortcut.0.is_some())
 }
 
 pub fn set(enabled: bool, cx: &mut App) -> io::Result<()> {

@@ -16,7 +16,9 @@
 
 pub mod macos;
 pub mod running;
+mod space;
 pub mod types;
+pub use space::available_bytes;
 pub mod windows;
 #[cfg(windows)]
 pub mod windows_msix;

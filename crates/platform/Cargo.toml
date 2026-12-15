@@ -17,6 +17,10 @@ sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 # The private staging folder next to the place an app is installed in.
 tempfile = "3"
 
+# Available space on the download volume.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # Uninstalling moves the app to the Trash.
 [target.'cfg(target_os = "macos")'.dependencies]
 trash = "5"
@@ -29,6 +33,7 @@ windows = { version = "0.62", features = [
   "Foundation_Collections",
   "Management_Deployment",
   "Win32_System_Com",
+  "Win32_Storage_FileSystem",
 ] }
 
 [dev-dependencies]
