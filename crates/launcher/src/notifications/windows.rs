@@ -88,7 +88,12 @@ fn show(
     text.Item(1)?.SetInnerText(&post.body.as_str().into())?;
 
     let toast = ToastNotification::CreateToastNotification(&document)?;
-    toast.SetTag(&post.ticket.native_tag().into())?;
+    // Earlier Windows 10 builds allow only 16 characters in each field.
+    // The pair retains the full attempt identity, including for Hide.
+    let identity = post.ticket.native_tag();
+    let (group, tag) = identity.split_at(16);
+    toast.SetGroup(&group.into())?;
+    toast.SetTag(&tag.into())?;
 
     let activation = responses.clone();
     let activated = post.ticket.clone();
