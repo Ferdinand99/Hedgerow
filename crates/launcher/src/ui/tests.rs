@@ -1627,7 +1627,7 @@ fn assert_requested_queue_apps_are_ineligible(cx: &mut TestAppContext, retry: bo
         Command::StartUpdates(vec![update("patient-partridge")])
     };
     h.root(|root, cx| root.send(command.clone(), cx));
-    assert_eq!(h.sent(), [command.clone()]);
+    assert_eq!(h.sent(), std::slice::from_ref(&command));
     assert!(!prior.can_submit());
     assert!(peer.can_submit());
     poll_notification_adapter(&mut h);
