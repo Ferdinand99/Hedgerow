@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{App, Global, Window, WindowHandle};
 use hedgerow_backend::AppId;
-use hedgerow_ui_model::{t, Locale, UpdatesStatus};
+use hedgerow_ui_model::{Locale, UpdatesStatus};
 
 use crate::ui::root::{Page, RootView};
 
@@ -250,27 +250,64 @@ pub fn set_preferred(enabled: bool, cx: &mut App) -> io::Result<()> {
 
 /// A reachable status menu can hide a busy window. Closing it would end the process.
 pub fn should_close(window: &mut Window, cx: &mut App) -> bool {
+    let Some(root) = window.root::<RootView>().flatten() else {
+        return true;
+    };
+    let Some(handle) = window.window_handle().downcast::<RootView>() else {
+        return false;
+    };
     if !status_menu_ready(cx) {
-        return window
-            .root::<RootView>()
-            .flatten()
-            .is_none_or(|root| root.read(cx).can_quit(cx));
-    }
-    let handle = window.window_handle().downcast::<RootView>();
-    cx.defer(move |cx| {
-        if let Some(handle) = handle {
-            let _ = handle.update(cx, |root, window, cx| {
-                if status_menu_ready(cx) && native::set_visible(window, false) {
-                    let background = cx.global_mut::<Background>();
-                    background.hidden = true;
-                    background.probe_at = Instant::now() + PROBE_INTERVAL;
-                } else if root.can_quit(cx) {
-                    window.remove_window();
-                }
-            });
+        if root.read(cx).can_quit(cx) {
+            return true;
         }
+        let opted_in = cx
+            .try_global::<Background>()
+            .is_some_and(|background| background.preferred);
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |root, _, cx| root.quit_blocked(opted_in, cx));
+        });
+        return false;
+    }
+    cx.defer(move |cx| {
+        let _ = handle.update(cx, |root, window, cx| {
+            if status_menu_ready(cx) && set_window_visible(window, false, cx) {
+                let background = cx.global_mut::<Background>();
+                background.hidden = true;
+                background.probe_at = Instant::now() + PROBE_INTERVAL;
+            } else {
+                window.activate_window();
+                if root.can_quit(cx) {
+                    root.background_notice("background.hide_failed", cx);
+                } else {
+                    root.quit_blocked(true, cx);
+                }
+            }
+        });
     });
     false
+}
+
+#[cfg(all(test, not(any(windows, target_os = "macos"))))]
+struct FailVisibility(bool);
+
+#[cfg(all(test, not(any(windows, target_os = "macos"))))]
+impl Global for FailVisibility {}
+
+#[cfg(all(test, not(any(windows, target_os = "macos"))))]
+pub fn fail_next_visibility_change(cx: &mut App) {
+    cx.set_global(FailVisibility(true));
+}
+
+fn set_window_visible(window: &Window, visible: bool, _cx: &mut App) -> bool {
+    #[cfg(all(test, not(any(windows, target_os = "macos"))))]
+    if _cx
+        .try_global::<FailVisibility>()
+        .is_some_and(|failure| failure.0)
+    {
+        _cx.global_mut::<FailVisibility>().0 = false;
+        return false;
+    }
+    native::set_visible(window, visible)
 }
 
 pub fn reopen(cx: &mut App) {
@@ -314,7 +351,7 @@ fn show(handle: WindowHandle<RootView>, page: Option<Page>, cx: &mut App) {
             if let Some(page) = page {
                 root.go(page, cx);
             }
-            let visible = native::set_visible(window, true);
+            let visible = set_window_visible(window, true, cx);
             window.activate_window();
             visible
         })
@@ -330,9 +367,7 @@ fn show_status_error(cx: &mut App) {
         .and_then(|background| background.window)
     {
         let _ = handle.update(cx, |root, _, cx| {
-            let message = t(root.locale, "background.unavailable");
-            root.model
-                .update(cx, |model, cx| model.push_toast(message.into(), cx));
+            root.background_notice("background.unavailable", cx);
         });
     }
 }

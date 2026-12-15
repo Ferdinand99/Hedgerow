@@ -861,6 +861,38 @@ fn user_quit_waits_for_the_launcher_update_but_relaunch_exits(cx: &mut TestAppCo
 
 #[cfg(not(any(windows, target_os = "macos")))]
 #[gpui::test]
+fn a_failed_background_hide_keeps_the_working_window_and_explains_why(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::Nb);
+    let app = show_overview_transfer(&mut h, None);
+    let profile = tempfile::tempdir().unwrap();
+    h.cx.update(|window, cx| {
+        let handle = window.window_handle().downcast::<RootView>().unwrap();
+        crate::background::fake_status_menu(handle, profile.path().to_owned(), true, cx);
+        crate::background::fail_next_visibility_change(cx);
+        window.on_window_should_close(cx, crate::background::should_close);
+    });
+
+    assert!(!h.cx.simulate_close());
+    h.cx.run_until_parked();
+    h.cx.update(|_, cx| assert!(!crate::background::is_hidden(cx)));
+    h.model.read_with(h.cx, |model, _| {
+        assert!(model.apps_busy());
+        assert!(model
+            .toasts
+            .iter()
+            .any(|toast| toast.text == hedgerow_ui_model::t(Locale::Nb, "background.hide_busy")));
+    });
+    assert!(!h.root(|root, _| root.quit_sent));
+    assert!(h.sent().is_empty());
+
+    h.push(Event::InstallSlot(None));
+    h.push(Event::Done { id: app });
+    h.root(|root, cx| root.request_quit(cx));
+    assert!(h.root(|root, _| root.quit_sent));
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
 fn background_close_and_reopen_keep_the_same_live_queue(cx: &mut TestAppContext) {
     let mut h = Harness::new(cx, Locale::En);
     let app = show_overview_transfer(&mut h, None);

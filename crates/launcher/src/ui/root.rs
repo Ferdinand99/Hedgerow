@@ -14,7 +14,7 @@ use gpui::{
 use hedgerow_backend::{AppUpdate, BackendHandle, Command, OpError};
 use hedgerow_catalog::AppId;
 use hedgerow_ui_model::{
-    banner_model, card_model, library, startup_banner, ButtonModel, Locale, MenuAction,
+    banner_model, card_model, library, startup_banner, t, ButtonModel, Locale, MenuAction,
     PrimaryAction,
 };
 
@@ -132,10 +132,27 @@ impl RootView {
         !model.apps_busy() && !model.self_update.is_busy() && !model.restart_requested
     }
 
-    pub(crate) fn request_quit(&mut self, cx: &App) {
+    pub(crate) fn request_quit(&mut self, cx: &mut App) {
         if self.can_quit(cx) {
             self.finish_quit(cx);
+        } else {
+            self.quit_blocked(false, cx);
         }
+    }
+
+    pub(crate) fn quit_blocked(&self, hide_failed: bool, cx: &mut App) {
+        let key = if hide_failed {
+            "background.hide_busy"
+        } else {
+            "background.quit_busy"
+        };
+        self.background_notice(key, cx);
+    }
+
+    pub(crate) fn background_notice(&self, key: &str, cx: &mut App) {
+        let message = t(self.locale, key);
+        self.model
+            .update(cx, |model, cx| model.push_toast(message.into(), cx));
     }
 
     fn finish_quit(&mut self, cx: &App) {
