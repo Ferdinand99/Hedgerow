@@ -2,7 +2,8 @@
 
 use std::io;
 
-#[cfg(any(target_os = "macos", test))]
+// The fixtures rely on Unix absolute path semantics.
+#[cfg(any(target_os = "macos", all(test, unix)))]
 mod macos_location;
 
 #[cfg(all(windows, not(test)))]
@@ -27,7 +28,7 @@ pub enum Status {
 pub enum EnableRestriction {
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     InstallMacApp,
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     CheckMacInstallation,
     #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     WindowsCommandTooLong,
@@ -336,6 +337,27 @@ mod tests {
         assert_eq!(fake.read().unwrap().status, Status::On);
         save_with(&mut fake, false, || Ok(())).unwrap();
         assert_eq!(fake.read().unwrap().status, Status::Off);
+    }
+
+    #[test]
+    fn mac_installation_restrictions_preserve_existing_registration_and_preferences() {
+        let initial = "old path with original bytes";
+        for restriction in [
+            EnableRestriction::InstallMacApp,
+            EnableRestriction::CheckMacInstallation,
+        ] {
+            let mut fake = Fake {
+                entry: Some(initial.into()),
+                restriction: Some(restriction),
+                ..Fake::default()
+            };
+            assert!(matches!(
+                save_with(&mut fake, true, || panic!("must not save")),
+                Err(ChangeError::Restricted(cause)) if cause == restriction
+            ));
+            assert!(fake.writes.is_empty());
+            assert_eq!(fake.entry.as_deref(), Some(initial));
+        }
     }
 
     #[test]
