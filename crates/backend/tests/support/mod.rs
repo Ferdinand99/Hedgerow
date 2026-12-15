@@ -419,7 +419,9 @@ impl Platform for Fake {
         let kind = match artifact.kind() {
             ArtifactKind::NsisSetup => InstallKind::NsisUser,
             ArtifactKind::AppTarGz => InstallKind::MacApp,
-            ArtifactKind::LauncherZip => panic!("the app received the launcher's update"),
+            ArtifactKind::LauncherZip | ArtifactKind::WindowsRepair => {
+                panic!("unexpected artifact for install")
+            }
         };
         assert_eq!(
             artifact.path().file_name().and_then(|n| n.to_str()),

@@ -1,0 +1,639 @@
+//! A Windows repair moves only previously identified files, using non-replacing handle renames.
+//! The journal is flushed before any installed file moves. Uncertain recovery leaves every copy.
+
+use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::mem::{offset_of, size_of};
+use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle};
+use std::path::{Component, Path, PathBuf};
+use std::ptr;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Security::{
+    GetFileSecurityW, GetSecurityDescriptorControl, GetSecurityDescriptorDacl, SetFileSecurityW,
+    ACL, DACL_SECURITY_INFORMATION, OBJECT_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+};
+use windows::Win32::Storage::FileSystem::{
+    FileRenameInfo, GetFileInformationByHandle, SetFileInformationByHandle,
+    BY_HANDLE_FILE_INFORMATION, FILE_RENAME_INFO,
+};
+
+use hedgerow_catalog::AppEntry;
+use hedgerow_core::{ArtifactKind, VerifiedArtifact};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use super::{payload, recipe, MAX_BYTES};
+use crate::{InstallKind, Installation, Managed, PlatformError};
+
+const WORK: &str = ".hedgerow-repair-v1";
+const JOURNAL: &str = "journal.json";
+const COMPLETE: &str = "complete";
+const GENERIC_READ: u32 = 0x8000_0000;
+const DELETE: u32 = 0x0001_0000;
+const SHARE_READ: u32 = 1;
+const SHARE_WRITE: u32 = 2;
+const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+const ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+const ATTRIBUTE_DIRECTORY: u32 = 0x10;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Identity {
+    volume: u32,
+    index: u64,
+    created: u64,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Item {
+    name: String,
+    original: Identity,
+    candidate: Identity,
+    original_hash: String,
+    expected: String,
+    dacl: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Journal {
+    app: String,
+    version: String,
+    directory: Identity,
+    items: Vec<Item>,
+}
+
+fn uncertain() -> PlatformError {
+    PlatformError::Io(
+        "repair could not prove the file identities; recovery files were retained".into(),
+    )
+}
+
+pub(crate) fn pending(location: &Path) -> bool {
+    match fs::symlink_metadata(location.join(WORK)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        _ => true,
+    }
+}
+
+fn sys(error: windows::core::Error) -> io::Error {
+    io::Error::other(error)
+}
+
+fn handle(file: &File) -> HANDLE {
+    HANDLE(file.as_raw_handle())
+}
+
+fn identity(file: &File, directory: bool) -> io::Result<Identity> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // The file owns the handle through this call.
+    unsafe { GetFileInformationByHandle(handle(file), &mut info) }.map_err(sys)?;
+    if info.dwFileAttributes & ATTRIBUTE_REPARSE_POINT != 0
+        || (info.dwFileAttributes & ATTRIBUTE_DIRECTORY != 0) != directory
+        || (!directory && info.nNumberOfLinks != 1)
+    {
+        return Err(io::Error::other(
+            "repair path is not a plain unlinked entry",
+        ));
+    }
+    Ok(Identity {
+        volume: info.dwVolumeSerialNumber,
+        index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        created: (u64::from(info.ftCreationTime.dwHighDateTime) << 32)
+            | u64::from(info.ftCreationTime.dwLowDateTime),
+    })
+}
+
+fn pin_directory(path: &Path) -> io::Result<File> {
+    lock_directory(path, false)
+}
+
+fn lock_directory(path: &Path, movable: bool) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .access_mode(GENERIC_READ | if movable { DELETE } else { 0 })
+        .share_mode(SHARE_READ | SHARE_WRITE)
+        .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
+        .open(path)?;
+    identity(&file, true)?;
+    Ok(file)
+}
+
+fn open_slot(path: &Path, movable: bool) -> io::Result<Option<File>> {
+    let options = &mut OpenOptions::new();
+    options
+        .access_mode(GENERIC_READ | if movable { DELETE } else { 0 })
+        .share_mode(SHARE_READ)
+        .custom_flags(OPEN_REPARSE_POINT);
+    match options.open(path) {
+        Ok(file) => {
+            identity(&file, false)?;
+            Ok(Some(file))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn hash(file: &mut File) -> io::Result<String> {
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(0))?;
+    if file.metadata()?.len() > MAX_BYTES {
+        return Err(io::Error::other("repair file is too large"));
+    }
+    let mut digest = Sha256::new();
+    let mut limited = file.take(MAX_BYTES + 1);
+    let mut buffer = [0; 16 * 1024];
+    let mut copied = 0;
+    loop {
+        let count = limited.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        copied += count as u64;
+        if copied > MAX_BYTES {
+            return Err(io::Error::other("repair file is too large"));
+        }
+        digest.update(&buffer[..count]);
+    }
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+fn wide(path: &OsStr) -> Vec<u16> {
+    path.encode_wide().chain([0]).collect()
+}
+
+fn rename(file: &File, target: &Path) -> io::Result<()> {
+    let target: Vec<_> = target.as_os_str().encode_wide().collect();
+    let offset = offset_of!(FILE_RENAME_INFO, FileName);
+    let length = (offset + target.len() * size_of::<u16>()).max(size_of::<FILE_RENAME_INFO>());
+    let mut buffer = vec![0usize; length.div_ceil(size_of::<usize>())];
+    // The buffer is zeroed and aligned. ReplaceIfExists is false and RootDirectory is null.
+    unsafe {
+        let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        (*info).FileNameLength = (target.len() * size_of::<u16>()) as u32;
+        ptr::copy_nonoverlapping(
+            target.as_ptr(),
+            buffer.as_mut_ptr().cast::<u8>().add(offset).cast(),
+            target.len(),
+        );
+        SetFileInformationByHandle(handle(file), FileRenameInfo, info.cast(), length as u32)
+    }
+    .map_err(sys)
+}
+
+// Captures the actual DACL of the existing file. Preserve the inheritance-protection bit
+// and compare the ACL bytes after copying and after placement.
+struct Access {
+    data: Vec<usize>,
+    hash: String,
+    protected: bool,
+    partridge: bool,
+}
+
+impl Access {
+    fn read(path: &Path) -> io::Result<Self> {
+        let name = wide(path.as_os_str());
+        let mut length = 0;
+        let flag = DACL_SECURITY_INFORMATION.0;
+        // The first call asks for the required size.
+        unsafe { GetFileSecurityW(PCWSTR(name.as_ptr()), flag, None, 0, &mut length) };
+        if !(1..=65_536).contains(&length) {
+            return Err(io::Error::other("unsupported repair security descriptor"));
+        }
+        let mut data = vec![0usize; (length as usize).div_ceil(size_of::<usize>())];
+        let sd = PSECURITY_DESCRIPTOR(data.as_mut_ptr().cast());
+        let mut control = 0u16;
+        let mut revision = 0;
+        let mut acl: *mut ACL = ptr::null_mut();
+        let mut present = windows::core::BOOL(0);
+        let mut defaulted = windows::core::BOOL(0);
+        unsafe {
+            GetFileSecurityW(PCWSTR(name.as_ptr()), flag, Some(sd), length, &mut length)
+                .ok()
+                .map_err(sys)?;
+            GetSecurityDescriptorControl(sd, &mut control, &mut revision).map_err(sys)?;
+            GetSecurityDescriptorDacl(sd, &mut present, &mut acl, &mut defaulted).map_err(sys)?;
+        }
+        if !present.as_bool() || acl.is_null() {
+            return Err(io::Error::other("repair requires a non-null DACL"));
+        }
+        let offset = (acl as usize)
+            .checked_sub(data.as_ptr() as usize)
+            .ok_or_else(|| io::Error::other("invalid ACL location"))?;
+        if offset.saturating_add(size_of::<ACL>()) > length as usize {
+            return Err(io::Error::other("invalid ACL header"));
+        }
+        let acl_size = usize::from(unsafe { (*acl).AclSize });
+        if acl_size < size_of::<ACL>() || offset.saturating_add(acl_size) > length as usize {
+            return Err(io::Error::other("invalid ACL size"));
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(acl.cast::<u8>(), acl_size) };
+        let protected = control & 0x1000 != 0;
+        let digest = format!("{:x}:{protected}", Sha256::digest(bytes));
+        Ok(Self {
+            data,
+            hash: digest,
+            protected,
+            partridge: permits_partridge(bytes),
+        })
+    }
+
+    fn copy_to(&mut self, path: &Path) -> io::Result<()> {
+        let name = wide(path.as_os_str());
+        let flag = if self.protected {
+            0x8000_0000
+        } else {
+            0x2000_0000
+        };
+        let sd = PSECURITY_DESCRIPTOR(self.data.as_mut_ptr().cast());
+        unsafe {
+            SetFileSecurityW(
+                PCWSTR(name.as_ptr()),
+                OBJECT_SECURITY_INFORMATION(DACL_SECURITY_INFORMATION.0 | flag),
+                sd,
+            )
+            .ok()
+        }
+        .map_err(sys)?;
+        if Self::read(path)?.hash != self.hash {
+            return Err(io::Error::other("repair could not preserve the DACL"));
+        }
+        Ok(())
+    }
+}
+
+fn permits_partridge(acl: &[u8]) -> bool {
+    // S-1-15-2 plus the seven package-specific sub-authorities from the app contract.
+    let mut sid = vec![1, 8, 0, 0, 0, 0, 0, 15];
+    for part in [
+        2u32, 1452645665, 1071814252, 341713739, 2096083442, 1079832312, 2911523698, 3580489556,
+    ] {
+        sid.extend_from_slice(&part.to_le_bytes());
+    }
+    let Some(count) = acl
+        .get(4..6)
+        .and_then(|b| b.try_into().ok())
+        .map(u16::from_le_bytes)
+    else {
+        return false;
+    };
+    let mut rest = &acl[8..];
+    let mut permissions = 0u32;
+    for _ in 0..count {
+        let Some(header) = rest.get(..8) else {
+            return false;
+        };
+        let len = usize::from(u16::from_le_bytes([header[2], header[3]]));
+        if len < 8 || len > rest.len() || header[0] != 0 {
+            // A deny, a conditional ACE or an unfamiliar ACL is not proof of access.
+            return false;
+        }
+        if header[1] & 8 == 0 && rest[8..len] == sid {
+            permissions |= u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+        }
+        rest = &rest[len..];
+    }
+    const READ_EXECUTE: u32 = 0x0012_00a9;
+    permissions & READ_EXECUTE == READ_EXECUTE && permissions & !READ_EXECUTE == 0
+}
+
+fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+fn read_small(path: &Path, cap: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    open_slot(path, false)?
+        .ok_or_else(|| io::Error::other("repair journal missing"))?
+        .take(cap + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > cap {
+        return Err(io::Error::other("repair journal too large"));
+    }
+    Ok(bytes)
+}
+
+struct Slots {
+    live: PathBuf,
+    original: PathBuf,
+    candidate: PathBuf,
+}
+
+impl Slots {
+    fn new(root: &Path, work: &Path, name: &str) -> Self {
+        Self {
+            live: root.join(name),
+            original: work.join(format!("{name}.original")),
+            candidate: work.join(format!("{name}.candidate")),
+        }
+    }
+}
+
+fn checked(path: &Path, id: &Identity, expected: &str, dacl: &str) -> Result<File, PlatformError> {
+    let mut file = open_slot(path, true)?.ok_or_else(uncertain)?;
+    if &identity(&file, false)? != id
+        || hash(&mut file)? != expected
+        || Access::read(path)?.hash != dacl
+    {
+        return Err(uncertain());
+    }
+    Ok(file)
+}
+
+fn live_id(path: &Path) -> io::Result<Option<Identity>> {
+    open_slot(path, false)?
+        .as_ref()
+        .map(|file| identity(file, false))
+        .transpose()
+}
+
+fn cleanup(
+    root: &Path,
+    work: &Path,
+    journal: &Journal,
+    committed: bool,
+) -> Result<(), PlatformError> {
+    // Prove the entire arrangement before deleting any expendable entry. Keep the live
+    // objects open against writers and renames until cleanup finishes.
+    let mut live = Vec::new();
+    let mut obsolete = Vec::new();
+    for item in &journal.items {
+        let slots = Slots::new(root, work, &item.name);
+        let (id, digest, discard, discard_id, discard_digest) = if committed {
+            (
+                &item.candidate,
+                &item.expected,
+                slots.original,
+                &item.original,
+                &item.original_hash,
+            )
+        } else {
+            (
+                &item.original,
+                &item.original_hash,
+                slots.candidate,
+                &item.candidate,
+                &item.expected,
+            )
+        };
+        live.push(checked(&slots.live, id, digest, &item.dacl)?);
+        obsolete.push((discard, discard_id, discard_digest, &item.dacl));
+    }
+    for (path, id, digest, dacl) in obsolete {
+        if live_id(&path)?.is_some() {
+            let file = checked(&path, id, digest, dacl)?;
+            remove_by_handle(&file)?;
+        }
+    }
+    Ok(())
+}
+
+/// Retire the active name before removing terminal records. A crash at this point
+/// cannot make a completed operation look uncommitted.
+fn retire(root: &Path, pinned: File) -> Result<(), PlatformError> {
+    let settled = tempfile::Builder::new()
+        .prefix(".hedgerow-repair-settled-")
+        .tempdir_in(root)?;
+    let archive = settled.path().join("settled");
+    rename(&pinned, &archive)?;
+    let settled = settled.keep();
+    drop(pinned);
+    for name in [COMPLETE, JOURNAL] {
+        if let Some(file) = open_slot(&archive.join(name), true)? {
+            remove_by_handle(&file)?;
+        }
+    }
+    fs::remove_dir(&archive)?;
+    fs::remove_dir(settled)?;
+    Ok(())
+}
+
+fn remove_by_handle(file: &File) -> io::Result<()> {
+    use windows::Win32::Storage::FileSystem::{FileDispositionInfo, FILE_DISPOSITION_INFO};
+    let data = FILE_DISPOSITION_INFO {
+        DeleteFile: true.into(),
+    };
+    // Mark the exact opened file for deletion when the handle closes.
+    unsafe {
+        SetFileInformationByHandle(
+            handle(file),
+            FileDispositionInfo,
+            (&data as *const FILE_DISPOSITION_INFO).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    }
+    .map_err(sys)
+}
+
+fn recover(root: &Path, work: &Path, journal: &Journal) -> Result<(), PlatformError> {
+    if live_id(&work.join(COMPLETE))?.is_some() {
+        if read_small(&work.join(COMPLETE), 16)? != b"completed\n" {
+            return Err(uncertain());
+        }
+        return cleanup(root, work, journal, true);
+    }
+    for item in journal.items.iter().rev() {
+        let slots = Slots::new(root, work, &item.name);
+        match live_id(&slots.live)? {
+            Some(id) if id == item.original => {
+                let _ = checked(&slots.live, &item.original, &item.original_hash, &item.dacl)?;
+                if live_id(&slots.original)?.is_some() {
+                    return Err(uncertain());
+                }
+            }
+            found => {
+                let original = checked(
+                    &slots.original,
+                    &item.original,
+                    &item.original_hash,
+                    &item.dacl,
+                )?;
+                if let Some(id) = found {
+                    if id != item.candidate {
+                        return Err(uncertain());
+                    }
+                    let candidate =
+                        checked(&slots.live, &item.candidate, &item.expected, &item.dacl)?;
+                    rename(&candidate, &slots.candidate)?;
+                } else {
+                    let _ = checked(
+                        &slots.candidate,
+                        &item.candidate,
+                        &item.expected,
+                        &item.dacl,
+                    )?;
+                }
+                rename(&original, &slots.live)?;
+            }
+        }
+    }
+    cleanup(root, work, journal, false)
+}
+
+pub(crate) fn repair(
+    app: &AppEntry,
+    mut artifact: VerifiedArtifact,
+    existing: &Installation,
+    check_install: impl Fn() -> Result<(), PlatformError>,
+) -> Result<Installation, PlatformError> {
+    let recipe = recipe(app).ok_or(PlatformError::NotSupported)?;
+    if existing.kind != InstallKind::NsisUser
+        || existing.managed != Managed::ByLauncher
+        || artifact.kind() != ArtifactKind::WindowsRepair
+        || existing.version.as_ref() != Some(artifact.version())
+    {
+        return Err(PlatformError::NotSupported);
+    }
+    let root = &existing.location;
+    let private = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .ok_or(PlatformError::NotSupported)?;
+    if !root.is_absolute()
+        || !root.starts_with(&private)
+        || root == &private
+        || root
+            .components()
+            .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
+        || !matches!(root.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), std::path::Prefix::Disk(_)))
+    {
+        return Err(PlatformError::NotSupported);
+    }
+    let parents: Vec<_> = root
+        .ancestors()
+        .filter(|path| path.has_root())
+        .map(pin_directory)
+        .collect::<io::Result<_>>()?;
+    let directory = identity(parents.first().ok_or(PlatformError::NotSupported)?, true)?;
+    let version = artifact.version().to_string();
+    let app_id = app.id.as_str();
+    let files = payload::read(artifact.reader()?, app_id, &version, recipe)?;
+    let work = root.join(WORK);
+    check_install()?;
+    if pending(root) {
+        let pinned = lock_directory(&work, true)?;
+        let journal: Journal = serde_json::from_slice(&read_small(&work.join(JOURNAL), 24_000)?)
+            .map_err(|_| uncertain())?;
+        if journal.directory != directory
+            || journal.app != app_id
+            || journal.version != version
+            || journal.items.len() != recipe.replaced
+            || journal
+                .items
+                .iter()
+                .zip(&files)
+                .any(|(item, file)| item.name != file.name || item.expected != file.expected)
+        {
+            return Err(uncertain());
+        }
+        recover(root, &work, &journal)?;
+        retire(root, pinned)?;
+        return Err(PlatformError::Io(
+            "interrupted Windows repair settled; review the app before trying again".into(),
+        ));
+    }
+    for file in files.iter().filter(|file| file.replacement.is_none()) {
+        let mut installed =
+            open_slot(&root.join(file.name), false)?.ok_or(PlatformError::NotSupported)?;
+        if hash(&mut installed)? != file.expected {
+            return Err(PlatformError::NotSupported);
+        }
+    }
+    let space = crate::available_bytes(root)?.ok_or(PlatformError::NotSupported)?;
+    let bytes: u64 = files
+        .iter()
+        .filter_map(|file| file.replacement.as_ref())
+        .map(|b| b.len() as u64)
+        .sum();
+    if bytes.saturating_add(1024 * 1024) > space {
+        return Err(PlatformError::Io(
+            "not enough space for guarded repair".into(),
+        ));
+    }
+    let partridge = app_id == "patient-partridge";
+    if partridge && !Access::read(root)?.partridge {
+        return Err(PlatformError::NotManagedByLauncher);
+    }
+    // Until the complete journal reaches the active name, nothing live has moved.
+    let staging = tempfile::Builder::new()
+        .prefix(".hedgerow-repair-stage-")
+        .tempdir_in(root)?;
+    let staging_path = staging.path();
+    let mut journal = Journal {
+        app: app_id.into(),
+        version,
+        directory,
+        items: Vec::new(),
+    };
+    for file in files.iter().take(recipe.replaced) {
+        let bytes = file.replacement.as_ref().ok_or_else(uncertain)?;
+        let slots = Slots::new(root, staging_path, file.name);
+        let mut source = open_slot(&slots.live, true)?.ok_or(PlatformError::NotSupported)?;
+        let mut access = Access::read(&slots.live)?;
+        if partridge && file.name != recipe.executable && !access.partridge {
+            return Err(PlatformError::NotManagedByLauncher);
+        }
+        write_new(&slots.candidate, bytes)?;
+        access.copy_to(&slots.candidate)?;
+        let mut candidate = open_slot(&slots.candidate, true)?.ok_or_else(uncertain)?;
+        if hash(&mut candidate)? != file.expected {
+            return Err(uncertain());
+        }
+        journal.items.push(Item {
+            name: file.name.into(),
+            original: identity(&source, false)?,
+            candidate: identity(&candidate, false)?,
+            original_hash: hash(&mut source)?,
+            expected: file.expected.clone(),
+            dacl: access.hash,
+        });
+    }
+    write_new(
+        &staging_path.join(JOURNAL),
+        &serde_json::to_vec(&journal).map_err(|_| uncertain())?,
+    )?;
+    let pinned = lock_directory(staging_path, true)?;
+    rename(&pinned, &work)?;
+    let _ = staging.keep();
+    let result: Result<(), PlatformError> = (|| {
+        check_install()?;
+        let mut staged = Vec::new();
+        for item in &journal.items {
+            let slots = Slots::new(root, &work, &item.name);
+            let source = checked(&slots.live, &item.original, &item.original_hash, &item.dacl)?;
+            let candidate = checked(
+                &slots.candidate,
+                &item.candidate,
+                &item.expected,
+                &item.dacl,
+            )?;
+            staged.push((slots, source, candidate));
+        }
+        for (slots, source, candidate) in &staged {
+            rename(source, &slots.original)?;
+            rename(candidate, &slots.live)?;
+        }
+        for ((slots, _, candidate), item) in staged.iter_mut().zip(&journal.items) {
+            if hash(candidate)? != item.expected || Access::read(&slots.live)?.hash != item.dacl {
+                return Err(uncertain());
+            }
+        }
+        check_install()?;
+        write_new(&work.join(COMPLETE), b"completed\n")?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        check_install()?;
+        recover(root, &work, &journal)?;
+        retire(root, pinned)?;
+        return Err(error);
+    }
+    cleanup(root, &work, &journal, true)?;
+    retire(root, pinned)?;
+    Ok(existing.clone())
+}

@@ -24,6 +24,7 @@ pub mod windows;
 pub mod windows_msix;
 #[cfg(windows)]
 pub mod windows_registry;
+pub mod winrepair;
 
 pub use types::{InstallKind, Installation, Managed, Platform, PlatformError};
 

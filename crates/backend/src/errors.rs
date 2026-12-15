@@ -53,6 +53,7 @@ pub enum OpErrorKind {
     /// A folder the launcher keeps its files in can not be written to or is not a plain folder.
     NotWritable,
     Other,
+    RepairUnavailable,
 }
 
 /// An error, with the kind for the window and a sentence for the details.
@@ -65,7 +66,7 @@ pub struct OpError {
 impl OpErrorKind {
     /// Every kind, so that the window can prove that it has a message for each. The test
     /// `all_lists_every_kind` fails when a kind is added and not listed.
-    pub const ALL: [OpErrorKind; 19] = [
+    pub const ALL: [OpErrorKind; 20] = [
         OpErrorKind::Offline,
         OpErrorKind::CatalogInvalid,
         OpErrorKind::CatalogOutdated,
@@ -85,6 +86,7 @@ impl OpErrorKind {
         OpErrorKind::Busy,
         OpErrorKind::NotWritable,
         OpErrorKind::Other,
+        OpErrorKind::RepairUnavailable,
     ];
 }
 
@@ -265,6 +267,7 @@ mod tests {
             OpErrorKind::Busy => 16,
             OpErrorKind::NotWritable => 17,
             OpErrorKind::Other => 18,
+            OpErrorKind::RepairUnavailable => 19,
         }
     }
 
@@ -273,6 +276,6 @@ mod tests {
         for (position, kind) in OpErrorKind::ALL.iter().enumerate() {
             assert_eq!(index_of(*kind), position, "{kind:?} is in the wrong place");
         }
-        assert_eq!(OpErrorKind::ALL.len(), 19);
+        assert_eq!(OpErrorKind::ALL.len(), 20);
     }
 }

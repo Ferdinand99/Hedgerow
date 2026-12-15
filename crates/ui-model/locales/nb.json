@@ -360,14 +360,15 @@
   "install_queue.confirm_text": "Installere disse versjonene etter tur? Samlet nedlastingsstørrelse · {size}.",
   "menu.reveal": "Vis installasjonsmappen",
   "menu.repair": "Reparer",
-  "repair.unavailable": "Sikker reparasjon er ikke tilgjengelig for denne installasjonen. På macOS kreves en installasjon som Hedgerow styrer, med gjeldende signerte versjon.",
+  "repair.unavailable": "Den installerte versjonen har ingen kompatibel signert reparasjonspakke. Installer en tilgjengelig oppdatering for å bruke reparasjon.",
   "repair.title": "Reparere {app} {version}?",
-  "repair.explain": "Hedgerow verifiserer og erstatter denne versjonen der den ligger. Appdata utenfor apppakken blir liggende. Lukk appen før reparasjon.",
+  "repair.explain": "Hedgerow verifiserer erstatningsfilene for denne versjonen og beholder originalene til reparasjonen er bekreftet. Lukk appen først. Appdataene dine blir liggende.",
   "quick.title": "Hurtigstarter",
   "quick.shortcut_hint": "Åpne hurtigstarteren med {shortcut} mens Hedgerow kjører.",
   "quick.on": "Slå på hurtigtast",
   "quick.off": "Slå av hurtigtast",
   "quick.conflict": "Systemet kunne ikke registrere hurtigtasten. En annen app kan allerede bruke den.",
   "quick.empty": "Ingen installerte apper passer med søket.",
-  "quick.details": "Vis detaljer om {app}"
+  "quick.details": "Vis detaljer om {app}",
+  "repair.bundle_missing": "Den installerte versjonen har ingen kompatibel signert reparasjonspakke. Installer en tilgjengelig oppdatering for å bruke reparasjon."
 }

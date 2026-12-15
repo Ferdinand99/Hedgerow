@@ -1,0 +1,198 @@
+//! A deliberately small package format for in-place, same-release Windows repair.
+
+use hedgerow_catalog::AppEntry;
+
+pub const ASSET: &str = "hedgerow-repair-windows-x64-v1.hrp";
+pub const MAX_BYTES: u64 = 128 * 1024 * 1024 + 8192;
+
+struct Recipe {
+    repo: &'static str,
+    executable: &'static str,
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    files: &'static [&'static str],
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    replaced: usize,
+}
+
+const NEWT: Recipe = Recipe {
+    repo: "Nimble-Newt",
+    executable: "nimble-newt.exe",
+    files: &["nimble-newt.exe", "LICENSE", "THIRD-PARTY-NOTICES"],
+    replaced: 1,
+};
+const PARTRIDGE: Recipe = Recipe {
+    repo: "Patient-Partridge",
+    executable: "patient-partridge.exe",
+    files: &[
+        "patient-partridge.exe",
+        "partridge-engine.exe",
+        "partridge-signer.exe",
+        "pdfium.dll",
+        "LICENSE",
+        "THIRD-PARTY-NOTICES",
+        "pdfium-LICENSE",
+    ],
+    replaced: 4,
+};
+
+fn recipe(app: &AppEntry) -> Option<&'static Recipe> {
+    let recipe = match app.id.as_str() {
+        "nimble-newt" => &NEWT,
+        "patient-partridge" => &PARTRIDGE,
+        _ => return None,
+    };
+    let expected = format!(
+        "https://github.com/Ferdinand99/{}/releases/latest/download/latest.json",
+        recipe.repo
+    );
+    let target = app.platforms.windows_x86_64.as_ref()?;
+    (target.exe_name == recipe.executable && app.latest_json_url.as_str() == expected)
+        .then_some(recipe)
+}
+
+pub fn repository(app: &AppEntry) -> Option<&'static str> {
+    Some(recipe(app)?.repo)
+}
+
+#[cfg(any(windows, test))]
+mod payload {
+    use sha2::{Digest, Sha256};
+    use std::io::{self, Read};
+
+    use super::Recipe;
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Header {
+        app: String,
+        version: String,
+        files: Vec<Item>,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Item {
+        name: String,
+        length: u64,
+        sha256: String,
+    }
+
+    pub(super) struct File {
+        pub name: &'static str,
+        pub expected: String,
+        pub replacement: Option<Vec<u8>>,
+    }
+
+    pub(super) fn read(
+        mut reader: impl Read,
+        app: &str,
+        version: &str,
+        recipe: &Recipe,
+    ) -> io::Result<Vec<File>> {
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid Windows repair inventory",
+            )
+        };
+        let mut prefix = [0; 10];
+        reader.read_exact(&mut prefix)?;
+        if &prefix[..6] != b"HRPW1\n" {
+            return Err(invalid());
+        }
+        let length = u32::from_le_bytes(prefix[6..].try_into().map_err(|_| invalid())?) as usize;
+        if !(1..=8_000).contains(&length) {
+            return Err(invalid());
+        }
+        let mut header = vec![0; length];
+        reader.read_exact(&mut header)?;
+        let header: Header = serde_json::from_slice(&header)?;
+        if header.app != app
+            || header.version != version
+            || header.files.len() != recipe.files.len()
+        {
+            return Err(invalid());
+        }
+        let mut total = 0u64;
+        let mut files = Vec::with_capacity(header.files.len());
+        for (index, (item, &name)) in header.files.into_iter().zip(recipe.files).enumerate() {
+            if name != item.name || item.length == 0 {
+                return Err(invalid());
+            }
+            total = total.checked_add(item.length).ok_or_else(invalid)?;
+            if total > 128 * 1024 * 1024 {
+                return Err(invalid());
+            }
+            let mut bytes = vec![0; item.length as usize];
+            reader.read_exact(&mut bytes)?;
+            if format!("{:x}", Sha256::digest(&bytes)) != item.sha256 {
+                return Err(invalid());
+            }
+            let replace = index < recipe.replaced;
+            if replace && !x64_pe(&bytes) {
+                return Err(invalid());
+            }
+            files.push(File {
+                name,
+                expected: item.sha256,
+                replacement: replace.then_some(bytes),
+            });
+        }
+        if reader.read(&mut [0])? != 0 {
+            return Err(invalid());
+        }
+        Ok(files)
+    }
+
+    fn x64_pe(bytes: &[u8]) -> bool {
+        let Some(offset) = bytes
+            .get(60..64)
+            .and_then(|b| b.try_into().ok())
+            .map(u32::from_le_bytes)
+        else {
+            return false;
+        };
+        let offset = offset as usize;
+        bytes.starts_with(b"MZ")
+            && bytes
+                .get(offset..)
+                .is_some_and(|pe| pe.starts_with(b"PE\0\0\x64\x86"))
+    }
+}
+
+#[cfg(windows)]
+pub(crate) mod native;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn verifies_exact_inventory_version_and_bytes() {
+        let mut exe = vec![0; 72];
+        exe[..2].copy_from_slice(b"MZ");
+        exe[60] = 64;
+        exe[64..70].copy_from_slice(b"PE\0\0\x64\x86");
+        let files = [&exe[..], &b"license"[..], &b"notices"[..]];
+        let header = serde_json::to_vec(&serde_json::json!({
+            "app": "nimble-newt", "version": "1.2.3",
+            "files": NEWT.files.iter().zip(files).map(|(name, bytes)| serde_json::json!({
+                "name": name, "length": bytes.len(), "sha256": format!("{:x}", Sha256::digest(bytes)),
+            })).collect::<Vec<_>>()
+        })).unwrap();
+        let mut bytes = b"HRPW1\n".to_vec();
+        bytes.extend_from_slice(&(header.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&header);
+        for file in files {
+            bytes.extend_from_slice(file);
+        }
+        let parsed = payload::read(bytes.as_slice(), "nimble-newt", "1.2.3", &NEWT).unwrap();
+        assert_eq!(parsed[0].name, NEWT.executable);
+        assert_eq!(parsed[0].replacement.as_ref().unwrap(), &exe);
+        assert!(parsed[1].replacement.is_none());
+        assert!(payload::read(bytes.as_slice(), "nimble-newt", "1.2.4", &NEWT).is_err());
+        *bytes.last_mut().unwrap() ^= 1;
+        assert!(payload::read(bytes.as_slice(), "nimble-newt", "1.2.3", &NEWT).is_err());
+    }
+}

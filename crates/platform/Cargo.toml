@@ -16,6 +16,9 @@ semver = "1"
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 # The private staging folder next to the place an app is installed in.
 tempfile = "3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
 
 # Available space on the download volume.
 [target.'cfg(unix)'.dependencies]
@@ -34,13 +37,13 @@ windows = { version = "0.62", features = [
   "Management_Deployment",
   "Win32_System_Com",
   "Win32_Storage_FileSystem",
+  "Win32_Security",
 ] }
 
 [dev-dependencies]
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 # The tests make and sign small app archives with synthetic keys.
 hedgerow-catalog = { path = "../catalog", features = ["sign"] }
-serde_json = "1"
 tar = { version = "0.4", default-features = false }
 # The test against a real release of an app (run on a macOS runner only).
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

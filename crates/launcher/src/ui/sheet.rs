@@ -85,8 +85,23 @@ impl RootView {
                 {
                     push(MenuAction::Open, "action.open");
                 }
-                push(MenuAction::Reveal, "menu.reveal");
-                push(MenuAction::Repair, "menu.repair");
+                if source
+                    .install_location
+                    .as_ref()
+                    .is_some_and(|path| !path.as_os_str().is_empty())
+                    && !matches!(
+                        source.view.status,
+                        hedgerow_core::AppStatus::Installed {
+                            managed: hedgerow_core::Managed::ByStore,
+                            ..
+                        }
+                    )
+                {
+                    push(MenuAction::Reveal, "menu.reveal");
+                }
+                if self.repair_candidate(&open.id, cx).is_some() {
+                    push(MenuAction::Repair, "menu.repair");
+                }
             }
         }
         if matches!(&self.page, super::root::Page::App(id) if id == &open.id) {

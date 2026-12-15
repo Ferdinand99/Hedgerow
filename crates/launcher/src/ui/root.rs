@@ -484,16 +484,19 @@ impl RootView {
     }
 
     /// Asks before an app is removed.
-    fn repair_candidate(&self, id: &AppId, cx: &App) -> Option<AppUpdate> {
+    pub(super) fn repair_candidate(&self, id: &AppId, cx: &App) -> Option<AppUpdate> {
         use hedgerow_core::{AppStatus, Managed, Target};
         let model = self.model.read(cx);
-        if model.install_blocked()
-            || !model.catalog_is_current()
-            || model.state.as_ref()?.target != Some(Target::MacUniversal)
+        if model.install_blocked() || !model.catalog_is_current() {
+            return None;
+        }
+        let target = model.state.as_ref()?.target?;
+        let app = model.card(id)?;
+        if target == Target::WindowsX64
+            && hedgerow_backend::windows_repair_repository(&app.entry).is_none()
         {
             return None;
         }
-        let app = model.card(id)?;
         let AppStatus::Installed {
             version: Some(installed),
             managed: Managed::ByLauncher,
@@ -502,13 +505,16 @@ impl RootView {
             return None;
         };
         let version = &app.entry.latest_version;
-        installed
-            .cmp_precedence(version)
-            .is_eq()
-            .then(|| AppUpdate {
-                id: id.clone(),
-                version: version.clone(),
-            })
+        let same = match target {
+            Target::WindowsX64 => {
+                installed == version && version.pre.is_empty() && version.build.is_empty()
+            }
+            Target::MacUniversal => installed.cmp_precedence(version).is_eq(),
+        };
+        same.then(|| AppUpdate {
+            id: id.clone(),
+            version: version.clone(),
+        })
     }
 
     pub(crate) fn on_repair_requested(&mut self, id: &AppId, cx: &mut Context<Self>) {
