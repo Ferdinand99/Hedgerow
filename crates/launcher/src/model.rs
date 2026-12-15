@@ -250,6 +250,10 @@ impl LauncherModel {
         self.queue_busy() || self.restart_requested || self.quit_requested
     }
 
+    pub fn open_or_uninstall_blocked(&self, id: &AppId) -> bool {
+        self.app_commands_blocked() || self.update_in_progress(id)
+    }
+
     pub fn install_blocked(&self) -> bool {
         self.app_commands_blocked()
             || self.installing_slot.is_some()
@@ -277,17 +281,15 @@ impl LauncherModel {
     }
 
     pub fn restrict_app_card(&self, card: &mut CardModel) {
-        if let Some(primary) = card.primary.as_mut().filter(|primary| {
-            self.app_commands_blocked()
-                || (self.install_blocked()
-                    && matches!(
-                        primary.action,
-                        PrimaryAction::Install | PrimaryAction::Update
-                    ))
-        }) {
-            primary.enabled = false;
+        let open_or_uninstall_blocked = self.open_or_uninstall_blocked(&card.id);
+        if let Some(primary) = card.primary.as_mut() {
+            let blocked = match primary.action {
+                PrimaryAction::Install | PrimaryAction::Update => self.install_blocked(),
+                PrimaryAction::Open => open_or_uninstall_blocked,
+            };
+            primary.enabled &= !blocked;
         }
-        if self.app_commands_blocked() {
+        if open_or_uninstall_blocked {
             card.menu
                 .retain(|item| !matches!(item.action, MenuAction::Open | MenuAction::Uninstall));
         }

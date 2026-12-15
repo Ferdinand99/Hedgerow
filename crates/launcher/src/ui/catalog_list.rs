@@ -525,13 +525,6 @@ impl RootView {
                 model.restrict_app_card(&mut card);
                 if active {
                     card.primary = None;
-                    card.menu.retain(|item| {
-                        !matches!(
-                            item.action,
-                            hedgerow_ui_model::MenuAction::Open
-                                | hedgerow_ui_model::MenuAction::Uninstall
-                        )
-                    });
                 }
                 AppCardView {
                     root: root.clone(),

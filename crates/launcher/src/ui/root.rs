@@ -240,9 +240,7 @@ impl RootView {
                 return
             }
             Command::Install(_) | Command::Update(_) if model.install_blocked() => return,
-            Command::Install(_) | Command::Update(_) | Command::Uninstall(_) | Command::Open(_)
-                if model.app_commands_blocked() =>
-            {
+            Command::Uninstall(id) | Command::Open(id) if model.open_or_uninstall_blocked(id) => {
                 return
             }
             Command::InstallSelfUpdate | Command::Relaunch if model.app_commands_blocked() => {
@@ -337,6 +335,9 @@ impl RootView {
 
     /// Asks before an app is removed.
     pub fn on_uninstall_requested(&mut self, id: &AppId, cx: &mut Context<Self>) {
+        if self.model.read(cx).open_or_uninstall_blocked(id) {
+            return;
+        }
         self.menu = None;
         let name = self
             .model

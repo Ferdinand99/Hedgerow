@@ -49,7 +49,7 @@ impl RootView {
                     detail.show_active_install(model.install_release(id), news, locale);
                 }
                 model.restrict_app_card(&mut detail.card);
-                detail.can_uninstall &= !model.app_commands_blocked();
+                detail.can_uninstall &= !model.open_or_uninstall_blocked(id);
                 let icon_picture = model.picture(&card.entry.icon_url).cloned();
                 let shots: Vec<(Picture, String)> = detail
                     .screenshots

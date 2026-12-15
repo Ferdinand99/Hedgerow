@@ -121,8 +121,9 @@ pub(super) fn more_button(
     th: &Theme,
 ) -> gpui::Stateful<gpui::Div> {
     let id = &card.id;
+    let selector = format!("more-{id}");
     icon_button(
-        ElementId::Name(SharedString::from(format!("more-{id}"))),
+        ElementId::Name(SharedString::from(selector.clone())),
         tf(locale, "menu.more", &[("app", &card.title)]),
         "icons/more.svg",
         16.0,
@@ -130,6 +131,7 @@ pub(super) fn more_button(
         11.0,
         th,
     )
+    .debug_selector(move || selector.clone())
     .on_click(with_root(root, id, |root, id, event, cx| {
         let same = root.menu.as_ref().is_some_and(|m| &m.id == id);
         root.menu = if same {
@@ -390,12 +392,11 @@ pub fn menu_panel(
         } else {
             th.text
         };
+        let selector = format!("menu-{}-{action:?}", card.id);
         panel = panel.child(
             div()
-                .id(ElementId::Name(SharedString::from(format!(
-                    "menu-{}-{:?}",
-                    card.id, item.action
-                ))))
+                .id(ElementId::Name(SharedString::from(selector.clone())))
+                .debug_selector(move || selector.clone())
                 .role(Role::MenuItem)
                 .aria_label(item.label.clone())
                 .when_some(handles.get(index), |row, handle| row.track_focus(handle))

@@ -5,9 +5,7 @@ use gpui::{
     anchored, deferred, div, prelude::*, px, Anchor, AnyElement, Context, Div, FocusHandle,
     FontWeight, IntoElement, Role, Stateful, Window,
 };
-use hedgerow_ui_model::{
-    card_model_for, notes_title, notes_view, t, tf, Activity, CardModel, NoteLine,
-};
+use hedgerow_ui_model::{card_model_for, notes_title, notes_view, t, tf, CardModel, NoteLine};
 
 use super::app_card::menu_panel;
 use super::components::{button, ButtonKind};
@@ -63,12 +61,7 @@ impl RootView {
         let model = self.model.read(cx);
         let source = model.card(&open.id)?;
         let target = model.state.as_ref().and_then(|s| s.target);
-        let activity = if model.uninstalling.contains(&open.id) {
-            Some(Activity::Uninstalling)
-        } else {
-            model.progress.get(&open.id).map(Activity::Op)
-        };
-        let mut card = card_model_for(source, target, self.locale, activity);
+        let mut card = card_model_for(source, target, self.locale, model.activity(&open.id));
         model.restrict_app_card(&mut card);
         if matches!(&self.page, super::root::Page::App(id) if id == &open.id) {
             card.menu
