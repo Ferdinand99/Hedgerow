@@ -246,3 +246,17 @@ license = "MIT"
 path = 'LICENSE.txt'
 license = 'MIT'
 checksum = '3823dda7cf046602f4b4e77ec8e227863dc4736037cc85bb33d9f19febe16bb7'
+
+# dpi 0.1.2 separates the Apache-licensed crate from the MIT libm code it includes.
+[dpi.clarify]
+license = "Apache-2.0 AND MIT"
+
+[[dpi.clarify.files]]
+path = 'LICENSE'
+license = 'Apache-2.0'
+checksum = '6dc0e068dcf3a5bc8e054205b85b7720e1d49265bbc64bf515d2cf79197df69a'
+
+[[dpi.clarify.files]]
+path = 'LICENSE-LIBM-MIT'
+license = 'MIT'
+checksum = '9eff396a99bafd208e7126602420d6864f6066c08b84485a5b032320a9c01997'
