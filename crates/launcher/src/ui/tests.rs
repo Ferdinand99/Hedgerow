@@ -1211,6 +1211,48 @@ fn update_failure_history_writes_versions_without_raw_error_details(cx: &mut Tes
 }
 
 #[gpui::test]
+fn an_uninstall_blocks_favorites_and_quit_until_its_terminal_event(cx: &mut TestAppContext) {
+    cx.update(crate::background::bind_quit);
+    let mut h = Harness::new(cx, Locale::En);
+    let dir = tempfile::tempdir().unwrap();
+    let app = id("patient-partridge");
+    h.push(Event::State(state()));
+    h.cx.update(|_, cx| {
+        crate::favorites::setup(dir.path(), cx);
+        crate::favorites::toggle(&app, cx).unwrap();
+    });
+    h.root(|root, cx| root.on_uninstall_confirmed(&app, cx));
+    assert_eq!(h.sent(), [Command::Uninstall(app.clone())]);
+    h.draw();
+    let button = h.cx.debug_bounds("favorite-patient-partridge").unwrap();
+    h.cx.simulate_click(button.center(), gpui::Modifiers::default());
+    h.root(|root, cx| {
+        let links = crate::favorites::links(root.model.read(cx), cx);
+        assert!(!links[0].can_open); // The system menu receives the same link state.
+        root.open_favorite(&app, cx);
+        root.send(Command::Open(app.clone()), cx);
+    });
+    assert!(h.sent().is_empty());
+    h.push(Event::AppActionRejected {
+        id: app.clone(),
+        err: OpError::new(OpErrorKind::Busy, "competing open"),
+    });
+    h.cx.dispatch_action(actions::Quit);
+    assert!(!h.root(|root, _| root.quit_sent));
+    assert!(h.model.read_with(h.cx, |model, _| model.apps_busy()));
+
+    // A real failure still releases the uninstall. The installed app can be opened again.
+    h.push(Event::Failed {
+        id: Some(app.clone()),
+        err: OpError::new(OpErrorKind::AppRunning, "uninstall ended"),
+    });
+    h.root(|root, cx| root.open_favorite(&app, cx));
+    assert_eq!(h.sent(), [Command::Open(app)]);
+    h.cx.dispatch_action(actions::Quit);
+    assert!(h.root(|root, _| root.quit_sent));
+}
+
+#[gpui::test]
 fn library_favorites_open_installed_apps_without_offering_install(cx: &mut TestAppContext) {
     let mut h = Harness::new(cx, Locale::En);
     let profile = tempfile::tempdir().unwrap();

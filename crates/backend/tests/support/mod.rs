@@ -665,7 +665,7 @@ impl World {
         let app = id(app);
         collect_until(&self.handle, move |event| match event {
             Event::Done { id } => *id == app,
-            Event::Failed { id: Some(id), .. } => *id == app,
+            Event::Failed { id: Some(id), .. } | Event::AppActionRejected { id, .. } => *id == app,
             _ => false,
         })
         .await
@@ -675,7 +675,7 @@ impl World {
     pub async fn error_of(&self, app: &str) -> OpError {
         let events = self.until_end(app).await;
         match events.last() {
-            Some(Event::Failed { err, .. }) => err.clone(),
+            Some(Event::Failed { err, .. } | Event::AppActionRejected { err, .. }) => err.clone(),
             other => panic!("expected a failure, got {other:?}"),
         }
     }

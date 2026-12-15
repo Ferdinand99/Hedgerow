@@ -210,7 +210,7 @@ impl Installations {
 /// Which operations are running.
 #[derive(Default)]
 pub(crate) struct Busy {
-    pub apps: HashSet<AppId>,
+    apps: HashMap<AppId, ReservationKind>,
     pub installing: Option<AppId>,
     pub cancels: HashMap<AppId, watch::Sender<bool>>,
     pub queue: UpdateQueue,
@@ -224,6 +224,10 @@ pub(crate) struct Busy {
 }
 
 impl Busy {
+    pub(crate) fn has_app_work(&self) -> bool {
+        !self.apps.is_empty()
+    }
+
     pub(crate) fn self_work_pending(&self) -> bool {
         self.self_installs != 0 || self.relaunches != 0 || self.relaunch_started
     }
@@ -508,33 +512,47 @@ impl Ctx {
     pub(crate) fn acquire(
         self: &Arc<Self>,
         id: &AppId,
-        installing: bool,
+        kind: ReservationKind,
         queued: bool,
-    ) -> Result<(Arc<OpGuard>, watch::Receiver<bool>), OpError> {
+    ) -> Result<(Arc<OpGuard>, watch::Receiver<bool>), AdmissionError> {
         let mut busy = self.lock_busy();
+        let occupied = busy
+            .apps
+            .get(id)
+            .is_some_and(|active| *active != ReservationKind::Open);
         if busy.relaunches != 0 || busy.relaunch_started || (busy.queue.active && !queued) {
-            return Err(OpError::new(
-                OpErrorKind::Busy,
-                "an update queue or launcher restart is in progress",
-            ));
+            return Err(AdmissionError {
+                occupied,
+                error: OpError::new(
+                    OpErrorKind::Busy,
+                    "an update queue or launcher restart is in progress",
+                ),
+            });
         }
-        if busy.apps.contains(id) {
-            return Err(OpError::new(
-                OpErrorKind::Busy,
-                format!("something is already being done with {id}"),
-            ));
+        if busy.apps.contains_key(id) {
+            return Err(AdmissionError {
+                occupied,
+                error: OpError::new(
+                    OpErrorKind::Busy,
+                    format!("something is already being done with {id}"),
+                ),
+            });
         }
+        let installing = kind == ReservationKind::Install;
         if installing {
             if let Some(other) = &busy.installing {
-                return Err(OpError::new(
-                    OpErrorKind::Busy,
-                    format!("{other} is being installed; one install at a time"),
-                ));
+                return Err(AdmissionError {
+                    occupied: false,
+                    error: OpError::new(
+                        OpErrorKind::Busy,
+                        format!("{other} is being installed; one install at a time"),
+                    ),
+                });
             }
             busy.installing = Some(id.clone());
             self.send(Event::InstallSlot(Some(id.clone())));
         }
-        busy.apps.insert(id.clone());
+        busy.apps.insert(id.clone(), kind);
         let (tx, rx) = watch::channel(false);
         busy.cancels.insert(id.clone(), tx);
         Ok((
@@ -1066,12 +1084,24 @@ impl Ctx {
     fn run_op(ctx: Arc<Ctx>, id: AppId, op: Op) {
         let report_done = matches!(op, Op::Install(_) | Op::Uninstall);
         let opening_link = matches!(op, Op::OpenHomepage);
-        let reservation = match op {
+        let opening_app = matches!(op, Op::Open);
+        let kind = match op {
+            Op::Install(_) => Some(ReservationKind::Install),
+            Op::Uninstall => Some(ReservationKind::Uninstall),
+            Op::Open => Some(ReservationKind::Open),
             Op::OpenHomepage => None,
-            _ => match ctx.acquire(&id, matches!(op, Op::Install(_)), false) {
+        };
+        let reservation = match kind {
+            None => None,
+            Some(kind) => match ctx.acquire(&id, kind, false) {
                 Ok(reservation) => Some(reservation),
-                Err(err) => {
-                    ctx.send(Event::Failed { id: Some(id), err });
+                Err(rejection) => {
+                    let err = rejection.error;
+                    ctx.send(if opening_app || rejection.occupied {
+                        Event::AppActionRejected { id, err }
+                    } else {
+                        Event::Failed { id: Some(id), err }
+                    });
                     return;
                 }
             },
@@ -1119,6 +1149,12 @@ impl Ctx {
                 if let Err(err) = result {
                     ctx.send(Event::LinkFailed { id: Some(id), err });
                 }
+            } else if opening_app {
+                if let Err(err) = result {
+                    ctx.send(Event::AppActionRejected { id, err });
+                } else {
+                    ctx.emit_state();
+                }
             } else if matches!(result, Ok(true)) {
                 ctx.emit_state();
                 ctx.send(Event::AppOfferChanged(id));
@@ -1143,6 +1179,24 @@ impl Ctx {
                 self.send(Event::Failed { id, err });
             }
         }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReservationKind {
+    Install,
+    Uninstall,
+    Open,
+}
+
+pub(crate) struct AdmissionError {
+    occupied: bool,
+    error: OpError,
+}
+
+impl From<AdmissionError> for OpError {
+    fn from(rejection: AdmissionError) -> Self {
+        rejection.error
     }
 }
 

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use hedgerow_catalog::AppId;
 use semver::Version;
 
-use crate::engine::{Busy, Ctx};
+use crate::engine::{Busy, Ctx, ReservationKind};
 use crate::errors::{OpError, OpErrorKind};
 use crate::ops::InstallOutcome;
 use crate::Event;
@@ -132,7 +132,7 @@ impl Ctx {
     pub(crate) fn start_updates(self: &Arc<Self>, updates: Option<Vec<AppUpdate>>) {
         {
             let mut busy = self.lock_busy();
-            if busy.queue.active || !busy.apps.is_empty() || busy.self_work_pending() {
+            if busy.queue.active || busy.has_app_work() || busy.self_work_pending() {
                 self.send(Event::UpdateQueueRejected(OpErrorKind::Busy));
                 return;
             }
@@ -214,7 +214,7 @@ impl Ctx {
             let approved = update.clone();
             let result = tokio::spawn(async move {
                 let update = approved;
-                let (guard, cancel) = ctx.acquire(&update.id, true, true)?;
+                let (guard, cancel) = ctx.acquire(&update.id, ReservationKind::Install, true)?;
                 ctx.install(&update.id, guard, cancel, Some(&update.version))
                     .await
             })

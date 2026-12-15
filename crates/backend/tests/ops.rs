@@ -1309,6 +1309,34 @@ async fn install_refused_when_the_clock_is_behind_the_catalog() {
 }
 
 #[tokio::test]
+async fn a_rejected_open_does_not_end_a_held_uninstall() {
+    let w = World::start(Options {
+        installed: Some(nsis_user("1.2.2")),
+        ..Options::default()
+    })
+    .await;
+    w.ready().await;
+    let (started, release) = hold_mutation(&w);
+    w.send(Command::Uninstall(id(NN)));
+    wait_for_signal(&started).await;
+    w.send(Command::Open(id(NN)));
+    let rejected = collect_until(&w.handle, |event| {
+        matches!(
+            event,
+            Event::AppActionRejected { .. } | Event::Failed { .. } | Event::Done { .. }
+        )
+    })
+    .await;
+    assert!(
+        matches!(rejected.last(), Some(Event::AppActionRejected { id: app, err })
+        if *app == id(NN) && err.kind == OpErrorKind::Busy)
+    );
+    release.send(()).unwrap();
+    let terminal = w.until_end(NN).await;
+    assert!(matches!(terminal.last(), Some(Event::Done { id: app }) if *app == id(NN)));
+}
+
+#[tokio::test]
 async fn second_install_same_app_is_busy() {
     let w = World::start(Options::default()).await;
     w.ready().await;

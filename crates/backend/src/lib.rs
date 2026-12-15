@@ -173,6 +173,11 @@ pub enum Event {
         id: Option<AppId>,
         err: OpError,
     },
+    /// An open failed, or a conflicting request was refused before it could replace active work.
+    AppActionRejected {
+        id: AppId,
+        err: OpError,
+    },
     /// Opening a website did not work. Any app operation is still independent of this link.
     LinkFailed {
         id: Option<AppId>,

@@ -252,7 +252,11 @@ impl LauncherModel {
     }
 
     pub fn open_or_uninstall_blocked(&self, id: &AppId) -> bool {
-        self.app_commands_blocked() || self.update_in_progress(id)
+        self.app_commands_blocked()
+            || self.installing_slot.as_ref() == Some(id)
+            || self.install_releases.contains_key(id)
+            || self.progress.contains_key(id)
+            || self.uninstalling.contains(id)
     }
 
     pub fn install_blocked(&self) -> bool {
@@ -460,6 +464,11 @@ impl LauncherModel {
                 self.failed(id, err, cx);
                 self.restart_if_free();
             }
+            Event::AppActionRejected { id, err } => {
+                let name = self.app_name(&id);
+                eprintln!("hedgerow: {err}");
+                self.push_toast(message_for(&err, Some(&name), self.locale), cx);
+            }
             Event::LinkFailed { id, err } => {
                 eprintln!("hedgerow: {err}");
                 let text = match id {
@@ -651,10 +660,6 @@ impl LauncherModel {
         eprintln!("hedgerow: {err}");
         self.refreshing = false;
         let name = id.as_ref().map(|id| self.app_name(id));
-        if err.kind == OpErrorKind::Busy && id.is_some() && id == self.installing_slot {
-            self.push_toast(message_for(&err, name.as_deref(), self.locale), cx);
-            return;
-        }
         if let Some(id) = &id {
             let outcome = if err.kind == OpErrorKind::Cancelled {
                 crate::history::Outcome::Stopped
