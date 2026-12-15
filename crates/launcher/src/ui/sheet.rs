@@ -116,14 +116,55 @@ impl RootView {
                 }
             }
         }
+        let mut focus_index = 0;
+        match (self.overlay.as_ref(), want.as_ref()) {
+            (
+                Some(Overlay {
+                    kind: OverlayKind::Menu(id, actions),
+                    handles,
+                    ..
+                }),
+                Some(OverlayKind::Sheet(_)),
+            ) => {
+                if let Some(menu) = self.menu.as_mut().filter(|menu| &menu.id == id) {
+                    menu.suspended_action = handles
+                        .iter()
+                        .zip(actions)
+                        .find_map(|(handle, action)| handle.is_focused(window).then_some(*action));
+                }
+            }
+            (
+                Some(Overlay {
+                    kind: OverlayKind::Sheet(_),
+                    ..
+                }),
+                Some(OverlayKind::Menu(id, actions)),
+            ) => {
+                let remembered = self
+                    .menu
+                    .as_mut()
+                    .filter(|menu| &menu.id == id)
+                    .and_then(|menu| menu.suspended_action.take());
+                if let Some(action) = remembered {
+                    if let Some(index) = actions.iter().position(|item| *item == action) {
+                        focus_index = index;
+                    } else {
+                        // Treat a disappeared action like a removal from a visible menu.
+                        self.menu = None;
+                        want = None;
+                    }
+                }
+            }
+            _ => {}
+        }
         match (self.overlay.as_ref(), want) {
             (None, Some(kind)) => {
                 let restore = window.focused(cx);
-                self.open_overlay(kind, restore, window, cx);
+                self.open_overlay(kind, focus_index, restore, window, cx);
             }
             (Some(open), Some(kind)) if open.kind != kind => {
                 let restore = open.restore.clone();
-                self.open_overlay(kind, restore, window, cx);
+                self.open_overlay(kind, focus_index, restore, window, cx);
             }
             (Some(_), None) => {
                 let Some(closed) = self.overlay.take() else {
@@ -151,6 +192,7 @@ impl RootView {
     fn open_overlay(
         &mut self,
         kind: OverlayKind,
+        focus_index: usize,
         restore: Option<FocusHandle>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -162,8 +204,8 @@ impl RootView {
         let handles: Vec<FocusHandle> = (0..count)
             .map(|_| cx.focus_handle().tab_stop(true))
             .collect();
-        if let Some(first) = handles.first().cloned() {
-            window.defer(cx, move |window, cx| window.focus(&first, cx));
+        if let Some(focus) = handles.get(focus_index).cloned() {
+            window.defer(cx, move |window, cx| window.focus(&focus, cx));
         }
         self.overlay = Some(Overlay {
             kind,
@@ -413,6 +455,7 @@ impl RootView {
                     .child(
                         div()
                             .id("sheet")
+                            .debug_selector(|| "modal-sheet".into())
                             .role(Role::Dialog)
                             .aria_label(title.clone())
                             .w(px(440.0))

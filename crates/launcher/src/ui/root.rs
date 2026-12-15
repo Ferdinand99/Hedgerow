@@ -50,6 +50,18 @@ pub enum ViewMode {
 pub struct OpenMenu {
     pub id: AppId,
     pub at: Point<Pixels>,
+    /// The action that had focus before a sheet covered this menu.
+    pub(crate) suspended_action: Option<MenuAction>,
+}
+
+impl OpenMenu {
+    pub fn new(id: AppId, at: Point<Pixels>) -> Self {
+        Self {
+            id,
+            at,
+            suspended_action: None,
+        }
+    }
 }
 
 /// How the news banner stands.

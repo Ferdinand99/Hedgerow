@@ -628,6 +628,88 @@ fn entering_a_focused_menu_action_after_a_transfer_preserves_the_action(cx: &mut
     }
 }
 
+fn show_running_app_dialog(h: &mut Harness, app: &AppId) {
+    h.push(Event::Failed {
+        id: Some(app.clone()),
+        err: OpError::new(OpErrorKind::AppRunning, "the app is open"),
+    });
+    h.draw();
+    h.cx.run_until_parked();
+    h.model.read_with(h.cx, |m, _| {
+        assert!(matches!(&m.sheet, Some(Sheet::CloseApp { id, .. }) if id == app));
+    });
+    assert!(h.cx.debug_bounds("modal-sheet").is_some());
+    assert!(h
+        .cx
+        .debug_bounds("menu-patient-partridge-Website")
+        .is_none());
+    assert_eq!(focused_overlay_button(h), Some(0));
+}
+
+#[gpui::test]
+fn the_running_app_dialog_preserves_the_menu_action_after_escape(cx: &mut TestAppContext) {
+    for website in [false, true] {
+        let mut h = Harness::new(cx, Locale::Nb);
+        let app = show_overview_transfer(&mut h, None);
+        open_partridge_menu(&mut h);
+        if website {
+            h.cx.simulate_keystrokes("tab");
+        }
+        let focus_before = usize::from(website);
+        assert_eq!(focused_overlay_button(&mut h), Some(focus_before));
+
+        h.push(Event::InstallSlot(None));
+        h.push(Event::State(state()));
+        show_running_app_dialog(&mut h, &app);
+        // Navigation in the sheet must not change the remembered menu selection.
+        h.cx.simulate_keystrokes("tab");
+        assert_eq!(focused_overlay_button(&mut h), Some(1));
+        h.cx.simulate_keystrokes("escape");
+        h.draw();
+        h.cx.run_until_parked();
+        assert!(h.cx.debug_bounds("modal-sheet").is_none());
+        assert!(h.sent().is_empty());
+        // Open has returned ahead of Details and Website.
+        assert_eq!(focused_overlay_button(&mut h), Some(focus_before + 1));
+        activate_focused_button(&mut h);
+        if website {
+            assert_eq!(h.sent(), [Command::OpenHomepage(app)]);
+        } else {
+            assert_eq!(h.root(|view, _| view.page.clone()), Page::App(app));
+            assert!(h.sent().is_empty());
+        }
+    }
+}
+
+#[gpui::test]
+fn a_menu_action_removed_during_the_running_app_dialog_closes_the_menu(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    let app = id("patient-partridge");
+    h.push(Event::State(state()));
+    h.root(|view, cx| view.go(Page::Updates, cx));
+    open_partridge_menu(&mut h);
+    assert!(h.cx.debug_bounds("menu-patient-partridge-Open").is_some());
+    assert_eq!(focused_overlay_button(&mut h), Some(0));
+    let restore = h.root(|view, _| view.overlay.as_ref().unwrap().restore.clone());
+
+    show_running_app_dialog(&mut h, &app);
+    let mut changed = state();
+    changed.apps[1].view.actions.open = false;
+    h.push(Event::State(changed));
+    h.draw();
+    assert!(h.cx.debug_bounds("modal-sheet").is_some());
+    h.cx.simulate_keystrokes("escape");
+    h.draw();
+    h.cx.run_until_parked();
+    h.root(|view, _| assert!(view.menu.is_none() && view.overlay.is_none()));
+    if let Some(restore) = restore {
+        assert!(h.cx.update(|window, _| restore.is_focused(window)));
+    }
+    activate_focused_button(&mut h);
+    assert!(h.sent().is_empty());
+    assert_eq!(h.root(|view, _| view.page.clone()), Page::Updates);
+}
+
 #[gpui::test]
 fn same_size_menu_keeps_focus_on_a_surviving_action_at_its_new_position(cx: &mut TestAppContext) {
     let mut h = Harness::new(cx, Locale::En);
@@ -1146,10 +1228,10 @@ fn escape_closes_the_menu_first(cx: &mut TestAppContext) {
     let mut h = Harness::new(cx, Locale::En);
     h.push(Event::State(state()));
     h.root(|v, cx| {
-        v.menu = Some(super::root::OpenMenu {
-            id: id("patient-partridge"),
-            at: gpui::point(gpui::px(300.0), gpui::px(300.0)),
-        });
+        v.menu = Some(super::root::OpenMenu::new(
+            id("patient-partridge"),
+            gpui::point(gpui::px(300.0), gpui::px(300.0)),
+        ));
         cx.notify();
     });
     h.draw();
@@ -1274,10 +1356,10 @@ fn the_menu_of_a_card_opens_and_is_drawn(cx: &mut TestAppContext) {
     let mut h = Harness::new(cx, Locale::En);
     h.push(Event::State(state()));
     h.root(|v, cx| {
-        v.menu = Some(super::root::OpenMenu {
-            id: id("patient-partridge"),
-            at: gpui::point(gpui::px(500.0), gpui::px(400.0)),
-        });
+        v.menu = Some(super::root::OpenMenu::new(
+            id("patient-partridge"),
+            gpui::point(gpui::px(500.0), gpui::px(400.0)),
+        ));
         cx.notify();
     });
     h.draw();
@@ -1525,10 +1607,10 @@ fn removing_the_app_closes_its_detail_menu_and_frees_search(cx: &mut TestAppCont
     let trigger = h.root(|v, _| v.detail_menu_focus.clone());
     h.cx.update(|window, cx| window.focus(&trigger, cx));
     h.root(|v, cx| {
-        v.menu = Some(super::root::OpenMenu {
-            id: app.clone(),
-            at: gpui::point(gpui::px(500.), gpui::px(400.)),
-        });
+        v.menu = Some(super::root::OpenMenu::new(
+            app.clone(),
+            gpui::point(gpui::px(500.), gpui::px(400.)),
+        ));
         cx.notify();
     });
     h.draw();
@@ -1569,10 +1651,10 @@ fn search_shortcut_respects_menus_and_sheets(cx: &mut TestAppContext) {
             if sheet {
                 v.on_uninstall_requested(&id("patient-partridge"), cx);
             } else {
-                v.menu = Some(super::root::OpenMenu {
-                    id: id("patient-partridge"),
-                    at: gpui::point(gpui::px(500.), gpui::px(400.)),
-                });
+                v.menu = Some(super::root::OpenMenu::new(
+                    id("patient-partridge"),
+                    gpui::point(gpui::px(500.), gpui::px(400.)),
+                ));
             }
         });
         h.draw();
@@ -1667,10 +1749,10 @@ fn a_menu_takes_the_keyboard_on_its_first_entry(cx: &mut TestAppContext) {
     let mut h = Harness::new(cx, Locale::En);
     h.push(Event::State(state()));
     h.root(|v, cx| {
-        v.menu = Some(super::root::OpenMenu {
-            id: id("patient-partridge"),
-            at: gpui::point(gpui::px(500.0), gpui::px(400.0)),
-        });
+        v.menu = Some(super::root::OpenMenu::new(
+            id("patient-partridge"),
+            gpui::point(gpui::px(500.0), gpui::px(400.0)),
+        ));
         cx.notify();
     });
     h.draw();
@@ -1821,10 +1903,10 @@ fn escape_closes_a_sheet_before_the_menu_that_is_hidden_under_it(cx: &mut TestAp
     let mut h = Harness::new(cx, Locale::En);
     h.push(Event::State(state()));
     h.root(|v, cx| {
-        v.menu = Some(super::root::OpenMenu {
-            id: id("patient-partridge"),
-            at: gpui::point(gpui::px(500.0), gpui::px(400.0)),
-        });
+        v.menu = Some(super::root::OpenMenu::new(
+            id("patient-partridge"),
+            gpui::point(gpui::px(500.0), gpui::px(400.0)),
+        ));
         cx.notify();
     });
     h.push(Event::Failed {

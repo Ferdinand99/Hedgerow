@@ -137,10 +137,7 @@ pub(super) fn more_button(
         root.menu = if same {
             None
         } else {
-            Some(OpenMenu {
-                id: id.clone(),
-                at: event.position(),
-            })
+            Some(OpenMenu::new(id.clone(), event.position()))
         };
         cx.notify();
     }))
