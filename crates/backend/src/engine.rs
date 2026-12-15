@@ -12,7 +12,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use async_channel::{Receiver, Sender};
-use hedgerow_catalog::{freshness, AppEntry, AppId, Freshness, TrustedKeys, VerifiedCatalog};
+use hedgerow_catalog::{
+    freshness, AppEntry, AppId, Freshness, Platforms, TrustedKeys, VerifiedCatalog,
+};
 use hedgerow_core::{
     parse_latest, ArtifactError, Installation, LatestManifest, Net, Target, MAX_LATEST_BYTES,
 };
@@ -73,6 +75,53 @@ pub(crate) struct Shared {
     pub storage_ok: bool,
     /// Whether the leftovers of installs that did not finish have been cleaned up (once per run).
     pub swept: bool,
+}
+
+impl Shared {
+    fn current_app(&self, id: &AppId) -> Option<&AppEntry> {
+        self.catalog
+            .as_ref()?
+            .catalog()
+            .apps
+            .iter()
+            .find(|app| &app.id == id)
+    }
+
+    fn set_catalog(&mut self, verified: VerifiedCatalog) {
+        if let Some(previous) = &self.catalog {
+            for old in &previous.catalog().apps {
+                let next = verified.catalog().apps.iter().find(|app| app.id == old.id);
+                if !next.is_some_and(|app| same_detection_target(old, app)) {
+                    self.installations.known.remove(&old.id);
+                    self.installations.record(&old.id, Err(()));
+                }
+            }
+        }
+        self.catalog = Some(verified);
+    }
+}
+
+/// Compare the platform fields that identify an installation. Download sizes describe releases.
+pub(crate) fn same_detection_target(a: &AppEntry, b: &AppEntry) -> bool {
+    fn detection_platforms(platforms: &Platforms) -> Platforms {
+        let mut target = platforms.clone();
+        if let Some(windows) = &mut target.windows_x86_64 {
+            windows.download_bytes = None;
+        }
+        if let Some(mac) = &mut target.darwin_universal {
+            mac.download_bytes = None;
+        }
+        target
+    }
+
+    a.id == b.id && detection_platforms(&a.platforms) == detection_platforms(&b.platforms)
+}
+
+fn changed_detection_target() -> OpError {
+    OpError::new(
+        OpErrorKind::CatalogInvalid,
+        "the catalog changed which installation to look for; try again",
+    )
 }
 
 type Detection = Result<Option<Installation>, ()>;
@@ -440,7 +489,14 @@ impl Ctx {
     /// Looks the app up on the system and records even an inconclusive result or timeout.
     pub(crate) async fn detect_one(&self, app: &AppEntry) -> Result<Option<Installation>, OpError> {
         let found = self.detect(app).await;
-        self.lock_shared()
+        let mut shared = self.lock_shared();
+        if !shared
+            .current_app(&app.id)
+            .is_some_and(|current| same_detection_target(current, app))
+        {
+            return Err(changed_detection_target());
+        }
+        shared
             .installations
             .record(&app.id, found.as_ref().cloned().map_err(|_| ()));
         found
@@ -453,13 +509,20 @@ impl Ctx {
         app: &AppEntry,
         deadline: Duration,
         change: impl FnOnce() -> Result<(), PlatformError> + Send + 'static,
-    ) -> Result<Option<Installation>, OpError> {
+        confirm: impl FnOnce(Option<Installation>) -> Result<(), OpError>,
+    ) -> Result<(), OpError> {
         #[cfg(feature = "test-support")]
         let deadline = self.mutation_timeout.unwrap_or(deadline);
-        self.lock_shared()
-            .installations
-            .mutating
-            .insert(app.id.clone());
+        {
+            let mut shared = self.lock_shared();
+            if !shared
+                .current_app(&app.id)
+                .is_some_and(|current| same_detection_target(current, app))
+            {
+                return Err(changed_detection_target());
+            }
+            shared.installations.mutating.insert(app.id.clone());
+        }
         let mut worker = tokio::task::spawn_blocking(change);
         let result = match tokio::time::timeout(deadline, &mut worker).await {
             Ok(result) => result,
@@ -471,17 +534,52 @@ impl Ctx {
         };
 
         let found = self.detect(app).await;
-        {
-            let mut shared = self.lock_shared();
-            shared.installations.mutating.remove(&app.id);
-            shared
-                .installations
-                .record(&app.id, found.as_ref().cloned().map_err(|_| ()));
-        }
+        let still_current = self.publish_mutation(app, &found).await;
         result
             .map_err(|e| OpError::other(format!("a task of the program failed: {e}")))?
             .map_err(OpError::from)?;
-        found
+        confirm(found?)?;
+        if !still_current {
+            return Err(changed_detection_target());
+        }
+        Ok(())
+    }
+
+    async fn publish_mutation(
+        &self,
+        app: &AppEntry,
+        found: &Result<Option<Installation>, OpError>,
+    ) -> bool {
+        let replacement = {
+            let mut shared = self.lock_shared();
+            match shared.current_app(&app.id) {
+                Some(current) if same_detection_target(current, app) => {
+                    shared.installations.mutating.remove(&app.id);
+                    shared
+                        .installations
+                        .record(&app.id, found.as_ref().cloned().map_err(|_| ()));
+                    return true;
+                }
+                current => current.cloned(),
+            }
+        };
+        // A refresh skips this ID while the platform is changing it. Look up the replacement
+        // after the change, while the app slot is still held.
+        let replacement_result = match &replacement {
+            Some(current) => self.detect(current).await.map_err(|_| ()),
+            None => Err(()),
+        };
+        let mut shared = self.lock_shared();
+        shared.installations.mutating.remove(&app.id);
+        let result = match (shared.current_app(&app.id), replacement.as_ref()) {
+            (Some(current), Some(replacement)) if same_detection_target(current, replacement) => {
+                replacement_result
+            }
+            // If it changed again during detection, leave it uncertain for the next scan.
+            _ => Err(()),
+        };
+        shared.installations.record(&app.id, result);
+        false
     }
 
     /// Whether the installed app runs now.
@@ -535,7 +633,7 @@ impl Ctx {
             .flatten();
         if let Some(verified) = cached {
             let mut shared = self.lock_shared();
-            shared.catalog = Some(verified);
+            shared.set_catalog(verified);
             shared.source = CatalogSource::Cache;
         }
         self.after_catalog_known().await;
@@ -639,7 +737,7 @@ impl Ctx {
         match result {
             Ok(verified) => {
                 let mut shared = self.lock_shared();
-                shared.catalog = Some(verified);
+                shared.set_catalog(verified);
                 shared.source = CatalogSource::Network;
                 shared.last_error = None;
             }

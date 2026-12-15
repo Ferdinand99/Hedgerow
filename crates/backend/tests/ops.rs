@@ -278,7 +278,7 @@ async fn assert_scan_loses_to_operation(command: Command, late_failure: bool, po
     let released = Mutex::new(released);
     *w.fake.0.detect_hook.lock().unwrap() = Some(Arc::new({
         let captured = Arc::clone(&captured);
-        move |found| {
+        move |_, found| {
             let first = first_call.swap(false, Ordering::SeqCst);
             if first {
                 captured.notify_one();
@@ -348,6 +348,7 @@ enum LateMutation {
     Install,
     Uninstall,
     WrongInstalledVersion,
+    ReleaseWithBuildMetadata,
 }
 
 #[tokio::test]
@@ -365,21 +366,51 @@ async fn a_late_install_reports_a_version_mismatch_and_keeps_the_actual_version(
     assert_late_mutation(LateMutation::WrongInstalledVersion).await;
 }
 
-async fn assert_late_mutation(mutation: LateMutation) {
+#[tokio::test]
+async fn an_install_confirms_version_precedence_without_build_metadata() {
     let w = World::start(Options {
+        latest: "1.2.3+build7",
         installed: Some(nsis_user("1.2.2")),
-        mutation_timeout: Some(Duration::from_millis(50)),
         ..Options::default()
     })
     .await;
-    let first = wait_state(&w.handle, |s| {
-        s.update_check.status == UpdateCheckStatus::Complete
+    w.ready().await;
+    *w.fake.0.installed_version_override.lock().unwrap() = Some(ver("1.2.3"));
+    w.send(Command::Install(id(NN)));
+    let events = w.until_end(NN).await;
+    assert!(matches!(events.last(), Some(Event::Done { .. })));
+    assert_eq!(w.fake.installed_versions(), vec![ver("1.2.3+build7")]);
+    assert_eq!(w.fake.current().unwrap().version, Some(ver("1.2.3")));
+}
+
+#[tokio::test]
+async fn an_install_cannot_confirm_an_unreadable_installed_version() {
+    let w = World::start(Options {
+        installed: Some(nsis_user("1.2.2")),
+        ..Options::default()
     })
     .await;
-    assert!(first.apps[0].view.actions.update);
-    if matches!(mutation, LateMutation::WrongInstalledVersion) {
-        *w.fake.0.installed_version_override.lock().unwrap() = Some(ver("1.2.0"));
-    }
+    w.ready().await;
+    *w.fake.0.detect_hook.lock().unwrap() = Some(Arc::new(|_, mut found| {
+        if let Some(installed) = found
+            .as_mut()
+            .filter(|inst| inst.version == Some(ver("1.2.3")))
+        {
+            installed.version = None;
+        }
+        Ok(found)
+    }));
+    w.send(Command::Install(id(NN)));
+    let err = w.expect_error(NN, OpErrorKind::Other).await;
+    assert!(err.detail.contains("version 1.2.3 could not be confirmed"));
+}
+
+#[tokio::test]
+async fn a_late_install_confirms_version_precedence_without_build_metadata() {
+    assert_late_mutation(LateMutation::ReleaseWithBuildMetadata).await;
+}
+
+fn hold_mutation(w: &World) -> (Arc<tokio::sync::Notify>, mpsc::Sender<()>) {
     let started = Arc::new(tokio::sync::Notify::new());
     let (release, released) = mpsc::channel();
     let released = Mutex::new(released);
@@ -394,6 +425,32 @@ async fn assert_late_mutation(mutation: LateMutation) {
                 .unwrap();
         }
     }));
+    (started, release)
+}
+
+async fn assert_late_mutation(mutation: LateMutation) {
+    let w = World::start(Options {
+        latest: if matches!(mutation, LateMutation::ReleaseWithBuildMetadata) {
+            "1.2.3+build7"
+        } else {
+            "1.2.3"
+        },
+        installed: Some(nsis_user("1.2.2")),
+        mutation_timeout: Some(Duration::from_millis(50)),
+        ..Options::default()
+    })
+    .await;
+    let first = wait_state(&w.handle, |s| {
+        s.update_check.status == UpdateCheckStatus::Complete
+    })
+    .await;
+    assert!(first.apps[0].view.actions.update);
+    *w.fake.0.installed_version_override.lock().unwrap() = match mutation {
+        LateMutation::WrongInstalledVersion => Some(ver("1.2.0")),
+        LateMutation::ReleaseWithBuildMetadata => Some(ver("1.2.3")),
+        _ => None,
+    };
+    let (started, release) = hold_mutation(&w);
 
     w.set_clock("2026-12-14T01:00:00Z");
     let installing = !matches!(mutation, LateMutation::Uninstall);
@@ -456,7 +513,7 @@ async fn assert_late_mutation(mutation: LateMutation) {
         first.update_check.last_success
     );
     match mutation {
-        LateMutation::Install => {
+        LateMutation::Install | LateMutation::ReleaseWithBuildMetadata => {
             assert!(matches!(events.last(), Some(Event::Done { .. })));
             assert_eq!(
                 actual.apps[0].view.status,
@@ -494,6 +551,137 @@ async fn assert_late_mutation(mutation: LateMutation) {
         recovered.update_check.last_success,
         Some("2026-12-14T02:00:00Z".parse().unwrap())
     );
+}
+
+#[tokio::test]
+async fn late_install_does_not_certify_a_replacement_bundle() {
+    assert_late_mutation_looks_up_replacement(true).await;
+}
+
+#[tokio::test]
+async fn late_uninstall_does_not_clear_a_replacement_bundle() {
+    assert_late_mutation_looks_up_replacement(false).await;
+}
+
+async fn assert_late_mutation_looks_up_replacement(installing: bool) {
+    const NEW_BUNDLE: &str = "net.example.replacement";
+    let w = World::start(Options {
+        installed: Some(nsis_user("1.2.2")),
+        mutation_timeout: Some(Duration::from_millis(50)),
+        ..Options::default()
+    })
+    .await;
+    let first = wait_state(&w.handle, |s| {
+        s.update_check.status == UpdateCheckStatus::Complete
+    })
+    .await;
+    let replacement = (!installing).then(|| hedgerow_core::Installation {
+        location: "/apps/replacement".into(),
+        ..nsis_user("1.2.2")
+    });
+    *w.fake.0.detect_hook.lock().unwrap() = Some(Arc::new({
+        let replacement = replacement.clone();
+        move |app, original| {
+            let mac = app.platforms.darwin_universal.as_ref().unwrap();
+            if mac.bundle_id == NEW_BUNDLE {
+                Ok(replacement.clone())
+            } else {
+                Ok(original)
+            }
+        }
+    }));
+    let (started, release) = hold_mutation(&w);
+    w.send(if installing {
+        Command::Install(id(NN))
+    } else {
+        Command::Uninstall(id(NN))
+    });
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    wait_state(&w.handle, |s| {
+        s.apps[0].view.status == AppStatus::DetectionFailed
+    })
+    .await;
+
+    let mut rotated = catalog(1001);
+    rotated["apps"][0]["platforms"]["darwin_universal"]["bundle_id"] = NEW_BUNDLE.into();
+    let bytes = bytes_of(&rotated);
+    let signature = sign_catalog(&bytes, primary()).into_bytes();
+    w.routes
+        .set("/hedgerow.tools/catalog/v1/catalog.json", Reply::Ok(bytes));
+    w.routes.set(
+        "/hedgerow.tools/catalog/v1/catalog.json.sig",
+        Reply::Ok(signature),
+    );
+
+    let manifest_requested = Arc::new(tokio::sync::Notify::new());
+    let manifest_release = Arc::new(tokio::sync::Notify::new());
+    if installing {
+        let signature = sign_app_file(&payload(), app_key(), &setup_name("1.2.3"), "1.2.3");
+        let manifest = serde_json::json!({
+            "version": "1.2.3",
+            "notes": "",
+            "pub_date": "2026-12-12T00:00:00Z",
+            "platforms": { "windows-x86_64": {
+                "signature": signature,
+                "url": format!("https://localhost:{}/dl/{NN}/setup.exe", w.server.port),
+            } },
+        });
+        w.routes.set(
+            NEWT_LATEST,
+            Reply::Held {
+                started: Arc::clone(&manifest_requested),
+                release: Arc::clone(&manifest_release),
+                bytes: bytes_of(&manifest),
+            },
+        );
+        w.send(Command::Refresh);
+        tokio::time::timeout(Duration::from_secs(5), manifest_requested.notified())
+            .await
+            .unwrap();
+    } else {
+        let refreshed = refresh_apps(&w).await;
+        assert_eq!(refreshed.catalog.as_ref().unwrap().seq, 1001);
+        assert_eq!(refreshed.update_check.status, UpdateCheckStatus::Incomplete);
+        assert_eq!(
+            refreshed.update_check.last_success,
+            first.update_check.last_success
+        );
+    }
+
+    release.send(()).unwrap();
+    let events = w.until_end(NN).await;
+    assert!(matches!(events.last(), Some(Event::Failed { err, .. })
+        if err.kind == OpErrorKind::CatalogInvalid));
+    let state = events
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            Event::State(state) => Some(state),
+            _ => None,
+        })
+        .expect("the replacement is detected before the terminal event");
+    assert_eq!(state.catalog.as_ref().unwrap().seq, 1001);
+    assert_eq!(
+        state.apps[0].install_location,
+        replacement.map(|inst| inst.location)
+    );
+    if installing {
+        assert_eq!(w.fake.current().unwrap().version, Some(ver("1.2.3")));
+        assert_eq!(state.apps[0].view.status, AppStatus::NotInstalled);
+        manifest_release.notify_one();
+        let finished = wait_state(&w.handle, |s| {
+            s.update_check.status != UpdateCheckStatus::Checking
+        })
+        .await;
+        assert_eq!(finished.update_check.status, UpdateCheckStatus::Complete);
+        assert!(!finished.update_check.checked.contains(&id(NN)));
+        assert_eq!(finished.apps[0].view.status, AppStatus::NotInstalled);
+    } else {
+        assert!(w.fake.current().is_none());
+        assert!(state.apps[0].view.actions.update);
+    }
 }
 
 #[tokio::test]

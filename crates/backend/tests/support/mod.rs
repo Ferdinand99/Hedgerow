@@ -255,8 +255,12 @@ pub const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x
 
 // ---- the platform ----------------------------------------------------------------------------
 
-type DetectHook =
-    dyn Fn(Option<Installation>) -> Result<Option<Installation>, PlatformError> + Send + Sync;
+type DetectHook = dyn Fn(
+        &hedgerow_catalog::AppEntry,
+        Option<Installation>,
+    ) -> Result<Option<Installation>, PlatformError>
+    + Send
+    + Sync;
 type InstallHook = dyn Fn(&AppId, &Version) -> Result<(), PlatformError> + Send + Sync;
 
 #[derive(Default)]
@@ -389,7 +393,7 @@ impl Platform for Fake {
         let found = self.current();
         let hook = self.0.detect_hook.lock().unwrap().clone();
         match hook {
-            Some(hook) => hook(found),
+            Some(hook) => hook(app, found),
             None => Ok(found),
         }
     }

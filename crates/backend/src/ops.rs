@@ -32,7 +32,7 @@ use semver::Version;
 use tokio::sync::watch;
 use url::Url;
 
-use crate::engine::{Ctx, OpGuard};
+use crate::engine::{same_detection_target, Ctx, OpGuard};
 use crate::errors::{OpError, OpErrorKind};
 use crate::fsutil::ensure_private_dir;
 use crate::state::{installer_kind, measured_asset};
@@ -383,8 +383,10 @@ impl Ctx {
         let platform = self.platform.clone();
         let entry = app.clone();
         let platform_guard = Arc::clone(&guard);
-        let installed = self
-            .mutate_app(&app, INSTALL_TIMEOUT, move || {
+        self.mutate_app(
+            &app,
+            INSTALL_TIMEOUT,
+            move || {
                 // The platform task also retains the slot if its caller is dropped.
                 // The artifact is closed before the folder is removed.
                 let _guard = platform_guard;
@@ -392,19 +394,21 @@ impl Ctx {
                 platform
                     .install(&entry, verified, existing.as_ref())
                     .map(|_| ())
-            })
-            .await?;
-        let actual = installed.and_then(|inst| inst.version);
-        if actual.as_ref() != Some(&version) {
-            return Err(OpError::other(match actual {
-                Some(actual) => format!(
-                    "the installer finished, but version {actual} was found instead of {version}"
-                ),
-                None => {
-                    format!("the installer finished, but version {version} could not be confirmed")
+            },
+            |installed| {
+                let actual = installed.and_then(|inst| inst.version);
+                match actual {
+                    Some(actual) if actual.cmp_precedence(&version).is_eq() => Ok(()),
+                    Some(actual) => Err(OpError::other(format!(
+                        "the installer finished, but version {actual} was found instead of {version}"
+                    ))),
+                    None => Err(OpError::other(format!(
+                        "the installer finished, but version {version} could not be confirmed"
+                    ))),
                 }
-            }));
-        }
+            },
+        )
+        .await?;
         Ok(InstallOutcome::Installed)
     }
 
@@ -488,22 +492,24 @@ impl Ctx {
         let (entry, found) = (app.clone(), inst.clone());
         let platform_guard = Arc::clone(&guard);
         // The uninstaller said it worked: look, rather than believe it.
-        let remaining = self
-            .mutate_app(&app, UNINSTALL_TIMEOUT, move || {
+        self.mutate_app(
+            &app,
+            UNINSTALL_TIMEOUT,
+            move || {
                 let _guard = platform_guard;
                 platform.uninstall(&entry, &found)
-            })
-            .await?;
-        if let Some(still) = remaining {
-            return Err(OpError::other(format!(
-                "the uninstaller finished, but the app is still on the disk at {}",
-                still.location.display()
-            )));
-        }
-        Ok(())
+            },
+            |remaining| match remaining {
+                Some(still) => Err(OpError::other(format!(
+                    "the uninstaller finished, but the app is still on the disk at {}",
+                    still.location.display()
+                ))),
+                None => Ok(()),
+            },
+        )
+        .await
     }
 
-    /// Starts the app.
     pub(crate) async fn open(
         self: &Arc<Self>,
         id: &AppId,
@@ -566,25 +572,12 @@ impl Ctx {
 /// Whether two catalog entries ask for the same install: the same key, the same place to look,
 /// the same way to find and start the app, the same requirements.
 fn same_install_entry(a: &hedgerow_catalog::AppEntry, b: &hedgerow_catalog::AppEntry) -> bool {
-    a.id == b.id
-        && a.update_pubkey == b.update_pubkey
+    a.update_pubkey == b.update_pubkey
         && a.latest_json_url == b.latest_json_url
         && a.min_version == b.min_version
         && a.min_launcher_version == b.min_launcher_version
-        && install_platforms(&a.platforms) == install_platforms(&b.platforms)
+        && same_detection_target(a, b)
         && a.license == b.license
-}
-
-/// Ignore only the display sizes. New platform fields remain part of the install check.
-fn install_platforms(platforms: &hedgerow_catalog::Platforms) -> hedgerow_catalog::Platforms {
-    let mut install = platforms.clone();
-    if let Some(windows) = &mut install.windows_x86_64 {
-        windows.download_bytes = None;
-    }
-    if let Some(mac) = &mut install.darwin_universal {
-        mac.download_bytes = None;
-    }
-    install
 }
 
 fn app_running() -> OpError {
