@@ -250,6 +250,68 @@ mod tests {
     }
 
     #[test]
+    fn partridge_requires_signed_notices_and_never_replaces_them() {
+        let fixture = [
+            "pdfium-licenses/a.txt",
+            "pdfium-licenses/b.txt",
+            "pdfium-licenses/c.txt",
+            "pdfium-licenses/d.txt",
+            "pdfium-licenses/pdfium.txt",
+        ];
+        let encode = |notices: &[&str]| {
+            let mut body = Vec::new();
+            let mut inventory = Vec::new();
+            for (index, name) in PARTRIDGE.files.iter().chain(notices.iter()).enumerate() {
+                let mut bytes = vec![0; 72];
+                if index < PARTRIDGE.replaced {
+                    bytes[..2].copy_from_slice(b"MZ");
+                    bytes[60] = 64;
+                    bytes[64..70].copy_from_slice(b"PE\0\0\x64\x86");
+                }
+                inventory.push(serde_json::json!({
+                    "name": name, "length": bytes.len(), "sha256": lowercase_hex(&Sha256::digest(&bytes)),
+                }));
+                body.extend(bytes);
+            }
+            let header = serde_json::to_vec(&serde_json::json!({
+                "app": "patient-partridge", "version": "1.2.3", "files": inventory,
+            }))
+            .unwrap();
+            let mut bytes = b"HRPW1\n".to_vec();
+            bytes.extend_from_slice(&(header.len() as u32).to_le_bytes());
+            bytes.extend(header);
+            bytes.extend(body);
+            bytes
+        };
+        let valid = encode(&fixture);
+        let files =
+            payload::read(valid.as_slice(), "patient-partridge", "1.2.3", &PARTRIDGE).unwrap();
+        assert_eq!(
+            files
+                .iter()
+                .filter(|file| file.replacement.is_some())
+                .count(),
+            4
+        );
+        assert!(payload::read(
+            encode(&fixture[..4]).as_slice(),
+            "patient-partridge",
+            "1.2.3",
+            &PARTRIDGE
+        )
+        .is_err());
+        let mut wrong = fixture;
+        wrong[0] = "pdfium-licenses/../a.txt";
+        assert!(payload::read(
+            encode(&wrong).as_slice(),
+            "patient-partridge",
+            "1.2.3",
+            &PARTRIDGE
+        )
+        .is_err());
+    }
+
+    #[test]
     fn verifies_exact_inventory_version_and_bytes() {
         let mut exe = vec![0; 72];
         exe[..2].copy_from_slice(b"MZ");

@@ -862,7 +862,12 @@ mod tests {
 
     #[test]
     fn recovers_an_interrupted_rename_and_refuses_an_unknown_replacement() {
-        for foreign in [false, true] {
+        for (foreign, partial) in [
+            (false, &b""[..]),
+            (false, &b"compl"[..]),
+            (false, COMPLETION),
+            (true, &b"compl"[..]),
+        ] {
             let directory = tempfile::tempdir().unwrap();
             let root = directory.path();
             let work = root.join(WORK);
@@ -890,7 +895,7 @@ mod tests {
                 items: vec![row],
             };
             write_new(&work.join(JOURNAL), &serde_json::to_vec(&journal).unwrap()).unwrap();
-            write_new(&work.join(COMPLETE_PENDING), b"compl").unwrap();
+            write_new(&work.join(COMPLETE_PENDING), partial).unwrap();
             rename(&original, &slots.original).unwrap();
             drop(original);
             drop(candidate);

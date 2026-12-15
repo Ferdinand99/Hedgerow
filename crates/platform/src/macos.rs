@@ -1084,6 +1084,35 @@ mod repair_tests {
     }
 
     #[test]
+    fn independently_updated_bundle_with_the_same_root_identity_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        let staged = dir.path().join("staged");
+        bundle(&target, true);
+        bundle(&staged, true);
+        let version = target.join("release");
+        fs::write(&version, "old").unwrap();
+        let original = RepairTarget::open(&target).unwrap();
+        fs::write(&version, "newer").unwrap();
+        assert!(original.check(&target).is_ok());
+        let result = exchange_repair(
+            &staged,
+            &target,
+            &original,
+            |path| {
+                if fs::read(path.join("release"))? != b"old" {
+                    return Err(PlatformError::NotManagedByLauncher);
+                }
+                Ok(())
+            },
+            |_, _| panic!("updated bundle must not be exchanged"),
+            |_| Ok(()),
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(version).unwrap(), b"newer");
+    }
+
+    #[test]
     fn missing_executable_leaves_original_and_data_in_place() {
         let dir = tempfile::tempdir().unwrap();
         let staged = dir.path().join("new");
