@@ -1015,9 +1015,12 @@ async fn assert_returning_target_rejects_pending_detection(mutation: bool) {
     wait_for_signal(&requested).await;
     release_detection.send(()).unwrap();
     let events = w.until_end(NN).await;
-    assert!(
-        matches!(events.last(), Some(Event::Failed { err, .. }) if err.kind == OpErrorKind::CatalogInvalid)
-    );
+    let failed = match (mutation, events.last()) {
+        (true, Some(Event::Failed { err, .. }))
+        | (false, Some(Event::AppActionRejected { err, .. })) => err,
+        _ => panic!("unexpected terminal event: {:?}", events.last()),
+    };
+    assert_eq!(failed.kind, OpErrorKind::CatalogInvalid);
     let state = terminal_state(&events);
     assert!(state.apps[0].install_location.is_none());
     assert_eq!(state.apps[0].view.status, AppStatus::NotInstalled);
