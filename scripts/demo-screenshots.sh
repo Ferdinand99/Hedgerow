@@ -39,6 +39,12 @@ shoot home-nb catalog "" grid nb
 shoot home-list catalog "" list en
 shoot all-apps catalog apps grid en
 shoot updates catalog updates grid en
+shoot updates-overview-en overview updates grid en
+shoot updates-overview-nb overview updates grid nb
+shoot updates-queue-en queue updates grid en
+shoot updates-queue-nb queue updates grid nb
+shoot updates-queue-partial-en queue-partial updates grid en
+shoot updates-queue-partial-nb queue-partial updates grid nb
 shoot app-page catalog app:patient-partridge grid en
 shoot app-page-nb catalog app:nimble-newt grid nb
 shoot app-page-managed catalog app:wise-wren grid en

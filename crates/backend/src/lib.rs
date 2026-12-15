@@ -55,11 +55,15 @@ pub use self_update::{
 /// news. It is on the catalog host, so the image cache fetches it like any other picture.
 pub const HEDGEROW_ILLUSTRATION_URL: &str =
     "https://hedgerow.tools/assets/apps/hedgerow-illustration-light.png";
-pub use state::{AppCard, CatalogInfo, CatalogSource, LauncherState};
+pub use state::{
+    AppCard, CatalogInfo, CatalogSource, LauncherState, UpdateCheck, UpdateCheckStatus,
+};
 
 use std::path::PathBuf;
 
 pub use hedgerow_catalog::AppId;
+mod update_queue;
+pub use update_queue::{AppUpdate, QueueItem, QueueItemStatus, UpdateQueue};
 use url::Url;
 
 /// What the window asks for.
@@ -67,8 +71,16 @@ use url::Url;
 pub enum Command {
     /// Fetch the catalog again.
     Refresh,
-    /// Install the app, or update it to the newest release.
+    /// Install the app from its latest release.
     Install(AppId),
+    /// Update an installed app to the exact version shown to the user.
+    Update(AppUpdate),
+    /// Process this exact sequence of versions with one app install at a time.
+    StartUpdates(Vec<AppUpdate>),
+    /// Allow the current operation to settle, then leave the remaining items waiting for a retry.
+    StopUpdates,
+    /// Try the remaining eligible items again, keeping their previously approved versions.
+    RetryUpdates,
     Uninstall(AppId),
     Open(AppId),
     /// Open the page of the app on `hedgerow.tools` in the browser.
@@ -103,11 +115,25 @@ pub enum OpEvent {
     Installing,
 }
 
+/// The release chosen for an installation after fetching its current manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallSelection {
+    pub installed: Option<semver::Version>,
+    pub version: semver::Version,
+    pub download_bytes: Option<u64>,
+}
+
 /// What the backend tells the window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     /// The whole state, whenever something in it changed.
     State(LauncherState),
+    /// The app that holds the shared installation slot, if any.
+    InstallSlot(Option<AppId>),
+    InstallSelected {
+        id: AppId,
+        release: InstallSelection,
+    },
     Progress {
         id: AppId,
         ev: OpEvent,
@@ -121,6 +147,11 @@ pub enum Event {
         id: Option<AppId>,
         err: OpError,
     },
+    /// Opening a website did not work. Any app operation is still independent of this link.
+    LinkFailed {
+        id: Option<AppId>,
+        err: OpError,
+    },
     /// A picture is in the cache and can be drawn from this file.
     ImageReady {
         url: Url,
@@ -129,6 +160,14 @@ pub enum Event {
     /// How the update of the launcher itself stands. Not about an app, so it never comes as
     /// `Failed`.
     SelfUpdate(SelfUpdateState),
+    /// A command was refused while the current self-update state remained in effect.
+    SelfUpdateRejected {
+        kind: OpErrorKind,
+        state: SelfUpdateState,
+    },
+    AppOfferChanged(AppId),
+    UpdateQueue(UpdateQueue),
+    UpdateQueueRejected(OpErrorKind),
 }
 
 /// The two ends of the channels to the backend.

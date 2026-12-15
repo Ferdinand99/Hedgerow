@@ -17,12 +17,19 @@ impl RootView {
     /// What the pill says now, or `None` when there is nothing to say (read by the tests).
     pub(crate) fn self_update_view(&self, cx: &gpui::App) -> Option<SelfUpdateModel> {
         let model = self.model.read(cx);
-        self_update_model(
+        let mut view = self_update_model(
             &model.self_update,
             self.locale,
             cfg!(target_os = "macos"),
             model.apps_busy(),
-        )
+        )?;
+        if model.queue_busy() {
+            if let Some(button) = &mut view.button {
+                button.enabled = false;
+                view.hint = Some(t(self.locale, "queue.wait").into());
+            }
+        }
+        Some(view)
     }
 
     // ---- what the buttons do ------------------------------------------------------------
@@ -35,13 +42,17 @@ impl RootView {
         self.send(Command::CheckSelfUpdate { manual: true }, cx);
     }
 
-    /// "Update and restart": downloads the new version and puts it in place. Does nothing when
-    /// there is no update to ask for.
+    pub(crate) fn self_install_enabled(&self, cx: &gpui::App) -> bool {
+        let model = self.model.read(cx);
+        model.self_update.can_install() && !model.app_commands_blocked()
+    }
+
+    /// "Update and restart": downloads the new version and puts it in place.
     pub fn on_self_install(&mut self, cx: &mut Context<Self>) {
-        self.close_notes_sheet(cx);
-        if !self.model.read(cx).self_update.can_install() {
+        if !self.self_install_enabled(cx) {
             return;
         }
+        self.close_notes_sheet(cx);
         self.send(Command::InstallSelfUpdate, cx);
     }
 

@@ -299,10 +299,34 @@ fn is_device_name(name: &str) -> bool {
 /// any of this gives no hint, and nothing is downloaded. [`verify_artifact`] reads the same field
 /// again after the signature has checked out, and that is the name that counts.
 pub fn signed_file_name_hint(sig_b64: &str, kind: ArtifactKind) -> Option<String> {
+    let signature = decode_signature(sig_b64)?;
+    file_name_hint(signature.trusted_comment(), kind)
+}
+
+/// Rejects unusable installer metadata before showing a release offer. The comment is still
+/// unauthenticated here; only verification of the downloaded artifact can authorize its use.
+pub fn check_artifact_metadata(
+    sig_b64: &str,
+    expect: &Version,
+    kind: ArtifactKind,
+) -> Result<(), ArtifactError> {
+    let signature = decode_signature(sig_b64).ok_or(ArtifactError::BadSignatureEncoding)?;
+    let comment = signature.trusted_comment();
+    file_name_hint(comment, kind).ok_or_else(|| {
+        ArtifactError::WrongFileKind("the signature does not name a usable file".into())
+    })?;
+    checked_version(comment, expect)?;
+    Ok(())
+}
+
+fn decode_signature(sig_b64: &str) -> Option<Signature> {
     let text = decode_text(sig_b64, MAX_SIGNATURE_B64)?;
-    let signature = Signature::decode(&text).ok()?;
+    Signature::decode(&text).ok()
+}
+
+fn file_name_hint(comment: &str, kind: ArtifactKind) -> Option<String> {
     let mut found: Option<&str> = None;
-    for field in signature.trusted_comment().split('\t') {
+    for field in comment.split('\t') {
         if let Some(value) = field.strip_prefix("file:") {
             if found.replace(value).is_some() {
                 return None;
@@ -318,6 +342,20 @@ pub fn signed_file_name_hint(sig_b64: &str, kind: ArtifactKind) -> Option<String
         && !name.ends_with(['.', ' '])
         && !is_device_name(name);
     usable.then(|| name.to_string())
+}
+
+fn checked_version(comment: &str, expect: &Version) -> Result<Version, ArtifactError> {
+    let mut versions = comment
+        .split('\t')
+        .filter_map(|field| field.strip_prefix("version:"));
+    let first = versions.next();
+    first
+        .and_then(|text| text.parse::<Version>().ok())
+        .filter(|version| version == expect && versions.next().is_none())
+        .ok_or_else(|| ArtifactError::VersionMismatch {
+            signed: first.map(str::to_string),
+            expected: expect.clone(),
+        })
 }
 
 /// Checks `path` against the signature and the public key, and against the signed file name and
@@ -350,10 +388,7 @@ pub fn verify_artifact_with_reserve(
     kind: ArtifactKind,
 ) -> Result<VerifiedArtifact, ArtifactError> {
     let key = artifact_key(primary)?;
-    let sig_text =
-        decode_text(sig_b64, MAX_SIGNATURE_B64).ok_or(ArtifactError::BadSignatureEncoding)?;
-    let signature =
-        Signature::decode(&sig_text).map_err(|_| ArtifactError::BadSignatureEncoding)?;
+    let signature = decode_signature(sig_b64).ok_or(ArtifactError::BadSignatureEncoding)?;
 
     let mut file = open_locked(path).map_err(io_error)?;
     let meta = file.metadata().map_err(io_error)?;
@@ -391,20 +426,13 @@ pub fn verify_artifact_with_reserve(
 
     // The signature holds, so the trusted comment is what the key holder wrote.
     let mut file_name: Option<&str> = None;
-    let mut version: Option<&str> = None;
-    for field in signature.trusted_comment().split('\t') {
+    let comment = signature.trusted_comment();
+    for field in comment.split('\t') {
         if let Some(value) = field.strip_prefix("file:") {
             if file_name.replace(value).is_some() {
                 return Err(ArtifactError::WrongFileKind(
                     "the signature names more than one file".into(),
                 ));
-            }
-        } else if let Some(value) = field.strip_prefix("version:") {
-            if let Some(first) = version.replace(value) {
-                return Err(ArtifactError::VersionMismatch {
-                    signed: Some(first.to_string()),
-                    expected: expect.clone(),
-                });
             }
         }
     }
@@ -419,21 +447,7 @@ pub fn verify_artifact_with_reserve(
         )));
     }
 
-    let signed_version = match version.map(|v| (v, v.parse::<Version>())) {
-        Some((_, Ok(v))) if &v == expect => v,
-        Some((text, _)) => {
-            return Err(ArtifactError::VersionMismatch {
-                signed: Some(text.to_string()),
-                expected: expect.clone(),
-            })
-        }
-        None => {
-            return Err(ArtifactError::VersionMismatch {
-                signed: None,
-                expected: expect.clone(),
-            })
-        }
-    };
+    let signed_version = checked_version(comment, expect)?;
 
     Ok(VerifiedArtifact {
         file,

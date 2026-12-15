@@ -24,17 +24,19 @@ use std::time::{Duration, Instant};
 
 use hedgerow_catalog::{AppId, Freshness};
 use hedgerow_core::{
-    app_view, check_offer, parse_latest, select_asset, signed_file_name_hint, verify_artifact,
-    AppStatus, ArtifactKind, Managed, Offer, Target, UnavailableReason, MAX_ARTIFACT_BYTES,
-    MAX_LATEST_BYTES,
+    app_view, check_artifact_metadata, check_offer, parse_latest, select_asset_entry_for_arch,
+    signed_file_name_hint, verify_artifact, AppStatus, Installation, Managed, Offer, Target,
+    UnavailableReason, MAX_ARTIFACT_BYTES, MAX_LATEST_BYTES,
 };
+use semver::Version;
 use tokio::sync::watch;
 use url::Url;
 
-use crate::engine::Ctx;
+use crate::engine::{same_detection_target, Ctx, OpGuard};
 use crate::errors::{OpError, OpErrorKind};
 use crate::fsutil::ensure_private_dir;
-use crate::{Event, OpEvent};
+use crate::state::{installer_kind, measured_asset};
+use crate::{Event, InstallSelection, OpEvent};
 
 /// The longest a download may take in all, however slowly the bytes come.
 const DOWNLOAD_DEADLINE: Duration = Duration::from_secs(45 * 60);
@@ -46,6 +48,37 @@ const UNINSTALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often a progress event is sent while a download goes on.
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
+
+pub(crate) enum InstallOutcome {
+    Installed(Version),
+    Current(Version),
+    OfferChanged,
+}
+
+fn queued_position(
+    installed: Option<&Installation>,
+    approved: &Version,
+) -> Result<Option<InstallOutcome>, OpError> {
+    let inst = installed
+        .ok_or_else(|| OpError::new(OpErrorKind::NotAvailable, "the app is no longer installed"))?;
+    if inst.managed != Managed::ByLauncher {
+        return Err(OpError::new(
+            OpErrorKind::ManagedElsewhere,
+            "this installation is now managed elsewhere",
+        ));
+    }
+    let version = inst
+        .version
+        .as_ref()
+        .ok_or_else(|| OpError::other("the installed version could not be read"))?;
+    if version == approved || version.cmp_precedence(approved).is_gt() {
+        return Ok(Some(InstallOutcome::Current(version.clone())));
+    }
+    if version.cmp_precedence(approved).is_eq() {
+        return Ok(Some(InstallOutcome::OfferChanged));
+    }
+    Ok(None)
+}
 
 /// Removes a folder when it is dropped.
 struct CleanupDir(PathBuf);
@@ -138,8 +171,13 @@ fn open_in_browser(url: &Url) -> Result<(), OpError> {
 
 impl Ctx {
     /// Installs the newest release of the app, or updates it to that.
-    pub(crate) async fn install(self: &Arc<Self>, id: &AppId) -> Result<(), OpError> {
-        let (guard, cancel) = self.acquire(id, true)?;
+    pub(crate) async fn install(
+        self: &Arc<Self>,
+        id: &AppId,
+        guard: Arc<OpGuard>,
+        cancel: watch::Receiver<bool>,
+        approved: Option<&Version>,
+    ) -> Result<InstallOutcome, OpError> {
         // The folders were checked at the start; a failed check stays failed, and they are
         // looked at again now, since they are what everything below is written to.
         if !self.lock_shared().storage_ok {
@@ -149,7 +187,7 @@ impl Ctx {
             ));
         }
         ensure_private_dir(&self.data_dir)?;
-        let (app, freshness) = self.app_entry(id)?;
+        let (app, freshness) = self.app_entry_for_install(id, approved.is_some())?;
         if freshness != Freshness::Fresh {
             return Err(outdated(freshness));
         }
@@ -157,6 +195,14 @@ impl Ctx {
             OpError::new(OpErrorKind::NotAvailable, "this system is not supported")
         })?;
         let existing = self.detect_one(&app).await?;
+        if let Some(approved) = approved {
+            if let Some(outcome) = queued_position(existing.as_ref(), approved)? {
+                return Ok(outcome);
+            }
+            if approved.cmp_precedence(&app.latest_version).is_lt() {
+                return Ok(InstallOutcome::OfferChanged);
+            }
+        }
 
         // The rules of the buttons, so that a command that arrives some other way is refused the
         // same way.
@@ -204,6 +250,14 @@ impl Ctx {
             }
         }
 
+        // A catalog rejection during preflight must stop the queued app before it contacts
+        // the release server.
+        if approved.is_some() {
+            let (_, freshness) = self.app_entry_for_install(id, true)?;
+            if freshness != Freshness::Fresh {
+                return Err(outdated(freshness));
+            }
+        }
         // What the release offers now, not what it offered when the catalog was loaded.
         let latest_url = self.map_url(&app.latest_json_url);
         let bytes = self
@@ -212,16 +266,25 @@ impl Ctx {
             .await
             .map_err(OpError::from_release_net)?;
         let manifest = parse_latest(&bytes)?;
+        if approved.is_some_and(|approved| approved != &manifest.version) {
+            return Ok(InstallOutcome::OfferChanged);
+        }
         let installed_version = existing.as_ref().and_then(|i| i.version.as_ref());
         let version = match check_offer(&manifest, &app.min_version, installed_version)? {
-            Offer::UpToDate => return Ok(()),
+            Offer::UpToDate => {
+                let installed =
+                    installed_version.expect("an up-to-date offer has an installed version");
+                return Ok(InstallOutcome::Current(installed.clone()));
+            }
             Offer::Available(version) => version,
         };
-        let asset = select_asset(&manifest, target)?.clone();
-        let kind = match target {
-            Target::WindowsX64 => ArtifactKind::NsisSetup,
-            Target::MacUniversal => ArtifactKind::AppTarGz,
-        };
+        let (asset_key, asset) =
+            select_asset_entry_for_arch(&manifest, target, std::env::consts::ARCH)?;
+        let asset = asset.clone();
+        let kind = installer_kind(target);
+        if approved.is_some() {
+            check_artifact_metadata(&asset.signature, &version, kind)?;
+        }
 
         // The folder of this operation. The file in it carries the name the signature gives:
         // the platform code runs an installer only when its name is the signed one.
@@ -240,6 +303,41 @@ impl Ctx {
         ensure_private_dir(&op_dir)?;
         let path = op_dir.join(&file_name);
 
+        let download_bytes = if version == app.latest_version && measured_asset(target, asset_key) {
+            match target {
+                Target::WindowsX64 => app
+                    .platforms
+                    .windows_x86_64
+                    .as_ref()
+                    .and_then(|p| p.download_bytes),
+                Target::MacUniversal => app
+                    .platforms
+                    .darwin_universal
+                    .as_ref()
+                    .and_then(|p| p.download_bytes),
+            }
+        } else {
+            None
+        };
+        {
+            let mut busy = self.lock_busy();
+            let shared = self.lock_shared();
+            // The manifest request may have been pending while a catalog rejection stopped the
+            // queue. Admit the transfer at this boundary, with no network I/O under either lock.
+            let (_, fresh) =
+                self.install_entry_locked(&mut busy, &shared, id, approved.is_some())?;
+            if fresh != Freshness::Fresh {
+                return Err(outdated(fresh));
+            }
+            self.send(Event::InstallSelected {
+                id: id.clone(),
+                release: InstallSelection {
+                    installed: installed_version.cloned(),
+                    version: version.clone(),
+                    download_bytes,
+                },
+            });
+        }
         self.download(id, &asset.url, &path, cancel).await?;
 
         self.send(Event::Progress {
@@ -265,10 +363,17 @@ impl Ctx {
             ));
         }
 
-        self.send(Event::Progress {
-            id: id.clone(),
-            ev: OpEvent::Installing,
-        });
+        // An app can update itself or be removed during a long download. A queued update is
+        // only approved for an existing, managed installation that still needs this version.
+        let existing = if let Some(approved) = approved {
+            let observed = self.detect_one(&app).await?;
+            if let Some(outcome) = queued_position(observed.as_ref(), approved)? {
+                return Ok(outcome);
+            }
+            observed
+        } else {
+            existing
+        };
         // The last look at the process list before the installer starts. This is the only
         // guard in some cases: the NSIS installer of a Tauri app closes the running app by force
         // when it runs silently. A window of a few milliseconds is left between this check and
@@ -279,37 +384,68 @@ impl Ctx {
                 return Err(app_running());
             }
         }
-        // The catalog may have been replaced while the file came down (it takes up to 45 minutes):
-        // the app must still be in a fresh catalog, with the key the file was verified with.
-        let (current, now_fresh) = self.app_entry(id)?;
-        if now_fresh != Freshness::Fresh {
-            return Err(outdated(now_fresh));
+        #[cfg(feature = "test-support")]
+        if let Some(barrier) = self.before_install_admission.clone() {
+            self.blocking(INSTALL_TIMEOUT, move || barrier()).await?;
         }
-        if !same_install_entry(&current, &app) {
-            return Err(OpError::new(
-                OpErrorKind::CatalogInvalid,
-                "the catalog changed while the file was downloaded; nothing was installed, try again",
-            ));
-        }
+
+        // The catalog must still authorize this installer. Check and reserve the platform
+        // operation under the same locks as the catalog stop. After admission the operation
+        // settles independently, with both locks released before the platform job.
+        let revision = {
+            let mut busy = self.lock_busy();
+            let mut shared = self.lock_shared();
+            let (current, fresh) =
+                self.install_entry_locked(&mut busy, &shared, id, approved.is_some())?;
+            if fresh != Freshness::Fresh {
+                return Err(outdated(fresh));
+            }
+            if !same_install_entry(&current, &app) {
+                return Err(OpError::new(
+                    OpErrorKind::CatalogInvalid,
+                    "the catalog changed while the file was downloaded; nothing was installed, try again",
+                ));
+            }
+            if approved.is_some() && version.cmp_precedence(&current.latest_version).is_lt() {
+                return Ok(InstallOutcome::OfferChanged);
+            }
+            shared.reserve_mutation(&app, self.target)?
+        };
+        self.send(Event::Progress {
+            id: id.clone(),
+            ev: OpEvent::Installing,
+        });
         let platform = self.platform.clone();
         let entry = app.clone();
-        let installed = self
-            .blocking(INSTALL_TIMEOUT, move || {
-                // Both are let go when the install is over, even if the wait for it was given up
-                // on: the slot of the app is not free while an installer runs, and the folder is
-                // removed after the file is closed (the artifact is consumed by the install).
-                let _guard = guard;
+        let platform_guard = Arc::clone(&guard);
+        self.mutate_app(
+            &app,
+            revision,
+            INSTALL_TIMEOUT,
+            move || {
+                // The platform task also retains the slot if its caller is dropped.
+                // The artifact is closed before the folder is removed.
+                let _guard = platform_guard;
                 let _cleanup = cleanup;
-                platform.install(&entry, verified, existing.as_ref())
-            })
-            .await?
-            .map_err(OpError::from)?;
-        self.lock_shared()
-            .installs
-            .insert(app.id.clone(), Some(installed));
-        // What the system says now is what counts.
-        let _ = self.detect_one(&app).await;
-        Ok(())
+                platform
+                    .install(&entry, verified, existing.as_ref())
+                    .map(|_| ())
+            },
+            |installed| {
+                let actual = installed.and_then(|inst| inst.version);
+                match actual {
+                    Some(actual) if actual.cmp_precedence(&version).is_eq() => Ok(()),
+                    Some(actual) => Err(OpError::other(format!(
+                        "the installer finished, but version {actual} was found instead of {version}"
+                    ))),
+                    None => Err(OpError::other(format!(
+                        "the installer finished, but version {version} could not be confirmed"
+                    ))),
+                }
+            },
+        )
+        .await?;
+        Ok(InstallOutcome::Installed(version))
     }
 
     /// Downloads `url` to `path`, with progress events, a time limit and the possibility to
@@ -369,8 +505,11 @@ impl Ctx {
     }
 
     /// Removes the app with the uninstaller of the system. What the app keeps for the user stays.
-    pub(crate) async fn uninstall(self: &Arc<Self>, id: &AppId) -> Result<(), OpError> {
-        let (guard, _cancel) = self.acquire(id, false)?;
+    pub(crate) async fn uninstall(
+        self: &Arc<Self>,
+        id: &AppId,
+        guard: Arc<OpGuard>,
+    ) -> Result<(), OpError> {
         // An expired catalog is no reason to keep an app: only the entry is needed.
         let (app, _) = self.app_entry(id)?;
         let Some(inst) = self.detect_one(&app).await? else {
@@ -387,25 +526,33 @@ impl Ctx {
         }
         let platform = self.platform.clone();
         let (entry, found) = (app.clone(), inst.clone());
-        self.blocking(UNINSTALL_TIMEOUT, move || {
-            let _guard = guard;
-            platform.uninstall(&entry, &found)
-        })
-        .await?
-        .map_err(OpError::from)?;
+        let platform_guard = Arc::clone(&guard);
+        let revision = self.lock_shared().reserve_mutation(&app, self.target)?;
         // The uninstaller said it worked: look, rather than believe it.
-        if let Some(still) = self.detect_one(&app).await? {
-            return Err(OpError::other(format!(
-                "the uninstaller finished, but the app is still on the disk at {}",
-                still.location.display()
-            )));
-        }
-        Ok(())
+        self.mutate_app(
+            &app,
+            revision,
+            UNINSTALL_TIMEOUT,
+            move || {
+                let _guard = platform_guard;
+                platform.uninstall(&entry, &found)
+            },
+            |remaining| match remaining {
+                Some(still) => Err(OpError::other(format!(
+                    "the uninstaller finished, but the app is still on the disk at {}",
+                    still.location.display()
+                ))),
+                None => Ok(()),
+            },
+        )
+        .await
     }
 
-    /// Starts the app.
-    pub(crate) async fn open(self: &Arc<Self>, id: &AppId) -> Result<(), OpError> {
-        let (guard, _cancel) = self.acquire(id, false)?;
+    pub(crate) async fn open(
+        self: &Arc<Self>,
+        id: &AppId,
+        guard: Arc<OpGuard>,
+    ) -> Result<(), OpError> {
         let (app, _) = self.app_entry(id)?;
         let Some(inst) = self.detect_one(&app).await? else {
             return Err(OpError::new(
@@ -463,25 +610,12 @@ impl Ctx {
 /// Whether two catalog entries ask for the same install: the same key, the same place to look,
 /// the same way to find and start the app, the same requirements.
 fn same_install_entry(a: &hedgerow_catalog::AppEntry, b: &hedgerow_catalog::AppEntry) -> bool {
-    a.id == b.id
-        && a.update_pubkey == b.update_pubkey
+    a.update_pubkey == b.update_pubkey
         && a.latest_json_url == b.latest_json_url
         && a.min_version == b.min_version
         && a.min_launcher_version == b.min_launcher_version
-        && install_platforms(&a.platforms) == install_platforms(&b.platforms)
+        && same_detection_target(a, b, None)
         && a.license == b.license
-}
-
-/// Ignore only the display sizes. New platform fields remain part of the install check.
-fn install_platforms(platforms: &hedgerow_catalog::Platforms) -> hedgerow_catalog::Platforms {
-    let mut install = platforms.clone();
-    if let Some(windows) = &mut install.windows_x86_64 {
-        windows.download_bytes = None;
-    }
-    if let Some(mac) = &mut install.darwin_universal {
-        mac.download_bytes = None;
-    }
-    install
 }
 
 fn app_running() -> OpError {

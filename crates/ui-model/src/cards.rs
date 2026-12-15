@@ -3,8 +3,8 @@
 //! The views read only these models, so the rules (what is greyed out, which button is the main
 //! one, what the progress says) are tested here without a window.
 
-use hedgerow_backend::{AppCard, OpEvent};
-use hedgerow_catalog::{AppId, License, Localized, NewsItem, Theme};
+use hedgerow_backend::{AppCard, InstallSelection, OpEvent};
+use hedgerow_catalog::{release_news_id, AppEntry, AppId, License, Localized, NewsItem, Theme};
 use hedgerow_core::{AppStatus, Managed, Target, UnavailableReason};
 use url::Url;
 
@@ -44,6 +44,7 @@ pub enum Chip {
 pub struct ButtonModel {
     pub label: String,
     pub action: PrimaryAction,
+    pub approved_update: Option<semver::Version>,
     pub enabled: bool,
 }
 
@@ -234,6 +235,12 @@ pub fn card_model_for(
     let button = |action: PrimaryAction, key: &str, enabled: bool| ButtonModel {
         label: t(locale, key).to_string(),
         action,
+        approved_update: match (&view.status, action) {
+            (AppStatus::UpdateAvailable { latest, .. }, PrimaryAction::Update) => {
+                Some(latest.clone())
+            }
+            _ => None,
+        },
         enabled: enabled && !uninstalling,
     };
     let primary = match &view.status {
@@ -327,6 +334,95 @@ pub struct WhatsNew {
     pub date: String,
     pub title: String,
     pub text: String,
+}
+
+pub(crate) fn news_for_release(
+    id: &AppId,
+    version: &semver::Version,
+    news: &[NewsItem],
+    locale: Locale,
+) -> Option<WhatsNew> {
+    // Generated news uses the app's source ID and a plain release version.
+    if !version.pre.is_empty() || !version.build.is_empty() {
+        return None;
+    }
+    let news_id = release_news_id(id.as_str(), version);
+    news.iter()
+        .find(|item| item.id == news_id && item.app_id.as_ref() == Some(id))
+        .map(|item| WhatsNew::from_item(item, locale))
+}
+
+impl DetailModel {
+    /// Replace offer details with facts about the active installer. Before selection,
+    /// the active transfer has no confirmed release metadata to display.
+    pub fn show_active_install(
+        &mut self,
+        release: Option<&InstallSelection>,
+        news: &[NewsItem],
+        locale: Locale,
+    ) {
+        let version_label = t(locale, "detail.version");
+        let size_label = t(locale, "detail.download_size");
+        self.info_rows
+            .retain(|(label, _)| label != version_label && label != size_label);
+        if self.badges.first() == Some(&self.card.chip_label) {
+            self.badges.remove(0);
+        }
+        self.installed = release
+            .and_then(|r| r.installed.as_ref())
+            .map(ToString::to_string);
+        self.latest = release.map(|r| r.version.to_string());
+        self.whats_new =
+            release.and_then(|r| news_for_release(&self.card.id, &r.version, news, locale));
+        if let Some(latest) = &self.latest {
+            let value = self.installed.as_ref().map_or_else(
+                || latest.clone(),
+                |installed| {
+                    tf(
+                        locale,
+                        "updates.versions",
+                        &[("installed", installed), ("offered", latest)],
+                    )
+                },
+            );
+            self.info_rows.insert(0, (version_label.into(), value));
+            let size = download_size_label(release.and_then(|r| r.download_bytes), locale);
+            self.info_rows.insert(1, (size_label.into(), size));
+        }
+    }
+}
+
+impl WhatsNew {
+    pub(crate) fn from_item(item: &NewsItem, locale: Locale) -> Self {
+        Self {
+            date: format::date_label(item.published_at),
+            title: pick(&item.title, locale).to_string(),
+            text: pick(&item.text, locale).to_string(),
+        }
+    }
+}
+
+/// The catalog's measured size applies only to this exact version and installer target.
+pub fn catalog_download_bytes(
+    entry: &AppEntry,
+    offered: &semver::Version,
+    target: Option<Target>,
+) -> Option<u64> {
+    if offered != &entry.latest_version {
+        return None;
+    }
+    match target? {
+        Target::WindowsX64 => entry.platforms.windows_x86_64.as_ref()?.download_bytes,
+        Target::MacUniversal => entry.platforms.darwin_universal.as_ref()?.download_bytes,
+    }
+}
+
+pub(crate) fn download_size_label(bytes: Option<u64>, locale: Locale) -> String {
+    match bytes {
+        Some(n) if n < 1024 => format!("{n} B"),
+        Some(n) => format::bytes_label(n, locale),
+        None => t(locale, "detail.unknown").to_string(),
+    }
 }
 
 pub fn detail_model(
@@ -438,27 +534,15 @@ pub fn detail_model_for(
     }
     let bytes = match activity {
         Some(Activity::Op(OpEvent::Downloading { total: Some(n), .. })) => Some(*n),
-        _ if view.latest.as_ref() != Some(&entry.latest_version) => None,
-        _ => match target {
-            Some(Target::WindowsX64) => entry
-                .platforms
-                .windows_x86_64
-                .as_ref()
-                .and_then(|p| p.download_bytes),
-            Some(Target::MacUniversal) => entry
-                .platforms
-                .darwin_universal
-                .as_ref()
-                .and_then(|p| p.download_bytes),
-            None => None,
-        },
+        _ => view
+            .latest
+            .as_ref()
+            .and_then(|offered| catalog_download_bytes(entry, offered, target)),
     };
-    let size = match bytes {
-        Some(n) if n < 1024 => format!("{n} B"),
-        Some(n) => format::bytes_label(n, locale),
-        None => t(locale, "detail.unknown").to_string(),
-    };
-    info_rows.push((t(locale, "detail.download_size").into(), size));
+    info_rows.push((
+        t(locale, "detail.download_size").into(),
+        download_size_label(bytes, locale),
+    ));
     if let Some(managed) = managed.or(match &view.status {
         AppStatus::UpdateAvailable { .. } => Some(Managed::ByLauncher),
         _ => None,
@@ -485,11 +569,7 @@ pub fn detail_model_for(
         .iter()
         .filter(|item| item.app_id.as_ref() == Some(&card.entry.id))
         .max_by_key(|item| item.published_at)
-        .map(|item| WhatsNew {
-            date: crate::format::date_label(item.published_at),
-            title: pick(&item.title, locale).to_string(),
-            text: pick(&item.text, locale).to_string(),
-        });
+        .map(|item| WhatsNew::from_item(item, locale));
 
     DetailModel {
         whats_new,

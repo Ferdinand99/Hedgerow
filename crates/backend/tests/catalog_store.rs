@@ -213,6 +213,8 @@ async fn offline_start_uses_cache() {
         self_update: hedgerow_backend::SelfUpdateDeps::disabled(),
         // The addresses lead to a port where nobody listens.
         url_map: Some(url_map(port)),
+        mutation_timeout: None,
+        before_install_admission: None,
     };
     let handle = hedgerow_backend::spawn_backend(deps);
 
@@ -401,7 +403,7 @@ async fn a_signature_file_over_4_kib_is_refused() {
         .refresh(&net, &keys(), now())
         .await
         .unwrap_err();
-    assert_eq!(err.kind, OpErrorKind::Other, "{err}");
+    assert_eq!(err.kind, OpErrorKind::SignatureInvalid, "{err}");
     assert_eq!(names(dir.path()), Vec::<String>::new());
 }
 

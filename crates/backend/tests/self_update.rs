@@ -822,6 +822,67 @@ async fn a_second_install_after_ready_does_nothing() {
 }
 
 #[tokio::test]
+async fn a_relaunch_refused_during_a_queue_preserves_the_ready_update() {
+    use hedgerow_backend::{AppUpdate, QueueItemStatus};
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    let w = SelfWorld::start(SelfOptions::windows(), Some(Release::windows("1.1.0"))).await;
+    let states = w.install().await;
+    assert_eq!(states.last(), Some(&SelfUpdateState::Ready));
+    let before = w.hits();
+
+    w.fake.set_installation(Some(nsis_user("1.2.2")));
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    w.routes.set(
+        "/dl/nimble-newt/setup.exe",
+        Reply::Held {
+            started: started.clone(),
+            release: release.clone(),
+            bytes: payload(),
+        },
+    );
+    w.send(Command::StartUpdates(vec![AppUpdate {
+        id: id("nimble-newt"),
+        version: ver("1.2.3"),
+    }]));
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    w.send(Command::Relaunch);
+    w.send(Command::InstallSelfUpdate);
+    for _ in 0..2 {
+        let found = collect_until(&w.handle, |ev| {
+            matches!(ev, Event::SelfUpdateRejected { .. })
+        })
+        .await;
+        assert!(matches!(
+            found.last(),
+            Some(Event::SelfUpdateRejected {
+                kind: OpErrorKind::Busy,
+                state: SelfUpdateState::Ready,
+            })
+        ));
+    }
+    release.notify_one();
+    let done = collect_until(
+        &w.handle,
+        |ev| matches!(ev, Event::UpdateQueue(queue) if !queue.active),
+    )
+    .await;
+    assert!(
+        matches!(done.last(), Some(Event::UpdateQueue(queue)) if queue.items[0].status == QueueItemStatus::Updated)
+    );
+
+    w.send(Command::CheckSelfUpdate { manual: true });
+    w.send(Command::InstallSelfUpdate);
+    assert_eq!(w.states_until(|_| true).await, [SelfUpdateState::Ready]);
+    assert_eq!(w.states_until(|_| true).await, [SelfUpdateState::Ready]);
+    assert_eq!(w.hits(), before);
+}
+
+#[tokio::test]
 async fn nothing_of_self_update_comes_as_a_failure_about_the_catalog() {
     // The window shows `Event::Failed { id: None }` as a catalog error; the update never uses it.
     let mut release = Release::windows("1.1.0");

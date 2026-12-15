@@ -6,8 +6,9 @@ use std::path::PathBuf;
 use async_channel::{Receiver, Sender};
 use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
 use hedgerow_backend::{
-    AppCard, CatalogInfo, CatalogSource, Command, Event, LauncherState, OpError, OpErrorKind,
-    OpEvent, SelfUpdateState,
+    AppCard, AppUpdate, CatalogInfo, CatalogSource, Command, Event, InstallSelection,
+    LauncherState, OpError, OpErrorKind, OpEvent, QueueItem, QueueItemStatus, SelfUpdateState,
+    UpdateCheckStatus, UpdateQueue,
 };
 use hedgerow_catalog::{AppEntry, AppId, Freshness, NewsItem};
 use hedgerow_core::{app_view, InstallKind, Installation, Managed, Offer, Target};
@@ -103,6 +104,10 @@ fn catalog_info(freshness: Freshness, source: CatalogSource) -> CatalogInfo {
     }
 }
 
+fn fixture_now() -> jiff::Timestamp {
+    "2026-12-14T12:00:00Z".parse().unwrap()
+}
+
 /// A state with Nimble Newt not installed, Patient Partridge installed with an update, and a
 /// few news items.
 fn state() -> LauncherState {
@@ -118,6 +123,11 @@ fn state() -> LauncherState {
             ),
         ],
         target: Some(Target::WindowsX64),
+        update_check: hedgerow_backend::UpdateCheck {
+            status: hedgerow_backend::UpdateCheckStatus::Complete,
+            checked: [id("patient-partridge")].into(),
+            last_success: None,
+        },
         launcher_version: ver("1.0.0"),
         news: vec![
             news("a", "Patient Partridge", None),
@@ -140,7 +150,7 @@ impl Harness {
         cx.update(actions::bind_keys);
         let (command_tx, commands) = async_channel::unbounded();
         let (events, event_rx) = async_channel::unbounded();
-        let model = cx.new(|_| LauncherModel::new(locale));
+        let model = cx.new(|_| LauncherModel::new(locale).with_clock(fixture_now));
         cx.update(|cx| LauncherModel::pump(&model, event_rx, cx));
         let (root, vcx) = {
             let model = model.clone();
@@ -187,6 +197,883 @@ impl Harness {
 }
 
 #[gpui::test]
+fn check_now_refreshes_the_apps_and_waits_for_the_running_check(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::Nb);
+    h.push(Event::State(state()));
+    h.root(|v, cx| v.go(Page::Updates, cx));
+    h.draw();
+    assert!(h.cx.debug_bounds("card-patient-partridge").is_some());
+    assert!(h
+        .cx
+        .debug_bounds("nav-update-dot-patient-partridge")
+        .is_some());
+    assert!(h.cx.debug_bounds("nav-update-count-1").is_some());
+    let button = h.cx.debug_bounds("updates-check").unwrap();
+    h.cx.simulate_click(button.center(), gpui::Modifiers::default());
+    h.cx.run_until_parked();
+    assert_eq!(h.sent(), [Command::Refresh]);
+
+    let mut checking = state();
+    checking.update_check.status = hedgerow_backend::UpdateCheckStatus::Checking;
+    h.push(Event::State(checking));
+    h.draw();
+    assert!(h.cx.debug_bounds("card-patient-partridge").is_none());
+    assert!(h
+        .cx
+        .debug_bounds("nav-update-dot-patient-partridge")
+        .is_none());
+    assert!(h.cx.debug_bounds("nav-update-count-1").is_none());
+    let button = h.cx.debug_bounds("updates-check").unwrap();
+    h.cx.simulate_click(button.center(), gpui::Modifiers::default());
+    h.cx.run_until_parked();
+    assert!(h.sent().is_empty());
+
+    h.push(Event::State(state()));
+    h.draw();
+    assert!(h.cx.debug_bounds("card-patient-partridge").is_some());
+    assert!(h
+        .cx
+        .debug_bounds("nav-update-dot-patient-partridge")
+        .is_some());
+    assert!(h.cx.debug_bounds("nav-update-count-1").is_some());
+    let button = h.cx.debug_bounds("updates-check").unwrap();
+    h.cx.simulate_click(button.center(), gpui::Modifiers::default());
+    h.cx.run_until_parked();
+    assert_eq!(h.sent(), [Command::Refresh]);
+}
+
+#[gpui::test]
+fn update_overview_counts_enabled_buttons_and_separates_external_apps(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::Nb);
+    h.cx.simulate_resize(gpui::size(
+        gpui::px(crate::WINDOW_MIN_SIZE.0),
+        gpui::px(crate::WINDOW_MIN_SIZE.1),
+    ));
+    let mut s = state();
+    let newt = id("nimble-newt");
+    s.apps[0] = card("nimble-newt", "Nimble Newt", Some("0.5.0"), "0.5.1");
+    s.update_check.checked.insert(newt.clone());
+    let mut release = news("nimble-newt-0-5-1", "Nimble Newt", None);
+    release.app_id = Some(newt.clone());
+    s.news.push(release);
+
+    let mut external = card("wise-wren", "Wise Wren", Some("1.2.0"), "1.2.0");
+    external.view.status = hedgerow_core::AppStatus::Installed {
+        version: Some(ver("1.2.0")),
+        managed: Managed::ByStore,
+    };
+    external.view.actions = hedgerow_core::Actions {
+        open: true,
+        ..hedgerow_core::Actions::NONE
+    };
+    s.apps.push(external);
+    h.push(Event::State(s));
+    h.root(|v, cx| v.go(Page::Updates, cx));
+    h.draw();
+    assert!(h.cx.debug_bounds("nav-update-count-2").is_some());
+    assert!(h.cx.debug_bounds("update-news-nimble-newt").is_some());
+    assert!(h.cx.debug_bounds("update-news-patient-partridge").is_none());
+    assert!(h.cx.debug_bounds("card-wise-wren").is_some());
+    assert!(h.cx.debug_bounds("nav-update-dot-wise-wren").is_none());
+
+    h.push(Event::InstallSlot(Some(newt.clone())));
+    h.draw();
+    assert!(h.cx.debug_bounds("nav-update-count-2").is_none());
+    let waiting = h.cx.debug_bounds("primary-patient-partridge").unwrap();
+    h.cx.simulate_click(waiting.center(), gpui::Modifiers::default());
+    h.cx.run_until_parked();
+    assert!(h.sent().is_empty());
+    h.push(Event::InstallSlot(None));
+    h.draw();
+
+    let primary = h.cx.debug_bounds("primary-nimble-newt").unwrap();
+    assert!(primary.right() <= gpui::px(crate::WINDOW_MIN_SIZE.0));
+    h.cx.simulate_click(primary.center(), gpui::Modifiers::default());
+    h.cx.run_until_parked();
+    assert_eq!(
+        h.sent(),
+        [Command::Update(hedgerow_backend::AppUpdate {
+            id: newt.clone(),
+            version: ver("0.5.1")
+        })]
+    );
+    h.push(Event::InstallSlot(Some(newt.clone())));
+
+    h.draw();
+    assert!(h.cx.debug_bounds("nav-update-count-1").is_none());
+    assert!(h.cx.debug_bounds("nav-update-dot-nimble-newt").is_none());
+    assert!(h
+        .cx
+        .debug_bounds("nav-update-dot-patient-partridge")
+        .is_none());
+    assert!(h.cx.debug_bounds("card-nimble-newt").is_some());
+    assert!(h.cx.debug_bounds("card-patient-partridge").is_some());
+    let busy = h.cx.debug_bounds("primary-patient-partridge").unwrap();
+    h.cx.simulate_click(busy.center(), gpui::Modifiers::default());
+    h.cx.run_until_parked();
+    assert!(h.sent().is_empty());
+
+    h.push(Event::InstallSlot(None));
+    h.push(Event::Failed {
+        id: Some(newt),
+        err: OpError::new(OpErrorKind::Offline, "test"),
+    });
+    h.model.update(h.cx, |model, cx| {
+        model.uninstalling.insert(id("wise-wren"));
+        cx.notify();
+    });
+    h.draw();
+    assert!(h.cx.debug_bounds("nav-update-count-2").is_some());
+    let ready = h.cx.debug_bounds("primary-patient-partridge").unwrap();
+    h.cx.simulate_click(ready.center(), gpui::Modifiers::default());
+    h.cx.run_until_parked();
+    assert_eq!(
+        h.sent(),
+        [Command::Update(hedgerow_backend::AppUpdate {
+            id: id("patient-partridge"),
+            version: ver("0.4.0")
+        })]
+    );
+}
+
+#[gpui::test]
+fn an_invalidated_offer_removes_the_update_badge_and_requires_a_new_selection(
+    cx: &mut TestAppContext,
+) {
+    let mut h = Harness::new(cx, Locale::En);
+    let pp = id("patient-partridge");
+    let initial = state();
+    h.push(Event::State(initial.clone()));
+    h.root(|view, cx| view.go(Page::Updates, cx));
+    h.draw();
+    let button = h.cx.debug_bounds("primary-patient-partridge").unwrap();
+    h.cx.simulate_click(button.center(), gpui::Modifiers::default());
+    h.cx.run_until_parked();
+    assert_eq!(
+        h.sent(),
+        [Command::Update(hedgerow_backend::AppUpdate {
+            id: pp.clone(),
+            version: ver("0.4.0")
+        })]
+    );
+
+    let mut invalidated = initial.clone();
+    invalidated.apps[1] = card(
+        "patient-partridge",
+        "Patient Partridge",
+        Some("0.3.0"),
+        "0.3.0",
+    );
+    invalidated.apps[1].view.latest = None;
+    invalidated.update_check.checked.remove(&pp);
+    invalidated.update_check.status = hedgerow_backend::UpdateCheckStatus::Incomplete;
+    h.push(Event::State(invalidated));
+    h.push(Event::AppOfferChanged(pp.clone()));
+    h.draw();
+    assert!(h.cx.debug_bounds("nav-update-count-1").is_none());
+    assert!(h
+        .cx
+        .debug_bounds("nav-update-dot-patient-partridge")
+        .is_none());
+    assert!(h.cx.debug_bounds("primary-patient-partridge").is_none());
+
+    let mut refreshed = initial;
+    refreshed.apps[1] = card(
+        "patient-partridge",
+        "Patient Partridge",
+        Some("0.3.0"),
+        "0.4.1",
+    );
+    h.push(Event::State(refreshed));
+    h.draw();
+    let new_button = h.cx.debug_bounds("primary-patient-partridge").unwrap();
+    h.cx.simulate_click(new_button.center(), gpui::Modifiers::default());
+    h.cx.run_until_parked();
+    assert_eq!(
+        h.sent(),
+        [Command::Update(hedgerow_backend::AppUpdate {
+            id: pp,
+            version: ver("0.4.1")
+        })]
+    );
+}
+
+#[gpui::test]
+fn an_active_download_keeps_its_selected_release_across_refresh(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    let pp = id("patient-partridge");
+    let mut initial = state();
+    let mut old_news = news("patient-partridge-0-4-0", "Patient Partridge", None);
+    old_news.app_id = Some(pp.clone());
+    initial.news.push(old_news);
+    h.push(Event::State(initial.clone()));
+    h.root(|v, cx| v.go(Page::Updates, cx));
+    h.draw();
+    assert!(h.cx.debug_bounds("update-news-patient-partridge").is_some());
+    let button = h.cx.debug_bounds("primary-patient-partridge").unwrap();
+    h.cx.simulate_click(button.center(), gpui::Modifiers::default());
+    h.cx.run_until_parked();
+    assert_eq!(
+        h.sent(),
+        [Command::Update(hedgerow_backend::AppUpdate {
+            id: pp.clone(),
+            version: ver("0.4.0")
+        })]
+    );
+    h.draw();
+    assert!(h.cx.debug_bounds("update-news-patient-partridge").is_none());
+    assert!(h.cx.debug_bounds("update-versions-0.3.0 → 0.4.0").is_none());
+    assert!(h
+        .cx
+        .debug_bounds("download-title-Patient Partridge")
+        .is_some());
+
+    h.push(Event::InstallSelected {
+        id: pp.clone(),
+        release: InstallSelection {
+            installed: Some(ver("0.3.0")),
+            version: ver("0.4.0"),
+            download_bytes: Some(9 * 1024 * 1024),
+        },
+    });
+    h.push(Event::Progress {
+        id: pp.clone(),
+        ev: OpEvent::Downloading {
+            received: 1024,
+            total: Some(9 * 1024 * 1024),
+        },
+    });
+    let mut refreshed = initial;
+    refreshed.apps[1] = card(
+        "patient-partridge",
+        "Patient Partridge",
+        Some("0.3.0"),
+        "0.5.0",
+    );
+    refreshed.apps[1].entry.latest_version = ver("0.5.0");
+    refreshed.apps[1]
+        .entry
+        .platforms
+        .windows_x86_64
+        .as_mut()
+        .unwrap()
+        .download_bytes = Some(15 * 1024 * 1024);
+    let mut new_news = news("patient-partridge-0-5-0", "Patient Partridge", None);
+    new_news.app_id = Some(pp);
+    refreshed.news = vec![new_news];
+    h.push(Event::State(refreshed));
+    h.draw();
+    assert!(h.cx.debug_bounds("update-versions-0.3.0 → 0.4.0").is_some());
+    assert!(h.cx.debug_bounds("update-versions-0.3.0 → 0.5.0").is_none());
+    assert!(h.cx.debug_bounds("update-size-9.0 MB").is_some());
+    assert!(h.cx.debug_bounds("update-size-15 MB").is_none());
+    assert!(h.cx.debug_bounds("update-news-patient-partridge").is_none());
+    assert!(h
+        .cx
+        .debug_bounds("download-title-Patient Partridge 0.4.0")
+        .is_some());
+}
+
+fn show_overview_transfer(h: &mut Harness, size: Option<u64>) -> AppId {
+    let app = id("patient-partridge");
+    h.push(Event::State(state()));
+    h.root(|view, cx| view.go(Page::Updates, cx));
+    h.push(Event::InstallSlot(Some(app.clone())));
+    h.push(Event::InstallSelected {
+        id: app.clone(),
+        release: InstallSelection {
+            installed: Some(ver("0.3.0")),
+            version: ver("0.4.0"),
+            download_bytes: size,
+        },
+    });
+    h.push(Event::Progress {
+        id: app.clone(),
+        ev: OpEvent::Downloading {
+            received: 1024,
+            total: Some(4 * 1024),
+        },
+    });
+    app
+}
+
+fn open_partridge_menu(h: &mut Harness) {
+    h.draw();
+    let more = h.cx.debug_bounds("more-patient-partridge").unwrap();
+    h.cx.simulate_click(more.center(), gpui::Modifiers::default());
+    h.cx.run_until_parked();
+    h.draw();
+    h.cx.run_until_parked();
+}
+
+fn activate_focused_button(h: &mut Harness) {
+    h.cx.simulate_keystrokes("enter");
+    h.cx.update(|window, cx| {
+        let keystroke = gpui::Keystroke::parse("enter").unwrap();
+        window.dispatch_event(
+            gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
+            cx,
+        );
+    });
+    h.cx.run_until_parked();
+}
+
+#[gpui::test]
+fn the_overflow_menu_skips_blocked_actions_during_an_individual_update(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::Nb);
+    let app = show_overview_transfer(&mut h, Some(4096));
+    open_partridge_menu(&mut h);
+    assert!(h.cx.debug_bounds("menu-patient-partridge-Open").is_none());
+    assert!(h
+        .cx
+        .debug_bounds("menu-patient-partridge-Uninstall")
+        .is_none());
+    assert!(h
+        .cx
+        .debug_bounds("menu-patient-partridge-Details")
+        .is_some());
+    assert!(h
+        .cx
+        .debug_bounds("menu-patient-partridge-Website")
+        .is_some());
+    assert_eq!(focused_overlay_button(&mut h), Some(0));
+    h.cx.simulate_keystrokes("tab");
+    assert_eq!(focused_overlay_button(&mut h), Some(1));
+    h.cx.simulate_keystrokes("tab");
+    assert_eq!(focused_overlay_button(&mut h), Some(0));
+    h.cx.simulate_keystrokes("shift-tab");
+    assert_eq!(focused_overlay_button(&mut h), Some(1));
+    activate_focused_button(&mut h);
+    assert_eq!(h.sent(), [Command::OpenHomepage(app.clone())]);
+
+    // Keep the actual menu open as the operation ends. A new offer keeps the app in
+    // the overview and the restored items are reachable without reopening the menu.
+    open_partridge_menu(&mut h);
+    let mut settled = state();
+    settled.apps[1] = card(
+        "patient-partridge",
+        "Patient Partridge",
+        Some("0.4.0"),
+        "0.5.0",
+    );
+    h.push(Event::State(settled));
+    h.push(Event::InstallSlot(None));
+    h.push(Event::Done { id: app.clone() });
+    h.draw();
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds("menu-patient-partridge-Open").is_some());
+    assert!(h
+        .cx
+        .debug_bounds("menu-patient-partridge-Uninstall")
+        .is_some());
+    assert_eq!(focused_overlay_button(&mut h), Some(1)); // Details moved down.
+    h.cx.simulate_keystrokes("shift-tab");
+    assert_eq!(focused_overlay_button(&mut h), Some(0)); // Open requires explicit navigation.
+    activate_focused_button(&mut h);
+    assert_eq!(h.sent(), [Command::Open(app.clone())]);
+
+    open_partridge_menu(&mut h);
+    h.cx.simulate_keystrokes("shift-tab");
+    assert_eq!(focused_overlay_button(&mut h), Some(3));
+    activate_focused_button(&mut h);
+    h.model.read_with(h.cx, |m, _| {
+        assert!(matches!(&m.sheet, Some(Sheet::ConfirmUninstall { id, .. }) if id == &app));
+    });
+    assert!(h.sent().is_empty());
+}
+
+#[gpui::test]
+fn entering_a_focused_menu_action_after_a_transfer_preserves_the_action(cx: &mut TestAppContext) {
+    for succeeded in [false, true] {
+        for website in [false, true] {
+            let mut h = Harness::new(cx, Locale::Nb);
+            let app = show_overview_transfer(&mut h, None);
+            open_partridge_menu(&mut h);
+            if website {
+                h.cx.simulate_keystrokes("tab");
+            }
+            let focus_before = usize::from(website);
+            assert_eq!(focused_overlay_button(&mut h), Some(focus_before));
+
+            let mut settled = state();
+            if succeeded {
+                settled.apps[1] = card(
+                    "patient-partridge",
+                    "Patient Partridge",
+                    Some("0.4.0"),
+                    "0.5.0",
+                );
+            }
+            h.push(Event::InstallSlot(None));
+            h.push(Event::State(settled));
+            h.push(if succeeded {
+                Event::Done { id: app.clone() }
+            } else {
+                Event::Failed {
+                    id: Some(app.clone()),
+                    err: OpError::new(OpErrorKind::Offline, "test transfer failure"),
+                }
+            });
+            h.draw();
+            h.cx.run_until_parked();
+            assert_eq!(focused_overlay_button(&mut h), Some(focus_before + 1));
+            activate_focused_button(&mut h);
+            if website {
+                assert_eq!(h.sent(), [Command::OpenHomepage(app)]);
+            } else {
+                assert_eq!(h.root(|view, _| view.page.clone()), Page::App(app));
+                assert!(h.sent().is_empty());
+            }
+        }
+    }
+}
+
+fn show_running_app_dialog(h: &mut Harness, app: &AppId) {
+    h.push(Event::Failed {
+        id: Some(app.clone()),
+        err: OpError::new(OpErrorKind::AppRunning, "the app is open"),
+    });
+    h.draw();
+    h.cx.run_until_parked();
+    h.model.read_with(h.cx, |m, _| {
+        assert!(matches!(&m.sheet, Some(Sheet::CloseApp { id, .. }) if id == app));
+    });
+    assert!(h.cx.debug_bounds("modal-sheet").is_some());
+    assert!(h
+        .cx
+        .debug_bounds("menu-patient-partridge-Website")
+        .is_none());
+    assert_eq!(focused_overlay_button(h), Some(0));
+}
+
+#[gpui::test]
+fn the_running_app_dialog_preserves_the_menu_action_after_escape(cx: &mut TestAppContext) {
+    for website in [false, true] {
+        let mut h = Harness::new(cx, Locale::Nb);
+        let app = show_overview_transfer(&mut h, None);
+        open_partridge_menu(&mut h);
+        if website {
+            h.cx.simulate_keystrokes("tab");
+        }
+        let focus_before = usize::from(website);
+        assert_eq!(focused_overlay_button(&mut h), Some(focus_before));
+
+        h.push(Event::InstallSlot(None));
+        h.push(Event::State(state()));
+        show_running_app_dialog(&mut h, &app);
+        // Navigation in the sheet must not change the remembered menu selection.
+        h.cx.simulate_keystrokes("tab");
+        assert_eq!(focused_overlay_button(&mut h), Some(1));
+        h.cx.simulate_keystrokes("escape");
+        h.draw();
+        h.cx.run_until_parked();
+        assert!(h.cx.debug_bounds("modal-sheet").is_none());
+        assert!(h.sent().is_empty());
+        // Open has returned ahead of Details and Website.
+        assert_eq!(focused_overlay_button(&mut h), Some(focus_before + 1));
+        activate_focused_button(&mut h);
+        if website {
+            assert_eq!(h.sent(), [Command::OpenHomepage(app)]);
+        } else {
+            assert_eq!(h.root(|view, _| view.page.clone()), Page::App(app));
+            assert!(h.sent().is_empty());
+        }
+    }
+}
+
+#[gpui::test]
+fn a_menu_action_removed_during_the_running_app_dialog_closes_the_menu(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    let app = id("patient-partridge");
+    h.push(Event::State(state()));
+    h.root(|view, cx| view.go(Page::Updates, cx));
+    open_partridge_menu(&mut h);
+    assert!(h.cx.debug_bounds("menu-patient-partridge-Open").is_some());
+    assert_eq!(focused_overlay_button(&mut h), Some(0));
+    let restore = h.root(|view, _| view.overlay.as_ref().unwrap().restore.clone());
+
+    show_running_app_dialog(&mut h, &app);
+    let mut changed = state();
+    changed.apps[1].view.actions.open = false;
+    h.push(Event::State(changed));
+    h.draw();
+    assert!(h.cx.debug_bounds("modal-sheet").is_some());
+    h.cx.simulate_keystrokes("escape");
+    h.draw();
+    h.cx.run_until_parked();
+    h.root(|view, _| assert!(view.menu.is_none() && view.overlay.is_none()));
+    if let Some(restore) = restore {
+        assert!(h.cx.update(|window, _| restore.is_focused(window)));
+    }
+    activate_focused_button(&mut h);
+    assert!(h.sent().is_empty());
+    assert_eq!(h.root(|view, _| view.page.clone()), Page::Updates);
+}
+
+#[gpui::test]
+fn same_size_menu_keeps_focus_on_a_surviving_action_at_its_new_position(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    let app = id("patient-partridge");
+    let mut installed = state();
+    installed.apps[1] = card(
+        "patient-partridge",
+        "Patient Partridge",
+        Some("0.3.0"),
+        "0.3.0",
+    );
+    h.push(Event::State(installed));
+    h.root(|view, cx| view.go(Page::AllApps, cx));
+    open_partridge_menu(&mut h);
+    assert!(h
+        .cx
+        .debug_bounds("menu-patient-partridge-Uninstall")
+        .is_some());
+    h.cx.simulate_keystrokes("tab");
+    assert_eq!(focused_overlay_button(&mut h), Some(1)); // Website in [Details, Website, Uninstall].
+
+    let mut offered = state();
+    offered.apps[1].view.actions.uninstall = false;
+    h.push(Event::State(offered));
+    h.draw();
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds("menu-patient-partridge-Open").is_some());
+    assert!(h
+        .cx
+        .debug_bounds("menu-patient-partridge-Uninstall")
+        .is_none());
+    assert_eq!(
+        h.root(|view, _| view.overlay.as_ref().unwrap().handles.len()),
+        3
+    );
+    assert_eq!(focused_overlay_button(&mut h), Some(2)); // Website in [Open, Details, Website].
+    activate_focused_button(&mut h);
+    assert_eq!(h.sent(), [Command::OpenHomepage(app)]);
+}
+
+#[gpui::test]
+fn removing_the_focused_menu_action_returns_focus_without_activating_another(
+    cx: &mut TestAppContext,
+) {
+    let mut h = Harness::new(cx, Locale::En);
+    let app = id("patient-partridge");
+    h.push(Event::State(state()));
+    h.root(|view, cx| view.go(Page::Updates, cx));
+    open_partridge_menu(&mut h);
+    assert_eq!(focused_overlay_button(&mut h), Some(0)); // Open.
+    let restore = h.root(|view, _| view.overlay.as_ref().unwrap().restore.clone());
+
+    h.push(Event::InstallSelected {
+        id: app,
+        release: InstallSelection {
+            installed: Some(ver("0.3.0")),
+            version: ver("0.4.0"),
+            download_bytes: None,
+        },
+    });
+    h.draw();
+    h.cx.run_until_parked();
+    h.root(|view, _| assert!(view.menu.is_none() && view.overlay.is_none()));
+    if let Some(restore) = restore {
+        assert!(h.cx.update(|window, _| restore.is_focused(window)));
+    }
+    activate_focused_button(&mut h);
+    assert!(h.sent().is_empty());
+    assert!(h.root(|view, _| matches!(view.page, Page::Updates)));
+}
+
+#[gpui::test]
+fn active_updates_show_check_status_on_the_page_and_in_the_sidebar(cx: &mut TestAppContext) {
+    use hedgerow_ui_model::UpdatesStatus;
+    let mut h = Harness::new(cx, Locale::En);
+    show_overview_transfer(&mut h, None);
+    for (check, expected) in [
+        (
+            UpdateCheckStatus::Failed(OpErrorKind::Offline),
+            UpdatesStatus::Offline,
+        ),
+        (
+            UpdateCheckStatus::Failed(OpErrorKind::SignatureInvalid),
+            UpdatesStatus::CatalogRejected,
+        ),
+        (UpdateCheckStatus::Checking, UpdatesStatus::Checking),
+        // The failed retry preserves the rejected state provided by the backend.
+        (
+            UpdateCheckStatus::Failed(OpErrorKind::SignatureInvalid),
+            UpdatesStatus::CatalogRejected,
+        ),
+        (UpdateCheckStatus::Incomplete, UpdatesStatus::Incomplete),
+    ] {
+        let mut current = state();
+        current.update_check.status = check;
+        h.push(Event::State(current));
+        h.draw();
+        h.model
+            .read_with(h.cx, |m, _| assert_eq!(m.app_updates().status, expected));
+        assert!(h.cx.debug_bounds("updates-status").is_some());
+        assert!(h.cx.debug_bounds("nav-updates-status").is_some());
+        assert!(h.cx.debug_bounds("updates-summary").is_none());
+        assert!(h.cx.debug_bounds("update-versions-0.3.0 → 0.4.0").is_some());
+        assert!(h
+            .cx
+            .debug_bounds("download-title-Patient Partridge 0.4.0")
+            .is_some());
+    }
+    h.push(Event::State(state()));
+    h.draw();
+    assert!(h.cx.debug_bounds("updates-status").is_none());
+    assert!(h.cx.debug_bounds("nav-updates-status").is_none());
+    assert!(h.cx.debug_bounds("update-versions-0.3.0 → 0.4.0").is_some());
+}
+
+#[gpui::test]
+fn an_active_update_has_one_row_even_if_its_management_changes(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    let app = show_overview_transfer(&mut h, None);
+    for managed in [Managed::ByLauncher, Managed::ByStore, Managed::ByApp] {
+        let mut current = state();
+        current.apps[1].view.status = hedgerow_core::AppStatus::Installed {
+            version: Some(ver("0.3.0")),
+            managed,
+        };
+        current.apps[1].view.actions = hedgerow_core::Actions {
+            open: true,
+            ..hedgerow_core::Actions::NONE
+        };
+        h.push(Event::State(current));
+        h.draw();
+        assert!(h.cx.debug_bounds("updates-managed-elsewhere").is_none());
+        assert!(h.cx.debug_bounds("card-patient-partridge").is_some());
+        assert!(h.cx.debug_bounds("primary-patient-partridge").is_none());
+        assert!(h.cx.debug_bounds("update-versions-0.3.0 → 0.4.0").is_some());
+    }
+
+    h.push(Event::InstallSlot(None));
+    h.push(Event::Done { id: app.clone() });
+    h.draw();
+    assert!(h.cx.debug_bounds("updates-managed-elsewhere").is_some());
+    let open = h.cx.debug_bounds("primary-patient-partridge").unwrap();
+    h.cx.simulate_click(open.center(), gpui::Modifiers::default());
+    h.cx.run_until_parked();
+    assert_eq!(h.sent(), [Command::Open(app)]);
+}
+
+#[gpui::test]
+fn a_website_failure_keeps_the_selected_release_and_progress_until_completion(
+    cx: &mut TestAppContext,
+) {
+    let mut h = Harness::new(cx, Locale::En);
+    let app = show_overview_transfer(&mut h, Some(8 * 1024 * 1024));
+    h.root(|view, cx| view.on_open_website(&app, cx));
+    assert_eq!(h.sent(), [Command::OpenHomepage(app.clone())]);
+    h.push(Event::LinkFailed {
+        id: Some(app.clone()),
+        err: OpError::new(OpErrorKind::NotAvailable, "browser unavailable"),
+    });
+    h.model.read_with(h.cx, |m, _| {
+        assert_eq!(m.install_release(&app).unwrap().version, ver("0.4.0"));
+        assert_eq!(
+            m.active_download(),
+            Some((
+                &app,
+                &OpEvent::Downloading {
+                    received: 1024,
+                    total: Some(4096)
+                }
+            ))
+        );
+        assert_eq!(m.toasts.len(), 1);
+        assert_eq!(
+            m.toasts[0].text,
+            "Could not open the website for Patient Partridge."
+        );
+    });
+    h.draw();
+    assert!(h
+        .cx
+        .debug_bounds("download-title-Patient Partridge 0.4.0")
+        .is_some());
+    assert!(h.cx.debug_bounds("update-size-8.0 MB").is_some());
+
+    h.push(Event::InstallSlot(None));
+    h.push(Event::Done { id: app.clone() });
+    h.model.read_with(h.cx, |m, _| {
+        assert!(m.install_release(&app).is_none());
+        assert!(m.active_download().is_none());
+    });
+    h.draw();
+    assert!(h
+        .cx
+        .debug_bounds("download-title-Patient Partridge 0.4.0")
+        .is_none());
+}
+
+#[gpui::test]
+fn active_rows_call_the_selected_catalog_size_unknown_even_with_a_live_total(
+    cx: &mut TestAppContext,
+) {
+    for (locale, selector) in [
+        (Locale::En, "update-size-Unknown"),
+        (Locale::Nb, "update-size-Ukjent"),
+    ] {
+        let mut h = Harness::new(cx, locale);
+        show_overview_transfer(&mut h, None);
+        h.draw();
+        assert!(h.cx.debug_bounds(selector).is_some());
+        assert!(h.cx.debug_bounds("updates-summary").is_none());
+        assert!(h
+            .cx
+            .debug_bounds("download-title-Patient Partridge 0.4.0")
+            .is_some());
+    }
+}
+
+#[gpui::test]
+fn the_partial_overview_distinguishes_valid_failed_and_external_apps(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::Nb);
+    let mut s = state();
+    s.apps[0] = card("nimble-newt", "Nimble Newt", Some("0.5.0"), "0.5.1");
+    s.update_check.status = hedgerow_backend::UpdateCheckStatus::Incomplete;
+    let mut external = card("wise-wren", "Wise Wren", Some("1.2.0"), "1.2.0");
+    external.view.status = hedgerow_core::AppStatus::Installed {
+        version: Some(ver("1.2.0")),
+        managed: Managed::ByApp,
+    };
+    external.view.actions = hedgerow_core::Actions {
+        open: true,
+        ..hedgerow_core::Actions::NONE
+    };
+    s.apps.push(external);
+    h.push(Event::State(s));
+    h.root(|v, cx| v.go(Page::Updates, cx));
+    h.draw();
+    assert!(h.cx.debug_bounds("updates-incomplete").is_some());
+    assert!(h.cx.debug_bounds("nav-update-count-1").is_some());
+    assert!(h.cx.debug_bounds("card-patient-partridge").is_some());
+    assert!(h.cx.debug_bounds("card-nimble-newt").is_none());
+    assert!(h.cx.debug_bounds("card-wise-wren").is_some());
+    assert!(h.cx.debug_bounds("nav-update-dot-wise-wren").is_none());
+}
+
+#[gpui::test]
+fn the_dark_update_overview_can_update_an_app_from_the_keyboard(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    h.push(Event::State(state()));
+    h.root(|view, cx| {
+        view.theme = crate::theme::Theme::new(crate::theme::Mode::Dark);
+        view.go(Page::Updates, cx);
+    });
+    h.draw();
+    let root = h.root.clone();
+    h.cx.update(|window, cx| {
+        window.activate_window();
+        let focus = root.read(cx).focus.clone();
+        window.focus(&focus, cx);
+    });
+    // Three main pages, one installed app, Settings, Check now, and then Update.
+    h.cx.simulate_keystrokes("tab tab tab tab tab tab tab");
+    h.draw();
+    h.cx.simulate_keystrokes("enter");
+    h.cx.update(|window, cx| {
+        let keystroke = gpui::Keystroke::parse("enter").unwrap();
+        window.dispatch_event(
+            gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
+            cx,
+        );
+    });
+    h.cx.run_until_parked();
+    assert_eq!(
+        h.sent(),
+        [Command::Update(hedgerow_backend::AppUpdate {
+            id: id("patient-partridge"),
+            version: ver("0.4.0")
+        })]
+    );
+}
+
+#[gpui::test]
+fn the_queue_is_keyboard_started_with_the_displayed_versions_and_offers_stop_and_retry(
+    cx: &mut TestAppContext,
+) {
+    let mut h = Harness::new(cx, Locale::Nb);
+    let mut s = state();
+    s.apps[0] = card("nimble-newt", "Nimble Newt", Some("0.5.0"), "0.5.1");
+    s.update_check.checked.insert(id("nimble-newt"));
+    h.push(Event::State(s));
+    h.root(|v, cx| v.go(Page::Updates, cx));
+    h.draw();
+    let root = h.root.clone();
+    h.cx.update(|window, cx| {
+        window.activate_window();
+        let focus = root.read(cx).focus.clone();
+        window.focus(&focus, cx);
+    });
+    // Three pages, two installed apps, Settings, Check now and then Update all.
+    h.cx.simulate_keystrokes("tab tab tab tab tab tab tab tab");
+    h.draw();
+    h.cx.simulate_keystrokes("enter");
+    h.cx.update(|window, cx| {
+        let keystroke = gpui::Keystroke::parse("enter").unwrap();
+        window.dispatch_event(
+            gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
+            cx,
+        );
+    });
+    h.cx.run_until_parked();
+    let approved = vec![
+        AppUpdate {
+            id: id("nimble-newt"),
+            version: ver("0.5.1"),
+        },
+        AppUpdate {
+            id: id("patient-partridge"),
+            version: ver("0.4.0"),
+        },
+    ];
+    assert_eq!(h.sent(), [Command::StartUpdates(approved.clone())]);
+    h.root(|v, cx| v.send(Command::StartUpdates(approved.clone()), cx));
+    assert!(h.sent().is_empty());
+
+    let mut queue = UpdateQueue {
+        items: approved
+            .into_iter()
+            .map(|update| QueueItem {
+                update,
+                status: QueueItemStatus::Waiting,
+            })
+            .collect(),
+        active: true,
+        stopping: false,
+    };
+    queue.items[0].status = QueueItemStatus::Running;
+    h.push(Event::UpdateQueue(queue.clone()));
+    h.push(Event::Progress {
+        id: id("nimble-newt"),
+        ev: OpEvent::Installing,
+    });
+    h.push(Event::SelfUpdate(SelfUpdateState::Ready));
+    h.root(|v, cx| v.on_self_restart(cx));
+    assert!(h.sent().is_empty());
+    h.draw();
+    assert!(h.cx.debug_bounds("update-queue-nimble-newt").is_some());
+    assert!(h.cx.debug_bounds("nav-update-count-2").is_none());
+    let stop = h.cx.debug_bounds("queue-stop").unwrap();
+    h.cx.simulate_click(stop.center(), gpui::Modifiers::default());
+    h.cx.run_until_parked();
+    assert_eq!(h.sent(), [Command::StopUpdates]);
+
+    queue.active = false;
+    queue.items[0].status = QueueItemStatus::Updated;
+    queue.items[1].status = QueueItemStatus::Stopped;
+    h.push(Event::UpdateQueue(queue));
+    assert!(h.sent().is_empty(), "the queue never requests a restart");
+    h.draw();
+    let retry = h.cx.debug_bounds("queue-retry").unwrap();
+    h.cx.simulate_click(retry.center(), gpui::Modifiers::default());
+    h.cx.run_until_parked();
+    assert_eq!(h.sent(), [Command::RetryUpdates]);
+}
+
+#[gpui::test]
 fn primary_button_sends_install(cx: &mut TestAppContext) {
     let mut h = Harness::new(cx, Locale::En);
     h.push(Event::State(state()));
@@ -216,7 +1103,10 @@ fn the_button_of_an_update_installs_and_the_button_of_an_installed_app_opens(
     assert_eq!(
         h.sent(),
         [
-            Command::Install(id("patient-partridge")),
+            Command::Update(hedgerow_backend::AppUpdate {
+                id: id("patient-partridge"),
+                version: ver("0.4.0")
+            }),
             Command::Open(id("vigilant-vole"))
         ]
     );
@@ -279,9 +1169,21 @@ fn running_app_shows_close_sheet(cx: &mut TestAppContext) {
         Some(Sheet::CloseApp { retry, .. }) => retry.clone(),
         _ => None,
     });
-    assert_eq!(retry, Some(Command::Install(id("patient-partridge"))));
+    assert_eq!(
+        retry,
+        Some(Command::Update(hedgerow_backend::AppUpdate {
+            id: id("patient-partridge"),
+            version: ver("0.4.0")
+        }))
+    );
     h.root(|v, cx| v.on_retry_after_close(retry.clone(), cx));
-    assert_eq!(h.sent(), [Command::Install(id("patient-partridge"))]);
+    assert_eq!(
+        h.sent(),
+        [Command::Update(hedgerow_backend::AppUpdate {
+            id: id("patient-partridge"),
+            version: ver("0.4.0")
+        })]
+    );
     h.model.read_with(h.cx, |m, _| assert!(m.sheet.is_none()));
 }
 
@@ -326,10 +1228,10 @@ fn escape_closes_the_menu_first(cx: &mut TestAppContext) {
     let mut h = Harness::new(cx, Locale::En);
     h.push(Event::State(state()));
     h.root(|v, cx| {
-        v.menu = Some(super::root::OpenMenu {
-            id: id("patient-partridge"),
-            at: gpui::point(gpui::px(300.0), gpui::px(300.0)),
-        });
+        v.menu = Some(super::root::OpenMenu::new(
+            id("patient-partridge"),
+            gpui::point(gpui::px(300.0), gpui::px(300.0)),
+        ));
         cx.notify();
     });
     h.draw();
@@ -454,10 +1356,10 @@ fn the_menu_of_a_card_opens_and_is_drawn(cx: &mut TestAppContext) {
     let mut h = Harness::new(cx, Locale::En);
     h.push(Event::State(state()));
     h.root(|v, cx| {
-        v.menu = Some(super::root::OpenMenu {
-            id: id("patient-partridge"),
-            at: gpui::point(gpui::px(500.0), gpui::px(400.0)),
-        });
+        v.menu = Some(super::root::OpenMenu::new(
+            id("patient-partridge"),
+            gpui::point(gpui::px(500.0), gpui::px(400.0)),
+        ));
         cx.notify();
     });
     h.draw();
@@ -705,10 +1607,10 @@ fn removing_the_app_closes_its_detail_menu_and_frees_search(cx: &mut TestAppCont
     let trigger = h.root(|v, _| v.detail_menu_focus.clone());
     h.cx.update(|window, cx| window.focus(&trigger, cx));
     h.root(|v, cx| {
-        v.menu = Some(super::root::OpenMenu {
-            id: app.clone(),
-            at: gpui::point(gpui::px(500.), gpui::px(400.)),
-        });
+        v.menu = Some(super::root::OpenMenu::new(
+            app.clone(),
+            gpui::point(gpui::px(500.), gpui::px(400.)),
+        ));
         cx.notify();
     });
     h.draw();
@@ -749,10 +1651,10 @@ fn search_shortcut_respects_menus_and_sheets(cx: &mut TestAppContext) {
             if sheet {
                 v.on_uninstall_requested(&id("patient-partridge"), cx);
             } else {
-                v.menu = Some(super::root::OpenMenu {
-                    id: id("patient-partridge"),
-                    at: gpui::point(gpui::px(500.), gpui::px(400.)),
-                });
+                v.menu = Some(super::root::OpenMenu::new(
+                    id("patient-partridge"),
+                    gpui::point(gpui::px(500.), gpui::px(400.)),
+                ));
             }
         });
         h.draw();
@@ -847,10 +1749,10 @@ fn a_menu_takes_the_keyboard_on_its_first_entry(cx: &mut TestAppContext) {
     let mut h = Harness::new(cx, Locale::En);
     h.push(Event::State(state()));
     h.root(|v, cx| {
-        v.menu = Some(super::root::OpenMenu {
-            id: id("patient-partridge"),
-            at: gpui::point(gpui::px(500.0), gpui::px(400.0)),
-        });
+        v.menu = Some(super::root::OpenMenu::new(
+            id("patient-partridge"),
+            gpui::point(gpui::px(500.0), gpui::px(400.0)),
+        ));
         cx.notify();
     });
     h.draw();
@@ -1001,10 +1903,10 @@ fn escape_closes_a_sheet_before_the_menu_that_is_hidden_under_it(cx: &mut TestAp
     let mut h = Harness::new(cx, Locale::En);
     h.push(Event::State(state()));
     h.root(|v, cx| {
-        v.menu = Some(super::root::OpenMenu {
-            id: id("patient-partridge"),
-            at: gpui::point(gpui::px(500.0), gpui::px(400.0)),
-        });
+        v.menu = Some(super::root::OpenMenu::new(
+            id("patient-partridge"),
+            gpui::point(gpui::px(500.0), gpui::px(400.0)),
+        ));
         cx.notify();
     });
     h.push(Event::Failed {
@@ -1400,6 +2302,55 @@ fn the_release_notes_open_in_a_sheet_and_the_button_there_updates(cx: &mut TestA
     h.model.read_with(h.cx, |m, _| assert!(m.sheet.is_none()));
     assert_eq!(h.sent(), [Command::InstallSelfUpdate]);
     h.draw();
+}
+
+#[gpui::test]
+fn notes_wait_for_the_app_queue_without_closing_or_taking_button_focus(cx: &mut TestAppContext) {
+    for locale in [Locale::En, Locale::Nb] {
+        let mut h = Harness::new(cx, locale);
+        h.push(Event::State(state()));
+        h.push(offered("1.2.0", "Release notes"));
+        h.push(Event::UpdateQueue(hedgerow_backend::UpdateQueue {
+            active: true,
+            ..Default::default()
+        }));
+        h.root(|v, cx| v.on_show_self_notes(cx));
+        h.draw();
+        h.cx.run_until_parked();
+
+        let view = h.root(|v, cx| v.self_update_view(cx)).unwrap();
+        assert!(!view.button.unwrap().enabled);
+        assert_eq!(
+            view.hint.as_deref(),
+            Some(hedgerow_ui_model::t(locale, "queue.wait"))
+        );
+        assert_eq!(h.root(|v, _| v.overlay.as_ref().unwrap().handles.len()), 2);
+        let button = h.cx.debug_bounds("sheet-self-install").unwrap();
+        h.cx.simulate_click(button.center(), gpui::Modifiers::default());
+        h.cx.simulate_keystrokes("tab");
+        assert_eq!(focused_overlay_button(&mut h), Some(1));
+        h.cx.simulate_keystrokes("enter");
+        h.cx.update(|window, cx| {
+            let keystroke = gpui::Keystroke::parse("enter").unwrap();
+            window.dispatch_event(
+                gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
+                cx,
+            );
+        });
+        h.cx.run_until_parked();
+        assert!(h.sent().is_empty());
+        h.model.read_with(h.cx, |m, _| assert!(m.sheet.is_some()));
+
+        h.push(Event::UpdateQueue(hedgerow_backend::UpdateQueue::default()));
+        h.draw();
+        h.cx.run_until_parked();
+        assert_eq!(h.root(|v, _| v.overlay.as_ref().unwrap().handles.len()), 3);
+        let button = h.cx.debug_bounds("sheet-self-install").unwrap();
+        h.cx.simulate_click(button.center(), gpui::Modifiers::default());
+        h.cx.run_until_parked();
+        assert_eq!(h.sent(), [Command::InstallSelfUpdate]);
+        h.model.read_with(h.cx, |m, _| assert!(m.sheet.is_none()));
+    }
 }
 
 #[gpui::test]

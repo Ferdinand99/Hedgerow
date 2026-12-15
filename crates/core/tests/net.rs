@@ -405,7 +405,7 @@ async fn signature_download_is_capped_at_four_kib() {
     ));
     assert!(matches!(
         net.get_signature(&server.url("/binary.sig")).await,
-        Err(NetError::Io(_))
+        Err(NetError::InvalidSignatureText)
     ));
 }
 

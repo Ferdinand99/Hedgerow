@@ -37,6 +37,12 @@ pub enum Reply {
     CutChunked { sent: Vec<u8> },
     /// Sends the headers and then says nothing until the client has gone.
     Stall,
+    /// Waits on a test-controlled signal before sending a successful response.
+    Held {
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        bytes: Vec<u8>,
+    },
     /// Chunked body that sends one byte every 20 ms, 500 times.
     Drip,
 }
@@ -284,6 +290,18 @@ async fn write_reply<S: AsyncWriteExt + Unpin>(
                 .await?;
             stream.flush().await?;
             tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+        Reply::Held {
+            started,
+            release,
+            bytes,
+        } => {
+            started.notify_one();
+            release.notified().await;
+            stream
+                .write_all(head(200, &format!("Content-Length: {}\r\n", bytes.len())).as_bytes())
+                .await?;
+            stream.write_all(&bytes).await?;
         }
         Reply::Drip => {
             stream

@@ -7,7 +7,7 @@
 #[path = "../../../core/tests/support/tls_server.rs"]
 pub mod tls_server;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -177,13 +177,15 @@ pub fn sign_catalog(bytes: &[u8], key: &TestKey) -> String {
 
 /// The signature of an app file, with the trusted comment the release tooling writes.
 pub fn sign_app_file(bytes: &[u8], key: &TestKey, file: &str, version: &str) -> String {
-    sign(
+    sign_app_comment(
         bytes,
-        &key.secret,
-        PASSWORD,
+        key,
         &format!("timestamp:1\tfile:{file}\tversion:{version}"),
     )
-    .expect("signing works")
+}
+
+pub fn sign_app_comment(bytes: &[u8], key: &TestKey, comment: &str) -> String {
+    sign(bytes, &key.secret, PASSWORD, comment).expect("signing works")
 }
 
 // ---- the server ------------------------------------------------------------------------------
@@ -253,11 +255,21 @@ pub const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x
 
 // ---- the platform ----------------------------------------------------------------------------
 
+type DetectHook = dyn Fn(
+        &hedgerow_catalog::AppEntry,
+        Option<Installation>,
+    ) -> Result<Option<Installation>, PlatformError>
+    + Send
+    + Sync;
+type InstallHook = dyn Fn(&AppId, &Version) -> Result<(), PlatformError> + Send + Sync;
+
 #[derive(Default)]
 pub struct FakeInner {
     pub installed: Mutex<Vec<Version>>,
     pub installed_names: Mutex<Vec<String>>,
     pub current: Mutex<Option<Installation>>,
+    other_apps: Mutex<HashMap<AppId, Installation>>,
+    running_apps: Mutex<HashSet<PathBuf>>,
     pub running: AtomicBool,
     pub uninstalls: AtomicUsize,
     pub opens: AtomicUsize,
@@ -269,6 +281,10 @@ pub struct FakeInner {
     pub name_taken: AtomicBool,
     /// Called every time the platform is asked whether the app runs.
     pub running_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    pub detect_hook: Mutex<Option<Arc<DetectHook>>>,
+    pub mutation_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    pub installed_version_override: Mutex<Option<Version>>,
+    pub install_hook: Mutex<Option<Arc<InstallHook>>>,
 }
 
 /// A platform that records what it is asked to do. It only ever installs a `VerifiedArtifact`,
@@ -297,6 +313,25 @@ impl Fake {
         self.0.current.lock().unwrap().clone()
     }
 
+    pub fn set_app_installation(&self, id: &AppId, inst: Option<Installation>) {
+        if id.as_str() == "nimble-newt" {
+            self.set_installation(inst);
+        } else if let Some(inst) = inst {
+            self.0.other_apps.lock().unwrap().insert(id.clone(), inst);
+        } else {
+            self.0.other_apps.lock().unwrap().remove(id);
+        }
+    }
+
+    pub fn set_running_at(&self, location: PathBuf, running: bool) {
+        let mut apps = self.0.running_apps.lock().unwrap();
+        if running {
+            apps.insert(location);
+        } else {
+            apps.remove(&location);
+        }
+    }
+
     pub fn uninstalls(&self) -> usize {
         self.0.uninstalls.load(Ordering::SeqCst)
     }
@@ -307,6 +342,13 @@ impl Fake {
 
     pub fn sweeps(&self) -> Vec<Vec<(String, String)>> {
         self.0.sweeps.lock().unwrap().clone()
+    }
+
+    fn during_mutation(&self) {
+        let hook = self.0.mutation_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 }
 
@@ -345,35 +387,49 @@ impl Platform for Fake {
         if self.0.fail_detect.load(Ordering::SeqCst) {
             return Err(PlatformError::Io("the registry could not be read".into()));
         }
-        // Only the first app is ever installed in these tests.
         if app.id.as_str() != "nimble-newt" {
-            return Ok(None);
+            return Ok(self.0.other_apps.lock().unwrap().get(&app.id).cloned());
         }
-        Ok(self.current())
+        let found = self.current();
+        let hook = self.0.detect_hook.lock().unwrap().clone();
+        match hook {
+            Some(hook) => hook(app, found),
+            None => Ok(found),
+        }
     }
 
-    fn is_running(&self, _inst: &Installation) -> bool {
+    fn is_running(&self, inst: &Installation) -> bool {
         let hook = self.0.running_hook.lock().unwrap().clone();
         if let Some(hook) = hook {
             hook();
         }
         self.0.running.load(Ordering::SeqCst)
+            || self.0.running_apps.lock().unwrap().contains(&inst.location)
     }
 
     fn install(
         &self,
-        _app: &hedgerow_catalog::AppEntry,
+        app: &hedgerow_catalog::AppEntry,
         mut artifact: VerifiedArtifact,
         _existing: Option<&Installation>,
     ) -> Result<Installation, PlatformError> {
         // What was verified is a real file that can be read, under the name that was signed.
         let mut head = [0u8; 4];
         std::io::Read::read_exact(artifact.reader()?, &mut head)?;
-        assert_eq!(artifact.kind(), ArtifactKind::NsisSetup);
+        let kind = match artifact.kind() {
+            ArtifactKind::NsisSetup => InstallKind::NsisUser,
+            ArtifactKind::AppTarGz => InstallKind::MacApp,
+            ArtifactKind::LauncherZip => panic!("the app received the launcher's update"),
+        };
         assert_eq!(
             artifact.path().file_name().and_then(|n| n.to_str()),
             Some(artifact.file_name())
         );
+        self.during_mutation();
+        let hook = self.0.install_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(&app.id, artifact.version())?;
+        }
         self.0
             .installed
             .lock()
@@ -394,23 +450,28 @@ impl Platform for Fake {
             return Err(PlatformError::InstallerFailed(1));
         }
         let inst = Installation {
-            kind: InstallKind::NsisUser,
+            kind,
             managed: Managed::ByLauncher,
             version: Some(artifact.version().clone()),
-            location: PathBuf::from("/apps/nimble-newt"),
+            location: PathBuf::from(format!("/apps/{}", app.id)),
         };
-        self.set_installation(Some(inst.clone()));
+        let mut observed = inst.clone();
+        if let Some(version) = self.0.installed_version_override.lock().unwrap().clone() {
+            observed.version = Some(version);
+        }
+        self.set_app_installation(&app.id, Some(observed));
         Ok(inst)
     }
 
     fn uninstall(
         &self,
-        _app: &hedgerow_catalog::AppEntry,
+        app: &hedgerow_catalog::AppEntry,
         _inst: &Installation,
     ) -> Result<(), PlatformError> {
+        self.during_mutation();
         self.0.uninstalls.fetch_add(1, Ordering::SeqCst);
         if !self.0.keep_after_uninstall.load(Ordering::SeqCst) {
-            self.set_installation(None);
+            self.set_app_installation(&app.id, None);
         }
         Ok(())
     }
@@ -443,6 +504,7 @@ pub struct Options {
     /// The version in `latest.json` of the apps.
     pub latest: &'static str,
     pub installed: Option<Installation>,
+    pub partridge: Option<Installation>,
     pub min_launcher: &'static str,
     pub launcher: &'static str,
     /// Put into the data folder before the backend starts.
@@ -453,6 +515,9 @@ pub struct Options {
     pub fail_detect: bool,
     /// The clock when the backend starts.
     pub clock: &'static str,
+    pub mutation_timeout: Option<Duration>,
+    pub before_install_admission: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub self_update: Option<SelfUpdateDeps>,
 }
 
 impl Default for Options {
@@ -460,6 +525,7 @@ impl Default for Options {
         Options {
             latest: "1.2.3",
             installed: None,
+            partridge: None,
             min_launcher: "0.1.0",
             launcher: "1.0.0",
             before_start: None,
@@ -467,6 +533,9 @@ impl Default for Options {
             catalog_seq: 1000,
             fail_detect: false,
             clock: "2026-12-14T00:00:00Z",
+            mutation_timeout: None,
+            before_install_admission: None,
+            self_update: None,
         }
     }
 }
@@ -493,10 +562,18 @@ pub struct World {
 
 impl World {
     pub async fn start(options: Options) -> World {
+        Self::start_with_routes(options, |_| {}).await
+    }
+
+    pub async fn start_with_routes(
+        options: Options,
+        prepare_routes: impl FnOnce(&Routes),
+    ) -> World {
         let routes = Routes::default();
         let server = server(&routes).await;
         let port = server.port;
         publish(&routes, port, &options);
+        prepare_routes(&routes);
 
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
@@ -510,6 +587,7 @@ impl World {
         };
         let fake = Fake::default();
         fake.set_installation(options.installed);
+        fake.set_app_installation(&id("patient-partridge"), options.partridge);
         fake.0
             .fail_detect
             .store(options.fail_detect, Ordering::SeqCst);
@@ -527,8 +605,10 @@ impl World {
             launcher_version: ver(options.launcher),
             target: options.target,
             instance_lock,
-            self_update: SelfUpdateDeps::disabled(),
+            self_update: options.self_update.unwrap_or_else(SelfUpdateDeps::disabled),
             url_map: Some(url_map(port)),
+            mutation_timeout: options.mutation_timeout,
+            before_install_admission: options.before_install_admission,
         };
         let handle = spawn_backend(deps);
         World {

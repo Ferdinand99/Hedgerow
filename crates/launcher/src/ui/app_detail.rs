@@ -6,7 +6,7 @@ use gpui::{
     SharedString, Window,
 };
 use hedgerow_catalog::AppId;
-use hedgerow_ui_model::{detail_model_for, t, tf, Activity, PrimaryAction};
+use hedgerow_ui_model::{detail_model_for, t, tf, Activity};
 
 use super::app_card::{more_button, status_line};
 use super::components::{app_icon, button, icon, picture_top_left, progress_bar, ButtonKind};
@@ -44,7 +44,12 @@ impl RootView {
                     .as_ref()
                     .map(|s| s.news.as_slice())
                     .unwrap_or(&[]);
-                let detail = detail_model_for(card, target, locale, dark, activity, news);
+                let mut detail = detail_model_for(card, target, locale, dark, activity, news);
+                if model.progress.contains_key(id) || model.install_release(id).is_some() {
+                    detail.show_active_install(model.install_release(id), news, locale);
+                }
+                model.restrict_app_card(&mut detail.card);
+                detail.can_uninstall &= !model.open_or_uninstall_blocked(id);
                 let icon_picture = model.picture(&card.entry.icon_url).cloned();
                 let shots: Vec<(Picture, String)> = detail
                     .screenshots
@@ -115,11 +120,8 @@ impl RootView {
             )
             .px(px(28.0));
             if p.enabled {
-                let action = p.action;
-                b = b.on_click(cx.listener(move |this, _, _, cx| match action {
-                    PrimaryAction::Install | PrimaryAction::Update | PrimaryAction::Open => {
-                        this.on_primary(&target, cx)
-                    }
+                b = b.on_click(cx.listener(move |this, _, _, cx| {
+                    this.on_rendered_primary(&target, &p, false, cx);
                 }));
             }
             b

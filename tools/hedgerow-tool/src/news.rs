@@ -19,7 +19,8 @@
 use std::collections::HashSet;
 
 use hedgerow_catalog::{
-    check_news_item, is_hidden_format, Illustration, Localized, NewsItem, MAX_NEWS_ITEMS,
+    check_news_item, is_hidden_format, release_news_id, Illustration, Localized, NewsItem,
+    MAX_NEWS_ITEMS,
 };
 use jiff::Timestamp;
 use semver::Version;
@@ -181,7 +182,7 @@ fn make_item(
     published_at: Timestamp,
 ) -> NewsItem {
     NewsItem {
-        id: item_id(source.id.as_str(), version),
+        id: release_news_id(source.id.as_str(), version),
         app_name: source.app_name.clone(),
         app_id: source.app_id.clone(),
         title,
@@ -323,14 +324,6 @@ fn newest_release<'a>(
         })
         .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
         .map(|(when, version, release)| (version, when, release))
-}
-
-/// `<source id>-<version with dashes>`, at most 40 characters: the source part is cut if needed.
-fn item_id(source: &str, version: &Version) -> String {
-    let tail = format!("{}-{}-{}", version.major, version.minor, version.patch);
-    let room = 40usize.saturating_sub(tail.len() + 1);
-    let head: String = source.chars().take(room).collect();
-    format!("{}-{tail}", head.trim_end_matches('-'))
 }
 
 /// The text of the first feature in the notes that a user of the app would care about, cleaned for

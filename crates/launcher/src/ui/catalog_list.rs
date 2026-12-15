@@ -4,10 +4,11 @@ use gpui::{
     div, prelude::*, px, AnyElement, Context, ElementId, FontWeight, IntoElement, Role,
     SharedString, Window,
 };
-use hedgerow_backend::AppCard;
+use hedgerow_backend::{AppCard, Command};
 use hedgerow_catalog::AppId;
 use hedgerow_ui_model::{
-    card_model_for, filter_apps, format, library, t, updates, Activity, CardModel,
+    active_update_row, card_model_for, filter_apps, format, library, t, tf, update_row, CardModel,
+    UpdatesStatus,
 };
 
 use super::app_card::{screenshot_alt, AppCardView};
@@ -37,12 +38,8 @@ impl RootView {
         ids.iter()
             .filter_map(|id| {
                 let source = model.card(id)?;
-                let activity = if model.uninstalling.contains(id) {
-                    Some(Activity::Uninstalling)
-                } else {
-                    model.progress.get(id).map(Activity::Op)
-                };
-                let card = card_model_for(source, target, self.locale, activity);
+                let mut card = card_model_for(source, target, self.locale, model.activity(id));
+                model.restrict_app_card(&mut card);
                 let wanted = if dark {
                     hedgerow_catalog::Theme::Dark
                 } else {
@@ -124,6 +121,7 @@ impl RootView {
             icon: d.icon,
             width,
             list,
+            update: None,
         });
         if list || columns == 1 {
             div()
@@ -502,23 +500,205 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let locale = self.locale;
-        let ids: Vec<AppId> = {
+        let root = cx.entity().downgrade();
+        let width = self.card_width(window, 1);
+        let (
+            offers,
+            active,
+            managed_elsewhere,
+            summary,
+            status,
+            last_success,
+            approved,
+            can_start,
+            queue_busy,
+        ) = {
             let model = self.model.read(cx);
-            model
-                .state
-                .as_ref()
-                .map(|s| updates(s).into_iter().map(|c| c.entry.id.clone()).collect())
-                .unwrap_or_default()
+            let updates = model.app_updates();
+            let state = model.state.as_ref();
+            let target = state.and_then(|s| s.target);
+            let news = state.map_or(&[][..], |s| s.news.as_slice());
+            let is_active = |source: &AppCard| model.update_in_progress(&source.entry.id);
+            let row = |source: &AppCard, update, active| {
+                let mut card =
+                    card_model_for(source, target, locale, model.activity(&source.entry.id));
+                model.restrict_app_card(&mut card);
+                if active {
+                    card.primary = None;
+                }
+                AppCardView {
+                    root: root.clone(),
+                    theme: self.theme,
+                    locale,
+                    card,
+                    icon: model.picture(&source.entry.icon_url).cloned(),
+                    shot: None,
+                    width,
+                    list: true,
+                    update,
+                }
+            };
+            let busy = model.busy_for_updates();
+            (
+                updates
+                    .apps
+                    .iter()
+                    .copied()
+                    .filter(|source| !is_active(source))
+                    .map(|source| row(source, update_row(source, target, news, locale), false))
+                    .collect::<Vec<_>>(),
+                state
+                    .into_iter()
+                    .flat_map(|state| &state.apps)
+                    .filter(|source| is_active(source))
+                    .map(|source| {
+                        let id = &source.entry.id;
+                        let update = active_update_row(id, model.install_release(id), news, locale);
+                        row(source, Some(update), true)
+                    })
+                    .collect::<Vec<_>>(),
+                updates
+                    .managed_elsewhere
+                    .iter()
+                    .copied()
+                    .filter(|source| !is_active(source))
+                    .map(|source| row(source, None, false))
+                    .collect::<Vec<_>>(),
+                updates.summary(&busy, target),
+                updates.status,
+                updates.last_success_text(locale),
+                updates.approved_updates(&busy),
+                model.can_start_update_queue(),
+                model.app_commands_blocked(),
+            )
         };
-        let body = if ids.is_empty() {
-            self.empty_message(t(locale, "updates.none"))
-                .into_any_element()
-        } else {
-            self.card_collection(&ids, window, cx)
+        let can_check = status != UpdatesStatus::Checking;
+        let check = button(
+            "updates-check",
+            t(locale, "updates.check_now"),
+            ButtonKind::Plain,
+            can_check,
+            36.0,
+            &self.theme,
+        )
+        .debug_selector(|| "updates-check".into())
+        .when(can_check, |b| {
+            b.on_click(cx.listener(|this, _, _, cx| {
+                if this.model.read(cx).app_updates().status != UpdatesStatus::Checking {
+                    this.on_retry(cx);
+                }
+            }))
+        });
+        let has_rows = !offers.is_empty() || !active.is_empty();
+        let queue = self.render_update_queue(cx);
+        let show_status = match status {
+            UpdatesStatus::Available => false,
+            UpdatesStatus::NoInstalledApps
+            | UpdatesStatus::NoneManaged
+            | UpdatesStatus::UpToDate => !has_rows && !queue_busy,
+            _ => true,
         };
         self.page_frame("updates")
-            .child(self.page_header(t(locale, "updates.title"), None, false, cx))
-            .child(body)
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(self.page_header(t(locale, "updates.title"), None, false, cx))
+                    .child(check),
+            )
+            .when_some(last_success, |page, text| {
+                page.child(div().text_color(self.theme.text_secondary).child(text))
+            })
+            .when(summary.count != 0 && !queue_busy, |page| {
+                page.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .debug_selector(|| "updates-summary".into())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(summary.text(locale))
+                        .when(approved.len() > 1, |summary| {
+                            let label = tf(
+                                locale,
+                                "queue.update_all",
+                                &[("count", &approved.len().to_string())],
+                            );
+                            summary.child(
+                                button(
+                                    "queue-start",
+                                    label,
+                                    ButtonKind::Primary,
+                                    can_start,
+                                    36.0,
+                                    &self.theme,
+                                )
+                                .debug_selector(|| "queue-start".into())
+                                .when(can_start, |b| {
+                                    b.on_click(cx.listener(move |view, _, _, cx| {
+                                        view.send(Command::StartUpdates(approved.clone()), cx);
+                                    }))
+                                }),
+                            )
+                        }),
+                )
+            })
+            .when(show_status, |page| {
+                let text = status.text(locale);
+                page.child(
+                    div()
+                        .debug_selector(|| "updates-status".into())
+                        .child(if has_rows {
+                            div()
+                                .text_color(self.theme.text_secondary)
+                                .when(status == UpdatesStatus::Incomplete, |message| {
+                                    message
+                                        .debug_selector(|| "updates-incomplete".into())
+                                        .text_color(self.theme.updates_warning_text())
+                                })
+                                .child(text)
+                                .into_any_element()
+                        } else {
+                            self.empty_message(text).into_any_element()
+                        }),
+                )
+            })
+            .children(queue)
+            .when(has_rows, |page| {
+                page.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .children(active.into_iter().chain(offers)),
+                )
+            })
+            .when(!managed_elsewhere.is_empty(), |page| {
+                page.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .id("updates-managed-elsewhere")
+                                .debug_selector(|| "updates-managed-elsewhere".into())
+                                .role(Role::Heading)
+                                .aria_level(2)
+                                .text_size(px(18.0))
+                                .font_weight(FontWeight::BOLD)
+                                .child(t(locale, "updates.managed_elsewhere")),
+                        )
+                        .children(managed_elsewhere),
+                )
+            })
             .into_any_element()
     }
 }

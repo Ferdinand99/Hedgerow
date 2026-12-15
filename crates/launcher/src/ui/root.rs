@@ -11,9 +11,12 @@ use gpui::{
     div, point, prelude::*, px, Context, Entity, FocusHandle, FontWeight, Pixels, Point,
     ScrollHandle, Subscription, Window,
 };
-use hedgerow_backend::{BackendHandle, Command, OpError};
+use hedgerow_backend::{AppUpdate, BackendHandle, Command, OpError};
 use hedgerow_catalog::AppId;
-use hedgerow_ui_model::{banner_model, card_model, library, startup_banner, Locale, PrimaryAction};
+use hedgerow_ui_model::{
+    banner_model, card_model, library, startup_banner, ButtonModel, Locale, MenuAction,
+    PrimaryAction,
+};
 
 use crate::actions::{
     About, CheckForUpdates, CloseOverlay, FocusNext, FocusPrev, FocusSearch, Quit, RefreshCatalog,
@@ -47,6 +50,18 @@ pub enum ViewMode {
 pub struct OpenMenu {
     pub id: AppId,
     pub at: Point<Pixels>,
+    /// The action that had focus before a sheet covered this menu.
+    pub(crate) suspended_action: Option<MenuAction>,
+}
+
+impl OpenMenu {
+    pub fn new(id: AppId, at: Point<Pixels>) -> Self {
+        Self {
+            id,
+            at,
+            suspended_action: None,
+        }
+    }
 }
 
 /// How the news banner stands.
@@ -72,8 +87,8 @@ pub struct Overlay {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OverlayKind {
-    Menu(AppId),
-    Sheet,
+    Menu(AppId, Vec<MenuAction>),
+    Sheet(usize),
 }
 
 /// Starts the backend again after it could not be started (see [`RootView::set_restart`]).
@@ -142,7 +157,7 @@ impl RootView {
                     this.menu = None;
                     // The detail button is gone. Let overlay closing focus the window instead.
                     if let Some(overlay) = &mut this.overlay {
-                        if matches!(overlay.kind, OverlayKind::Menu(_)) {
+                        if matches!(overlay.kind, OverlayKind::Menu(..)) {
                             overlay.restore = None;
                         }
                     }
@@ -232,29 +247,78 @@ impl RootView {
     /// Sends a command to the backend, and tells the model so that the window shows what it
     /// will cause (an install that has begun) at once.
     pub fn send(&mut self, command: Command, cx: &mut Context<Self>) {
+        let model = self.model.read(cx);
+        match &command {
+            Command::StartUpdates(_) | Command::RetryUpdates if !model.can_start_update_queue() => {
+                return
+            }
+            Command::Install(_) | Command::Update(_) if model.install_blocked() => return,
+            Command::Uninstall(id) | Command::Open(id) if model.open_or_uninstall_blocked(id) => {
+                return
+            }
+            Command::InstallSelfUpdate | Command::Relaunch if model.app_commands_blocked() => {
+                return
+            }
+            _ => {}
+        }
         self.model.update(cx, |model, cx| model.sent(&command, cx));
         // The channel has no limit; it only fails when the backend is gone.
         let _ = self.commands.try_send(command);
     }
 
-    /// The main button of an app: install, update or open.
+    fn current_primary(&self, id: &AppId, cx: &gpui::App) -> Option<ButtonModel> {
+        let model = self.model.read(cx);
+        let card = model.card(id)?;
+        let target = model.state.as_ref().and_then(|s| s.target);
+        card_model(card, target, self.locale, model.progress.get(id))
+            .primary
+            .filter(|button| button.enabled)
+    }
+
+    #[cfg(test)]
     pub fn on_primary(&mut self, id: &AppId, cx: &mut Context<Self>) {
-        let action = {
+        if let Some(button) = self.current_primary(id, cx) {
+            self.on_rendered_primary(id, &button, false, cx);
+        }
+    }
+
+    /// An update approves the version on the rendered button, even if a refresh races the click.
+    pub(crate) fn on_rendered_primary(
+        &mut self,
+        id: &AppId,
+        button: &ButtonModel,
+        from_updates: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.current_primary(id, cx).is_some_and(|current| {
+            current.action == button.action && current.approved_update == button.approved_update
+        }) {
+            return;
+        }
+        if from_updates {
             let model = self.model.read(cx);
-            let Some(card) = model.card(id) else { return };
-            let target = model.state.as_ref().and_then(|s| s.target);
-            let activity = model.progress.get(id);
-            card_model(card, target, self.locale, activity)
-                .primary
-                .filter(|p| p.enabled)
-                .map(|p| p.action)
-        };
-        match action {
-            Some(PrimaryAction::Install | PrimaryAction::Update) => {
-                self.send(Command::Install(id.clone()), cx)
+            if !model
+                .app_updates()
+                .actionable_apps(&model.busy_for_updates())
+                .any(|app| &app.entry.id == id)
+            {
+                return;
             }
-            Some(PrimaryAction::Open) => self.send(Command::Open(id.clone()), cx),
-            None => {}
+        }
+        match button.action {
+            PrimaryAction::Install => self.send(Command::Install(id.clone()), cx),
+            PrimaryAction::Update => {
+                if let Some(version) = button.approved_update.clone() {
+                    self.send(
+                        Command::Update(AppUpdate {
+                            id: id.clone(),
+                            version,
+                        }),
+                        cx,
+                    );
+                }
+            }
+            PrimaryAction::Open => self.send(Command::Open(id.clone()), cx),
         }
     }
 
@@ -284,6 +348,9 @@ impl RootView {
 
     /// Asks before an app is removed.
     pub fn on_uninstall_requested(&mut self, id: &AppId, cx: &mut Context<Self>) {
+        if self.model.read(cx).open_or_uninstall_blocked(id) {
+            return;
+        }
         self.menu = None;
         let name = self
             .model

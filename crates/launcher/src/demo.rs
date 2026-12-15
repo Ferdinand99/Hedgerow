@@ -2,6 +2,9 @@
 //! without a network, a catalog or installed apps. `HEDGEROW_DEMO=<scenario>` picks one:
 //!
 //! - `catalog`: a library with an app that has an update, news from the family, other apps
+//! - `overview`: the Updates page with two offers, download sizes, and an externally managed app
+//! - `queue`: two offers to queue, with the second app needing a retry the first time
+//! - `queue-partial`: one app updated and one waiting for a retry, ready to photograph
 //! - `installing`: an update downloading at 62 %, with the bar at the bottom
 //! - `carousel`: eight news slides
 //! - `empty`: nothing installed and no news (the welcome banner)
@@ -21,14 +24,17 @@
 //! refuses to be built in release with this feature.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hedgerow_backend::{
-    AppCard, BackendHandle, CatalogInfo, CatalogSource, Command, Event, LauncherState, OpError,
-    OpErrorKind, OpEvent, SelfUpdateState, HEDGEROW_ILLUSTRATION_URL,
+    AppCard, AppUpdate, BackendHandle, CatalogInfo, CatalogSource, Command, Event,
+    InstallSelection, LauncherState, OpError, OpErrorKind, OpEvent, QueueItem, QueueItemStatus,
+    SelfUpdateState, UpdateQueue, HEDGEROW_ILLUSTRATION_URL,
 };
-use hedgerow_catalog::{AppEntry, Freshness, NewsItem};
-use hedgerow_core::{app_view, InstallKind, Installation, Managed, Offer, Target};
+use hedgerow_catalog::{AppEntry, AppId, Freshness, NewsItem};
+use hedgerow_core::{app_view, AppStatus, InstallKind, Installation, Managed, Offer, Target};
+use hedgerow_ui_model::cards::catalog_download_bytes;
+use jiff::Timestamp;
 use semver::Version;
 use serde_json::json;
 use url::Url;
@@ -57,11 +63,16 @@ pub fn requested() -> Option<DemoRequest> {
     } else {
         scenario
     };
+    let page = std::env::var("HEDGEROW_DEMO_PAGE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            matches!(scenario.as_str(), "overview" | "queue" | "queue-partial")
+                .then(|| "updates".to_string())
+        });
     Some(DemoRequest {
         scenario,
-        page: std::env::var("HEDGEROW_DEMO_PAGE")
-            .ok()
-            .filter(|s| !s.is_empty()),
+        page,
         list_view: std::env::var("HEDGEROW_DEMO_VIEW").as_deref() == Ok("list"),
     })
 }
@@ -369,7 +380,33 @@ fn app_cards(target: Option<Target>, fresh: Freshness, scenario: &str) -> Vec<Ap
                 version: Some(version(v)),
                 location: PathBuf::from("C:/Apps"),
             });
-            let offer = Some(Ok(Offer::Available(version(demo.latest))));
+            if matches!(scenario, "overview" | "queue") {
+                let sizes = match demo.id {
+                    "nimble-newt" => {
+                        entry.latest_version = version("0.5.1");
+                        Some((9, 12))
+                    }
+                    "patient-partridge" => Some((15, 18)),
+                    _ => None,
+                };
+                if let Some((windows_mib, mac_mib)) = sizes {
+                    if let Some(windows) = &mut entry.platforms.windows_x86_64 {
+                        windows.download_bytes = Some(windows_mib * 1024 * 1024);
+                    }
+                    if let Some(mac) = &mut entry.platforms.darwin_universal {
+                        mac.download_bytes = Some(mac_mib * 1024 * 1024);
+                    }
+                }
+            }
+            if scenario == "installing" && demo.id == "patient-partridge" {
+                if let Some(windows) = &mut entry.platforms.windows_x86_64 {
+                    windows.download_bytes = Some(29 * 1024 * 1024);
+                }
+                if let Some(mac) = &mut entry.platforms.darwin_universal {
+                    mac.download_bytes = Some(29 * 1024 * 1024);
+                }
+            }
+            let offer = Some(Ok(Offer::Available(entry.latest_version.clone())));
             let view = app_view(
                 &entry,
                 target,
@@ -402,7 +439,7 @@ type NewsRow = (
 fn news(scenario: &str) -> Vec<NewsItem> {
     let items: &[NewsRow] = &[
         (
-            "pp-annotations",
+            "patient-partridge-0-4-0",
             "Patient Partridge",
             Some("patient-partridge"),
             "Annotations in Patient Partridge",
@@ -479,7 +516,7 @@ fn news(scenario: &str) -> Vec<NewsItem> {
         "carousel" => items.len(),
         _ => 3,
     };
-    items
+    let mut published: Vec<NewsItem> = items
         .iter()
         .take(count)
         .enumerate()
@@ -503,10 +540,25 @@ fn news(scenario: &str) -> Vec<NewsItem> {
                 serde_json::from_value(item).expect("a demo news item")
             },
         )
-        .collect()
+        .collect();
+    if matches!(scenario, "overview" | "queue") {
+        published.insert(0, serde_json::from_value(json!({
+            "id": "nimble-newt-0-5-1",
+            "app_name": "Nimble Newt",
+            "app_id": "nimble-newt",
+            "title": {"en": "Faster search", "nb": "Raskere søk"},
+            "text": {"en": "Results appear sooner when you search in large files.", "nb": "Treffene vises raskere når du søker i store filer."},
+            "published_at": "2026-12-13T10:00:00Z"
+        })).expect("a demo news item"));
+    }
+    published
 }
 
-fn state(scenario: &str) -> LauncherState {
+pub(crate) fn clock() -> Timestamp {
+    "2026-12-14T14:05:00Z".parse().expect("a demo time")
+}
+
+fn state(scenario: &str, checked_at: Timestamp) -> LauncherState {
     let target = target();
     let (freshness, source, last_error) = match scenario {
         "expired" => (
@@ -529,6 +581,19 @@ fn state(scenario: &str) -> LauncherState {
         card.icon = None;
     }
     LauncherState {
+        update_check: hedgerow_backend::UpdateCheck {
+            status: last_error.map_or(
+                hedgerow_backend::UpdateCheckStatus::Complete,
+                hedgerow_backend::UpdateCheckStatus::Failed,
+            ),
+            checked: apps
+                .iter()
+                .filter(|app| app.view.actions.update || app.view.actions.uninstall)
+                .map(|app| app.entry.id.clone())
+                .collect(),
+            last_success: (freshness == Freshness::Fresh && last_error.is_none())
+                .then_some(checked_at),
+        },
         catalog: Some(CatalogInfo {
             seq: 42,
             generated_at: "2026-12-13T04:17:00Z".parse().expect("a time"),
@@ -583,18 +648,36 @@ pub fn start(scenario: &str) -> BackendHandle {
         .name("hedgerow-demo".into())
         .spawn(move || {
             let dir = std::env::temp_dir().join(format!("hedgerow-demo-{}", std::process::id()));
-            let _ = event_tx.try_send(Event::State(state(&scenario)));
+            let initial_check = "2026-12-14T13:55:00Z".parse().expect("a demo time");
+            let fixture = if scenario == "queue-partial" {
+                "queue"
+            } else {
+                &scenario
+            };
+            let mut current = state(fixture, initial_check);
+            let mut queue = if scenario == "queue-partial" {
+                DemoQueue::partial(&mut current)
+            } else {
+                DemoQueue::default()
+            };
+            let _ = event_tx.try_send(Event::State(current.clone()));
+            if !queue.state.items.is_empty() {
+                queue.publish(&event_tx);
+            }
             send_pictures(&dir, &event_tx, APPS);
             let pp = hedgerow_catalog::AppId::new("patient-partridge").expect("an id");
             let nn = hedgerow_catalog::AppId::new("nimble-newt").expect("an id");
+            let mut launcher_state = SelfUpdateState::Idle;
+            let self_events = |launcher_state: &mut SelfUpdateState, state: SelfUpdateState| {
+                *launcher_state = state.clone();
+                let _ = event_tx.try_send(Event::SelfUpdate(state));
+            };
             match scenario.as_str() {
                 "installing" => {
+                    let selected = announce_demo_release(&current, &pp, &event_tx);
                     let _ = event_tx.try_send(Event::Progress {
                         id: pp.clone(),
-                        ev: OpEvent::Downloading {
-                            received: 18 * 1024 * 1024,
-                            total: Some(29 * 1024 * 1024),
-                        },
+                        ev: demo_download(selected.as_ref(), 62),
                     });
                 }
                 "running" => {
@@ -611,47 +694,96 @@ pub fn start(scenario: &str) -> BackendHandle {
                 }
                 other if other.starts_with("update") => {
                     for event in self_update_events(other) {
-                        let _ = event_tx.try_send(Event::SelfUpdate(event));
+                        self_events(&mut launcher_state, event);
                     }
                 }
                 _ => {}
             }
-            // The commands of the window: an install walks through its steps, nothing else
-            // changes the demo.
-            while let Ok(command) = command_rx.recv_blocking() {
+            // Keep accepting commands while a queued app is working, especially Stop.
+            loop {
+                let command = if queue.state.active {
+                    queue.advance(&mut current, &event_tx);
+                    match command_rx.try_recv() {
+                        Ok(command) => command,
+                        Err(async_channel::TryRecvError::Empty) => {
+                            std::thread::sleep(Duration::from_millis(20));
+                            continue;
+                        }
+                        Err(async_channel::TryRecvError::Closed) => break,
+                    }
+                } else {
+                    let Ok(command) = command_rx.recv_blocking() else {
+                        break;
+                    };
+                    command
+                };
+                if queue.state.active
+                    && matches!(command, Command::InstallSelfUpdate | Command::Relaunch)
+                {
+                    let state = launcher_state.clone();
+                    let _ = event_tx.try_send(Event::SelfUpdateRejected {
+                        kind: OpErrorKind::Busy,
+                        state,
+                    });
+                    continue;
+                }
+                if queue.command(&command, &event_tx) {
+                    continue;
+                }
                 match &command {
+                    Command::Refresh => {
+                        let mut checking = current.clone();
+                        checking.update_check.status =
+                            hedgerow_backend::UpdateCheckStatus::Checking;
+                        let _ = event_tx.try_send(Event::State(checking));
+                        std::thread::sleep(Duration::from_millis(350));
+                        if current.update_check.last_success.is_some() {
+                            current.update_check.last_success = Some(clock());
+                        }
+                        let _ = event_tx.try_send(Event::State(current.clone()));
+                    }
                     Command::CheckSelfUpdate { .. } => {
-                        let _ = event_tx.try_send(Event::SelfUpdate(SelfUpdateState::Checking));
+                        self_events(&mut launcher_state, SelfUpdateState::Checking);
                         std::thread::sleep(Duration::from_millis(1200));
-                        let _ = event_tx.try_send(Event::SelfUpdate(SelfUpdateState::UpToDate));
+                        self_events(&mut launcher_state, SelfUpdateState::UpToDate);
                     }
                     Command::InstallSelfUpdate => {
                         for step in 1..=10u64 {
-                            let _ = event_tx.try_send(Event::SelfUpdate(
+                            self_events(
+                                &mut launcher_state,
                                 SelfUpdateState::Downloading {
                                     received: step * 3 * 1024 * 1024,
                                     total: Some(30 * 1024 * 1024),
                                 },
-                            ));
+                            );
                             std::thread::sleep(Duration::from_millis(300));
                         }
-                        let _ = event_tx.try_send(Event::SelfUpdate(SelfUpdateState::Installing));
+                        self_events(&mut launcher_state, SelfUpdateState::Installing);
                         std::thread::sleep(Duration::from_millis(800));
-                        let _ = event_tx.try_send(Event::SelfUpdate(SelfUpdateState::Ready));
+                        self_events(&mut launcher_state, SelfUpdateState::Ready);
                     }
                     Command::Relaunch => {
-                        let _ = event_tx.try_send(Event::SelfUpdate(SelfUpdateState::Relaunching));
+                        self_events(&mut launcher_state, SelfUpdateState::Relaunching);
                     }
                     _ => {}
                 }
-                if let Command::Install(id) = command {
+                if let Command::Update(update) = &command {
+                    let offered = current.apps.iter().any(|card| {
+                        card.entry.id == update.id
+                            && matches!(&card.view.status, AppStatus::UpdateAvailable { latest, .. }
+                                if latest == &update.version)
+                    });
+                    if !offered {
+                        let _ = event_tx.try_send(Event::AppOfferChanged(update.id.clone()));
+                        continue;
+                    }
+                }
+                if let Command::Install(id) | Command::Update(AppUpdate { id, .. }) = command {
+                    let selected = announce_demo_release(&current, &id, &event_tx);
                     for step in 1..=10u64 {
                         let _ = event_tx.try_send(Event::Progress {
                             id: id.clone(),
-                            ev: OpEvent::Downloading {
-                                received: step * 3 * 1024 * 1024,
-                                total: Some(30 * 1024 * 1024),
-                            },
+                            ev: demo_download(selected.as_ref(), step * 10),
                         });
                         std::thread::sleep(Duration::from_millis(400));
                     }
@@ -665,10 +797,453 @@ pub fn start(scenario: &str) -> BackendHandle {
                         ev: OpEvent::Installing,
                     });
                     std::thread::sleep(Duration::from_millis(800));
+                    if matches!(fixture, "overview" | "queue") {
+                        complete_overview_update(&mut current, &id);
+                        let _ = event_tx.try_send(Event::State(current.clone()));
+                        if let Some(release) = selected {
+                            if queue.state.resolve_individual_update(&id, &release.version) {
+                                queue.publish(&event_tx);
+                            }
+                        }
+                    }
                     let _ = event_tx.try_send(Event::Done { id });
                 }
             }
         })
         .expect("the thread of the demo");
     BackendHandle { commands, events }
+}
+
+#[derive(Default)]
+struct DemoQueue {
+    state: UpdateQueue,
+    finishes: Option<Instant>,
+    partridge_failed: bool,
+}
+
+impl DemoQueue {
+    fn partial(current: &mut LauncherState) -> Self {
+        let items = hedgerow_ui_model::updates_status(Some(current), false, false, clock())
+            .approved_updates(&Default::default())
+            .into_iter()
+            .map(|update| {
+                let status = if update.id.as_str() == "patient-partridge" {
+                    QueueItemStatus::Failed(OpErrorKind::AppRunning)
+                } else {
+                    complete_overview_update(current, &update.id);
+                    QueueItemStatus::Updated
+                };
+                QueueItem { update, status }
+            })
+            .collect();
+        Self {
+            state: UpdateQueue {
+                items,
+                ..UpdateQueue::default()
+            },
+            partridge_failed: true,
+            ..Self::default()
+        }
+    }
+
+    fn publish(&self, tx: &async_channel::Sender<Event>) {
+        let _ = tx.try_send(Event::UpdateQueue(self.state.clone()));
+    }
+
+    fn command(&mut self, command: &Command, tx: &async_channel::Sender<Event>) -> bool {
+        use QueueItemStatus as Status;
+        match command {
+            Command::StartUpdates(_) | Command::RetryUpdates if self.state.active => {
+                let _ = tx.try_send(Event::UpdateQueueRejected(OpErrorKind::Busy));
+                return true;
+            }
+            Command::StartUpdates(updates) => {
+                self.state.items = updates
+                    .iter()
+                    .cloned()
+                    .map(|update: AppUpdate| QueueItem {
+                        update,
+                        status: Status::Waiting,
+                    })
+                    .collect();
+            }
+            Command::RetryUpdates => {
+                for row in &mut self.state.items {
+                    if row.status.can_retry() {
+                        row.status = Status::Waiting;
+                    }
+                }
+            }
+            Command::StopUpdates => {
+                if self.state.active {
+                    self.state.stopping = true;
+                    for row in &mut self.state.items {
+                        if row.status == Status::Waiting {
+                            row.status = Status::Stopped;
+                        }
+                    }
+                    self.publish(tx);
+                }
+                return true;
+            }
+            Command::Install(id)
+            | Command::Update(AppUpdate { id, .. })
+            | Command::Uninstall(id)
+            | Command::Open(id)
+                if self.state.active =>
+            {
+                let _ = tx.try_send(Event::Failed {
+                    id: Some(id.clone()),
+                    err: OpError::new(OpErrorKind::Busy, "the demo queue is running"),
+                });
+                return true;
+            }
+            _ => return false,
+        }
+        self.state.active = self
+            .state
+            .items
+            .iter()
+            .any(|row| row.status == Status::Waiting);
+        self.state.stopping = false;
+        self.publish(tx);
+        true
+    }
+
+    fn advance(&mut self, state: &mut LauncherState, tx: &async_channel::Sender<Event>) {
+        use QueueItemStatus as Status;
+        let now = Instant::now();
+        if let Some(end) = self.finishes {
+            if now < end {
+                return;
+            }
+            self.finishes = None;
+            if let Some(row) = self
+                .state
+                .items
+                .iter_mut()
+                .find(|row| row.status == Status::Running)
+            {
+                if row.update.id.as_str() == "patient-partridge" && !self.partridge_failed {
+                    self.partridge_failed = true;
+                    row.status = Status::Failed(OpErrorKind::AppRunning);
+                } else {
+                    complete_overview_update(state, &row.update.id);
+                    let _ = tx.try_send(Event::State(state.clone()));
+                    row.status = Status::Updated;
+                }
+            }
+            self.publish(tx);
+        }
+        if let Some(row) = self
+            .state
+            .items
+            .iter_mut()
+            .find(|row| row.status == Status::Waiting)
+        {
+            row.status = Status::Running;
+            let id = row.update.id.clone();
+            self.finishes = Some(now + Duration::from_millis(900));
+            self.publish(tx);
+            let selected = announce_demo_release(state, &id, tx);
+            let _ = tx.try_send(Event::Progress {
+                id,
+                ev: demo_download(selected.as_ref(), 50),
+            });
+        } else {
+            self.state.active = false;
+            self.state.stopping = false;
+            self.publish(tx);
+        }
+    }
+}
+
+fn announce_demo_release(
+    state: &LauncherState,
+    id: &AppId,
+    tx: &async_channel::Sender<Event>,
+) -> Option<InstallSelection> {
+    let card = state.apps.iter().find(|card| &card.entry.id == id)?;
+    let (installed, version) = match &card.view.status {
+        AppStatus::UpdateAvailable { installed, latest } => {
+            (Some(installed.clone()), latest.clone())
+        }
+        _ => (None, card.view.latest.clone()?),
+    };
+    let download_bytes = catalog_download_bytes(&card.entry, &version, state.target);
+    let release = InstallSelection {
+        installed,
+        version,
+        download_bytes,
+    };
+    let _ = tx.try_send(Event::InstallSelected {
+        id: id.clone(),
+        release: release.clone(),
+    });
+    Some(release)
+}
+
+fn demo_download(release: Option<&InstallSelection>, percent: u64) -> OpEvent {
+    let total = release.and_then(|r| r.download_bytes);
+    let sample = total.unwrap_or(30 * 1024 * 1024);
+    OpEvent::Downloading {
+        received: sample.saturating_mul(percent) / 100,
+        total,
+    }
+}
+
+fn complete_overview_update(state: &mut LauncherState, id: &hedgerow_catalog::AppId) {
+    let Some(card) = state.apps.iter_mut().find(|card| &card.entry.id == id) else {
+        return;
+    };
+    if let hedgerow_core::AppStatus::UpdateAvailable { latest, .. } = &card.view.status {
+        card.view.status = hedgerow_core::AppStatus::Installed {
+            version: Some(latest.clone()),
+            managed: Managed::ByLauncher,
+        };
+        card.view.actions.update = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hedgerow_backend::UpdateCheckStatus;
+    use std::time::Instant;
+
+    fn next_event(events: &async_channel::Receiver<Event>) -> Event {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(Instant::now() < deadline, "the demo did not send state");
+            match events.try_recv() {
+                Ok(event) => return event,
+                Err(async_channel::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => panic!("the demo stopped: {err}"),
+            }
+        }
+    }
+
+    fn next_state(events: &async_channel::Receiver<Event>) -> LauncherState {
+        loop {
+            if let Event::State(state) = next_event(events) {
+                return state;
+            }
+        }
+    }
+
+    #[test]
+    fn overview_demo_downloads_use_each_selected_apps_fixture_size() {
+        let handle = start("overview");
+        let current = next_state(&handle.events);
+        let sizes = if current.target == Some(Target::MacUniversal) {
+            [12, 18]
+        } else {
+            [9, 15]
+        };
+        for (id, mib) in ["nimble-newt", "patient-partridge"].into_iter().zip(sizes) {
+            let id = AppId::new(id).unwrap();
+            let expected = mib * 1024 * 1024;
+            handle
+                .commands
+                .try_send(Command::Install(id.clone()))
+                .unwrap();
+            let mut selection_seen = false;
+            let mut download_seen = false;
+            loop {
+                match next_event(&handle.events) {
+                    Event::InstallSelected { id: app, release } if app == id => {
+                        assert_eq!(release.download_bytes, Some(expected));
+                        selection_seen = true;
+                    }
+                    Event::Progress {
+                        id: app,
+                        ev: OpEvent::Downloading { received, total },
+                    } if app == id => {
+                        assert!(selection_seen);
+                        assert_eq!(total, Some(expected));
+                        if !download_seen {
+                            assert_eq!(received, expected / 10);
+                        }
+                        download_seen = true;
+                    }
+                    Event::Done { id: app } if app == id => break,
+                    _ => {}
+                }
+            }
+            assert!(download_seen);
+        }
+    }
+
+    #[test]
+    fn checking_demo_apps_replies_with_a_completed_check_at_the_demo_time() {
+        let handle = start("catalog");
+        let initial = next_state(&handle.events);
+        assert_eq!(initial.update_check.status, UpdateCheckStatus::Complete);
+        assert!(initial.update_check.last_success.unwrap() < clock());
+        handle.commands.try_send(Command::Refresh).unwrap();
+
+        let checking = next_state(&handle.events);
+        assert_eq!(checking.update_check.status, UpdateCheckStatus::Checking);
+        assert_eq!(
+            checking.update_check.last_success,
+            initial.update_check.last_success
+        );
+        let complete = next_state(&handle.events);
+        assert_eq!(complete.update_check.status, UpdateCheckStatus::Complete);
+        assert_eq!(complete.update_check.last_success, Some(clock()));
+        assert!(complete.catalog.unwrap().expires_at > clock());
+    }
+
+    #[test]
+    fn overview_demo_has_two_offers_and_updates_them_individually() {
+        use hedgerow_ui_model::{update_row, updates_status, Locale};
+        let mut demo = state("overview", clock());
+        let overview = updates_status(Some(&demo), false, false, clock());
+        assert_eq!(overview.apps.len(), 2);
+        assert_eq!(overview.managed_elsewhere.len(), 1);
+        assert!(overview
+            .summary(&Default::default(), demo.target)
+            .total_bytes
+            .is_some());
+        assert!(overview.apps.iter().all(|card| {
+            update_row(card, demo.target, &demo.news, Locale::En)
+                .is_some_and(|row| row.whats_new.is_some())
+        }));
+        let updated = overview.apps[0].entry.id.clone();
+        complete_overview_update(&mut demo, &updated);
+        let remaining = updates_status(Some(&demo), false, false, clock());
+        assert_eq!(remaining.apps.len(), 1);
+        assert_ne!(remaining.apps[0].entry.id, updated);
+    }
+
+    #[test]
+    fn partial_queue_demo_starts_with_a_completed_result_and_can_retry() {
+        let handle = start("queue-partial");
+        let current = next_state(&handle.events);
+        let Event::UpdateQueue(queue) = next_event(&handle.events) else {
+            panic!("the partial result follows the initial app state");
+        };
+        assert!(!queue.active);
+        assert_eq!(queue.items.len(), 2);
+        assert_eq!(queue.items[0].update.id.as_str(), "nimble-newt");
+        assert_eq!(queue.items[0].status, QueueItemStatus::Updated);
+        assert_eq!(queue.items[1].update.id.as_str(), "patient-partridge");
+        assert_eq!(
+            queue.items[1].status,
+            QueueItemStatus::Failed(OpErrorKind::AppRunning)
+        );
+        let offers = hedgerow_ui_model::updates_status(Some(&current), false, false, clock())
+            .approved_updates(&Default::default());
+        assert_eq!(offers, vec![queue.items[1].update.clone()]);
+
+        handle.commands.try_send(Command::RetryUpdates).unwrap();
+        loop {
+            match next_event(&handle.events) {
+                Event::UpdateQueue(queue) if !queue.active => {
+                    assert!(queue
+                        .items
+                        .iter()
+                        .all(|row| row.status == QueueItemStatus::Updated));
+                    break;
+                }
+                Event::InstallSelected { id, .. } => assert_eq!(id.as_str(), "patient-partridge"),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn an_individual_update_clears_the_failed_result_in_the_partial_queue_demo() {
+        use hedgerow_ui_model::{queue_view, t, Locale};
+        let handle = start("queue-partial");
+        let _ = next_state(&handle.events);
+        let Event::UpdateQueue(partial) = next_event(&handle.events) else {
+            panic!("the demo starts with a finished queue");
+        };
+        let failed = partial.items[1].update.clone();
+        let before = queue_view(&partial, ToString::to_string, None, Locale::En);
+        assert!(before.can_retry);
+        assert!(before.rows[1].failed);
+        assert_eq!(before.rows[1].status, t(Locale::En, "queue.close_app"));
+
+        let stale = AppUpdate {
+            version: version("9.9.9"),
+            ..failed.clone()
+        };
+        handle.commands.try_send(Command::Update(stale)).unwrap();
+        loop {
+            match next_event(&handle.events) {
+                Event::AppOfferChanged(id) if id == failed.id => break,
+                Event::InstallSelected { .. } => {
+                    panic!("the demo must respect the approved version")
+                }
+                _ => {}
+            }
+        }
+
+        handle
+            .commands
+            .try_send(Command::Update(failed.clone()))
+            .unwrap();
+        let mut reconciled = false;
+        loop {
+            match next_event(&handle.events) {
+                Event::InstallSelected { id, release } => {
+                    assert_eq!(id, failed.id);
+                    assert_eq!(release.version, failed.version);
+                }
+                Event::UpdateQueue(queue) => {
+                    assert_eq!(queue.items[0], partial.items[0]);
+                    assert_eq!(queue.items[1].update, failed);
+                    let after = queue_view(&queue, ToString::to_string, None, Locale::En);
+                    assert!(!after.can_retry);
+                    assert!(!after.rows[1].failed);
+                    assert_ne!(after.rows[1].status, before.rows[1].status);
+                    reconciled = true;
+                }
+                Event::Done { id } if id == failed.id => break,
+                _ => {}
+            }
+        }
+        assert!(reconciled);
+    }
+
+    #[test]
+    fn queue_demo_retries_only_the_app_that_was_open() {
+        use hedgerow_ui_model::updates_status;
+        let mut current = state("queue", clock());
+        let approved = updates_status(Some(&current), false, false, clock())
+            .approved_updates(&Default::default());
+        assert_eq!(approved.len(), 2);
+        let (events, _receiver) = async_channel::unbounded();
+        let mut demo = DemoQueue::default();
+        assert!(demo.command(&Command::StartUpdates(approved), &events));
+        demo.advance(&mut current, &events);
+        demo.finishes = Some(Instant::now());
+        demo.advance(&mut current, &events);
+        demo.finishes = Some(Instant::now());
+        demo.advance(&mut current, &events);
+        assert!(!demo.state.active);
+        assert_eq!(demo.state.items[0].status, QueueItemStatus::Updated);
+        assert_eq!(
+            demo.state.items[1].status,
+            QueueItemStatus::Failed(OpErrorKind::AppRunning),
+        );
+
+        assert!(demo.command(&Command::RetryUpdates, &events));
+        demo.advance(&mut current, &events);
+        assert_eq!(demo.state.running().unwrap().as_str(), "patient-partridge");
+        demo.finishes = Some(Instant::now());
+        demo.advance(&mut current, &events);
+        assert!(demo
+            .state
+            .items
+            .iter()
+            .all(|row| row.status == QueueItemStatus::Updated));
+        assert!(updates_status(Some(&current), false, false, clock())
+            .apps
+            .is_empty());
+    }
 }

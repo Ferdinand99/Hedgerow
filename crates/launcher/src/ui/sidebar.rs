@@ -5,8 +5,7 @@ use gpui::{
     Window,
 };
 use hedgerow_catalog::AppId;
-use hedgerow_core::AppStatus;
-use hedgerow_ui_model::{sidebar_status, t, updates, SidebarStatus};
+use hedgerow_ui_model::{sidebar_status, t, SidebarStatus, UpdatesStatus};
 
 use super::components::{app_icon, dot, icon};
 use super::root::{Page, RootView};
@@ -24,19 +23,23 @@ impl RootView {
         let locale = self.locale;
 
         // Read what the menu shows, then let go of the model before the listeners are made.
-        let (update_count, installed, status) = {
+        let (update_count, update_status, installed, status) = {
             let model = self.model.read(cx);
             let state = model.state.as_ref();
-            let update_count = state.map_or(0, |s| updates(s).len());
+            let updates = model.app_updates();
+            let busy = model.busy_apps();
+            let busy_for_updates = model.busy_for_updates();
+            let actionable: Vec<_> = updates.actionable_apps(&busy_for_updates).collect();
+            let update_count = actionable.len();
             let installed: Vec<(AppId, String, bool, Option<crate::model::Picture>)> = state
                 .map(|s| {
-                    hedgerow_ui_model::library(s, &model.busy_apps())
+                    hedgerow_ui_model::library(s, &busy)
                         .into_iter()
                         .map(|c| {
                             (
                                 c.entry.id.clone(),
                                 c.entry.name.clone(),
-                                matches!(c.view.status, AppStatus::UpdateAvailable { .. }),
+                                actionable.iter().any(|app| app.entry.id == c.entry.id),
                                 model.picture(&c.entry.icon_url).cloned(),
                             )
                         })
@@ -46,7 +49,7 @@ impl RootView {
             let info = state.and_then(|s| s.catalog.as_ref());
             let loading = (state.is_none() || model.refreshing) && model.startup_error.is_none();
             let status = sidebar_status(info, loading, locale);
-            (update_count, installed, status)
+            (update_count, updates.status, installed, status)
         };
 
         // On a Mac the traffic lights sit in the top left corner of the menu.
@@ -125,7 +128,18 @@ impl RootView {
                     Some(update_count).filter(|n| *n > 0),
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.go(Page::Updates, cx))),
-            );
+            )
+            .when(update_status != UpdatesStatus::Available, |nav| {
+                let status = update_status.text(locale);
+                nav.child(
+                    div()
+                        .mx(px(10.0))
+                        .text_size(px(11.0))
+                        .text_color(th.sidebar_updates_status_text())
+                        .debug_selector(|| "nav-updates-status".into())
+                        .child(status),
+                )
+            });
 
         if !installed.is_empty() {
             nav = nav.child(
@@ -165,6 +179,7 @@ impl RootView {
                     row.child(
                         div()
                             .id("nav-update-dot")
+                            .debug_selector(move || format!("nav-update-dot-{id}"))
                             .role(Role::Image)
                             .aria_label(t(locale, "nav.update_ready"))
                             .child(dot(th.brand, 7.0)),
@@ -267,8 +282,9 @@ impl RootView {
             .child(icon(icon_path, 17.0, icon_color))
             .child(div().flex_1().child(label))
             .when_some(badge, |row, count| {
-                row.child(
+                row.aria_label(format!("{label} ({count})")).child(
                     div()
+                        .debug_selector(move || format!("nav-update-count-{count}"))
                         .min_w(px(20.0))
                         .h(px(20.0))
                         .px(px(6.0))

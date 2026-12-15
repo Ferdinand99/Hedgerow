@@ -16,6 +16,7 @@ pub mod picture;
 pub mod search;
 pub mod self_update;
 pub mod theme;
+pub mod update_queue;
 
 pub use banner::{
     banner_model, sidebar_status, startup_banner, BannerKind, BannerModel, SidebarStatus,
@@ -26,7 +27,10 @@ pub use cards::{
 };
 pub use errors::message_for;
 pub use i18n::{match_locale, t, tf, Locale, EN_JSON, NB_JSON};
-pub use library::{filter_apps, library, updates, DownloadBarModel};
+pub use library::{
+    active_update_row, filter_apps, library, update_row, updates, updates_status, DownloadBarModel,
+    UpdateRow, UpdateSummary, UpdatesModel, UpdatesStatus,
+};
 pub use news::{news_slides, welcome_slide, NewsAction, NewsSlide};
 pub use picture::{is_picture, picture_aspect};
 pub use self_update::{
@@ -34,3 +38,4 @@ pub use self_update::{
     SelfButton, SelfOffer, SelfProgress, SelfTone, SelfUpdateModel, SelfUpdateTracker,
 };
 pub use theme::{contrast, focus_ring, Metrics, Palette, Paper, Rgba, DARK, LIGHT, METRICS, PAPER};
+pub use update_queue::queue_view;

@@ -5,9 +5,7 @@ use gpui::{
     anchored, deferred, div, prelude::*, px, Anchor, AnyElement, Context, Div, FocusHandle,
     FontWeight, IntoElement, Role, Stateful, Window,
 };
-use hedgerow_ui_model::{
-    card_model_for, notes_title, notes_view, t, tf, Activity, CardModel, NoteLine,
-};
+use hedgerow_ui_model::{card_model_for, notes_title, notes_view, t, tf, CardModel, NoteLine};
 
 use super::app_card::menu_panel;
 use super::components::{button, ButtonKind};
@@ -25,16 +23,19 @@ impl RootView {
         let sheet_open = self.model.read(cx).sheet.is_some();
         // The release notes are a third stop of the keyboard (they scroll).
         let sheet_stops = match self.model.read(cx).sheet {
-            Some(Sheet::SelfUpdateNotes { .. }) => 3,
+            Some(Sheet::SelfUpdateNotes { .. }) if self.self_install_enabled(cx) => 3,
             _ => 2,
         };
         // Whatever is on top has the keyboard: a sheet before a menu.
         let want = if sheet_open {
-            Some((OverlayKind::Sheet, sheet_stops))
+            Some(OverlayKind::Sheet(sheet_stops))
         } else {
-            menu_card
-                .as_ref()
-                .map(|card| (OverlayKind::Menu(card.id.clone()), card.menu.len()))
+            menu_card.as_ref().map(|card| {
+                OverlayKind::Menu(
+                    card.id.clone(),
+                    card.menu.iter().map(|item| item.action).collect(),
+                )
+            })
         };
         self.sync_overlay(want, window, cx);
         let handles = self
@@ -44,7 +45,7 @@ impl RootView {
             .unwrap_or_default();
 
         let mut layers = Vec::new();
-        if let Some(menu) = menu_card.filter(|_| !sheet_open) {
+        if let Some(menu) = menu_card.filter(|_| !sheet_open && self.menu.is_some()) {
             layers.push(self.render_menu(&menu, &handles, cx));
         }
         if let Some(sheet) = self.render_sheet(&handles, cx) {
@@ -63,12 +64,8 @@ impl RootView {
         let model = self.model.read(cx);
         let source = model.card(&open.id)?;
         let target = model.state.as_ref().and_then(|s| s.target);
-        let activity = if model.uninstalling.contains(&open.id) {
-            Some(Activity::Uninstalling)
-        } else {
-            model.progress.get(&open.id).map(Activity::Op)
-        };
-        let mut card = card_model_for(source, target, self.locale, activity);
+        let mut card = card_model_for(source, target, self.locale, model.activity(&open.id));
+        model.restrict_app_card(&mut card);
         if matches!(&self.page, super::root::Page::App(id) if id == &open.id) {
             card.menu
                 .retain(|item| item.action != hedgerow_ui_model::MenuAction::Details);
@@ -80,20 +77,94 @@ impl RootView {
     /// it there while it is open, and gives it back to where it was when it closes.
     fn sync_overlay(
         &mut self,
-        want: Option<(OverlayKind, usize)>,
+        mut want: Option<OverlayKind>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match (self.overlay.as_ref(), want) {
-            (None, Some((kind, count))) => {
-                let restore = window.focused(cx);
-                self.open_overlay(kind, count, restore, window, cx);
+        if let (
+            Some(Overlay {
+                kind: OverlayKind::Menu(open_id, old_actions),
+                handles,
+                ..
+            }),
+            Some(OverlayKind::Menu(id, actions)),
+        ) = (self.overlay.as_mut(), want.as_ref())
+        {
+            if &*open_id == id && old_actions.as_slice() != actions.as_slice() {
+                // Keep each surviving action's handle, even if its position changed. If the
+                // focused action was removed, close the menu rather than focus a different action.
+                let lost_focus = old_actions
+                    .iter()
+                    .zip(handles.iter())
+                    .any(|(action, handle)| handle.is_focused(window) && !actions.contains(action));
+                if lost_focus {
+                    self.menu = None;
+                    want = None;
+                } else {
+                    *handles = actions
+                        .iter()
+                        .map(|action| {
+                            old_actions
+                                .iter()
+                                .position(|old| old == action)
+                                .map(|index| handles[index].clone())
+                                .unwrap_or_else(|| cx.focus_handle().tab_stop(true))
+                        })
+                        .collect();
+                    old_actions.clone_from(actions);
+                    return;
+                }
             }
-            (Some(open), Some((kind, count)))
-                if open.kind != kind || open.handles.len() != count =>
-            {
+        }
+        let mut focus_index = 0;
+        match (self.overlay.as_ref(), want.as_ref()) {
+            (
+                Some(Overlay {
+                    kind: OverlayKind::Menu(id, actions),
+                    handles,
+                    ..
+                }),
+                Some(OverlayKind::Sheet(_)),
+            ) => {
+                if let Some(menu) = self.menu.as_mut().filter(|menu| &menu.id == id) {
+                    menu.suspended_action = handles
+                        .iter()
+                        .zip(actions)
+                        .find_map(|(handle, action)| handle.is_focused(window).then_some(*action));
+                }
+            }
+            (
+                Some(Overlay {
+                    kind: OverlayKind::Sheet(_),
+                    ..
+                }),
+                Some(OverlayKind::Menu(id, actions)),
+            ) => {
+                let remembered = self
+                    .menu
+                    .as_mut()
+                    .filter(|menu| &menu.id == id)
+                    .and_then(|menu| menu.suspended_action.take());
+                if let Some(action) = remembered {
+                    if let Some(index) = actions.iter().position(|item| *item == action) {
+                        focus_index = index;
+                    } else {
+                        // Treat a disappeared action like a removal from a visible menu.
+                        self.menu = None;
+                        want = None;
+                    }
+                }
+            }
+            _ => {}
+        }
+        match (self.overlay.as_ref(), want) {
+            (None, Some(kind)) => {
+                let restore = window.focused(cx);
+                self.open_overlay(kind, focus_index, restore, window, cx);
+            }
+            (Some(open), Some(kind)) if open.kind != kind => {
                 let restore = open.restore.clone();
-                self.open_overlay(kind, count, restore, window, cx);
+                self.open_overlay(kind, focus_index, restore, window, cx);
             }
             (Some(_), None) => {
                 let Some(closed) = self.overlay.take() else {
@@ -121,16 +192,20 @@ impl RootView {
     fn open_overlay(
         &mut self,
         kind: OverlayKind,
-        count: usize,
+        focus_index: usize,
         restore: Option<FocusHandle>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let count = match &kind {
+            OverlayKind::Menu(_, actions) => actions.len(),
+            OverlayKind::Sheet(stops) => *stops,
+        };
         let handles: Vec<FocusHandle> = (0..count)
             .map(|_| cx.focus_handle().tab_stop(true))
             .collect();
-        if let Some(first) = handles.first().cloned() {
-            window.defer(cx, move |window, cx| window.focus(&first, cx));
+        if let Some(focus) = handles.get(focus_index).cloned() {
+            window.defer(cx, move |window, cx| window.focus(&focus, cx));
         }
         self.overlay = Some(Overlay {
             kind,
@@ -279,15 +354,22 @@ impl RootView {
                     &th,
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.close_sheet(cx)));
+                let update_enabled = self.self_install_enabled(cx);
                 let update = button(
                     "sheet-self-install",
                     t(locale, "selfupdate.install"),
                     ButtonKind::Primary,
-                    true,
+                    update_enabled,
                     40.0,
                     &th,
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.on_self_install(cx)));
+                .debug_selector(|| "sheet-self-install".into());
+                let update = if update_enabled {
+                    track(update, &other)
+                        .on_click(cx.listener(|this, _, _, cx| this.on_self_install(cx)))
+                } else {
+                    update
+                };
                 // Plain text, line by line: nothing in the notes is read as markup. A list item
                 // has a bullet of its own, so that a long one wraps under its first word.
                 let lines = notes_view(&notes, locale)
@@ -313,7 +395,7 @@ impl RootView {
                         NoteLine::Text(text) => div().w_full().child(text).into_any_element(),
                     });
                 let ring = th.brand;
-                let notes_stop = handles.get(2).cloned();
+                let notes_stop = handles.get(if update_enabled { 2 } else { 1 }).cloned();
                 body = Some(
                     div()
                         .id("sheet-notes")
@@ -340,10 +422,14 @@ impl RootView {
                 );
                 (
                     notes_title(&version, locale),
-                    String::new(),
+                    if self.model.read(cx).queue_busy() {
+                        t(locale, "queue.wait").into()
+                    } else {
+                        String::new()
+                    },
                     vec![
                         track(close, &safe).into_any_element(),
-                        track(update, &other).into_any_element(),
+                        update.into_any_element(),
                     ],
                 )
             }
@@ -369,6 +455,7 @@ impl RootView {
                     .child(
                         div()
                             .id("sheet")
+                            .debug_selector(|| "modal-sheet".into())
                             .role(Role::Dialog)
                             .aria_label(title.clone())
                             .w(px(440.0))

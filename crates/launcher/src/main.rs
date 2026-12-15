@@ -204,7 +204,14 @@ fn start(locale: Locale, backend: BackendHandle, startup_error: Option<OpError>,
     let options = window_options(locale, cx);
     let opening = cx.open_window(options, move |window, cx| {
         let model = cx.new(|_| {
-            let mut model = LauncherModel::new(locale);
+            let model = LauncherModel::new(locale);
+            #[cfg(feature = "demo")]
+            let model = if demo::requested().is_some() {
+                model.with_clock(demo::clock)
+            } else {
+                model
+            };
+            let mut model = model;
             model.startup_error = startup_error;
             model
         });

@@ -8,7 +8,7 @@ use gpui::{
 };
 use hedgerow_backend::AppCard;
 use hedgerow_catalog::AppId;
-use hedgerow_ui_model::{tf, CardModel, Chip, Locale};
+use hedgerow_ui_model::{t, tf, CardModel, Chip, Locale, UpdateRow};
 
 use super::components::{app_icon, button, dot, icon_button, picture_top_left, ButtonKind};
 use super::root::{OpenMenu, RootView};
@@ -85,6 +85,7 @@ pub struct AppCardView {
     /// The width the card gets, for cutting the screenshot to the box.
     pub width: f32,
     pub list: bool,
+    pub update: Option<UpdateRow>,
 }
 
 /// The text that names the screenshot of a card for a screen reader.
@@ -120,8 +121,9 @@ pub(super) fn more_button(
     th: &Theme,
 ) -> gpui::Stateful<gpui::Div> {
     let id = &card.id;
+    let selector = format!("more-{id}");
     icon_button(
-        ElementId::Name(SharedString::from(format!("more-{id}"))),
+        ElementId::Name(SharedString::from(selector.clone())),
         tf(locale, "menu.more", &[("app", &card.title)]),
         "icons/more.svg",
         16.0,
@@ -129,15 +131,13 @@ pub(super) fn more_button(
         11.0,
         th,
     )
+    .debug_selector(move || selector.clone())
     .on_click(with_root(root, id, |root, id, event, cx| {
         let same = root.menu.as_ref().is_some_and(|m| &m.id == id);
         root.menu = if same {
             None
         } else {
-            Some(OpenMenu {
-                id: id.clone(),
-                at: event.position(),
-            })
+            Some(OpenMenu::new(id.clone(), event.position()))
         };
         cx.notify();
     }))
@@ -149,13 +149,22 @@ impl RenderOnce for AppCardView {
         let card = &self.card;
         let id = card.id.clone();
         let locale = self.locale;
+        let is_update_row = self.update.is_some();
 
         let primary = card.primary.clone().map(|p| {
             let element_id = ElementId::Name(SharedString::from(format!("primary-{id}")));
             let kind = ButtonKind::Primary;
-            let mut b = button(element_id, p.label.clone(), kind, p.enabled, 40.0, &th);
+            let action_id = id.clone();
+            let mut b = button(element_id, p.label.clone(), kind, p.enabled, 40.0, &th)
+                .debug_selector(move || format!("primary-{action_id}"))
+                .when(
+                    is_update_row && p.action == hedgerow_ui_model::PrimaryAction::Update,
+                    |b| b.aria_label(tf(locale, "updates.action", &[("app", &card.title)])),
+                );
             if p.enabled {
-                let on = with_root(&self.root, &id, |root, id, _, cx| root.on_primary(id, cx));
+                let on = with_root(&self.root, &id, move |root, id, _, cx| {
+                    root.on_rendered_primary(id, &p, is_update_row, cx);
+                });
                 b = b.on_click(on);
             }
             b
@@ -194,11 +203,49 @@ impl RenderOnce for AppCardView {
                         .font_weight(FontWeight::BOLD)
                         .child(card.title.clone()),
                 )
-                .child(status_line(card, &th))
+                .child(self.update.as_ref().map_or_else(
+                    || status_line(card, &th),
+                    |update| {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .text_size(px(13.0))
+                            .text_color(th.text_secondary)
+                            .when_some(update.versions.as_ref(), |row, versions| {
+                                let label = versions.label.clone();
+                                row.child(
+                                    div()
+                                        .id("update-versions")
+                                        .debug_selector(move || format!("update-versions-{label}"))
+                                        .role(Role::Group)
+                                        .aria_label(versions.description.clone())
+                                        .child(versions.label.clone()),
+                                )
+                            })
+                            .when_some(update.download_size.as_ref(), |row, size| {
+                                let label = size.clone();
+                                row.child(
+                                    div()
+                                        .debug_selector(move || format!("update-size-{label}"))
+                                        .child(tf(locale, "updates.download", &[("size", size)])),
+                                )
+                            })
+                            .when_some(card.progress.as_ref(), |row, progress| {
+                                row.child(
+                                    div()
+                                        .text_color(th.link)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(progress.label.clone()),
+                                )
+                            })
+                    },
+                ))
         };
 
         let frame = div()
             .id(ElementId::Name(SharedString::from(format!("card-{id}"))))
+            .debug_selector(move || format!("card-{id}"))
             .role(Role::Group)
             .aria_label(card.title.clone())
             .min_w_0()
@@ -224,6 +271,40 @@ impl RenderOnce for AppCardView {
                         .child(heading(17.0))
                         .children(primary)
                         .child(more),
+                )
+                .when_some(
+                    self.update.as_ref().and_then(|row| row.whats_new.as_ref()),
+                    |frame, news| {
+                        let app = card.id.clone();
+                        frame.child(
+                            div()
+                                .debug_selector(move || format!("update-news-{app}"))
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .border_t_1()
+                                .border_color(th.line)
+                                .px(px(14.0))
+                                .py(px(10.0))
+                                .text_size(px(13.0))
+                                .child(
+                                    div()
+                                        .id("update-whats-new")
+                                        .role(Role::Heading)
+                                        .aria_level(2)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(t(locale, "detail.whats_new")),
+                                )
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(news.title.clone()),
+                                )
+                                .child(
+                                    div().text_color(th.text_secondary).child(news.text.clone()),
+                                ),
+                        )
+                    },
                 )
                 .into_any_element();
         }
@@ -308,12 +389,11 @@ pub fn menu_panel(
         } else {
             th.text
         };
+        let selector = format!("menu-{}-{action:?}", card.id);
         panel = panel.child(
             div()
-                .id(ElementId::Name(SharedString::from(format!(
-                    "menu-{}-{:?}",
-                    card.id, item.action
-                ))))
+                .id(ElementId::Name(SharedString::from(selector.clone())))
+                .debug_selector(move || selector.clone())
                 .role(Role::MenuItem)
                 .aria_label(item.label.clone())
                 .when_some(handles.get(index), |row, handle| row.track_focus(handle))
