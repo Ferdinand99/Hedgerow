@@ -1073,6 +1073,8 @@ impl Ctx {
             Command::StartInstalls(apps) => ctx.start_updates(Some((true, apps))),
             Command::RetryUpdates => ctx.start_updates(None),
             Command::StopUpdates => ctx.stop_updates(),
+            Command::Repair(app) => Self::run_op(ctx, app.id, Op::Repair(app.version)),
+            Command::Reveal(id) => Self::run_op(ctx, id, Op::Reveal),
             Command::Uninstall(id) => Self::run_op(ctx, id, Op::Uninstall),
             Command::Open(id) => Self::run_op(ctx, id, Op::Open),
             Command::OpenHomepage(id) => Self::run_op(ctx, id, Op::OpenHomepage),
@@ -1100,13 +1102,14 @@ impl Ctx {
     /// Runs an operation in a task of its own, so that one that panics still ends with a
     /// `Failed` and not with a window that waits for ever.
     fn run_op(ctx: Arc<Ctx>, id: AppId, op: Op) {
-        let report_done = matches!(op, Op::Install(_) | Op::Uninstall);
+        let report_done = matches!(op, Op::Install(_) | Op::Repair(_) | Op::Uninstall);
         let opening_link = matches!(op, Op::OpenHomepage);
         let opening_app = matches!(op, Op::Open);
+        let revealing_app = matches!(op, Op::Reveal);
         let kind = match op {
-            Op::Install(_) => Some(ReservationKind::Install),
+            Op::Install(_) | Op::Repair(_) => Some(ReservationKind::Install),
             Op::Uninstall => Some(ReservationKind::Uninstall),
-            Op::Open => Some(ReservationKind::Open),
+            Op::Open | Op::Reveal => Some(ReservationKind::Open),
             Op::OpenHomepage => None,
         };
         let reservation = match kind {
@@ -1115,7 +1118,7 @@ impl Ctx {
                 Ok(reservation) => Some(reservation),
                 Err(rejection) => {
                     let err = rejection.error;
-                    ctx.send(if opening_app || rejection.occupied {
+                    ctx.send(if opening_app || revealing_app || rejection.occupied {
                         Event::AppActionRejected { id, err }
                     } else {
                         Event::Failed { id: Some(id), err }
@@ -1133,7 +1136,7 @@ impl Ctx {
                             // Keep the app reserved through the queue update so a retry cannot
                             // take the old result between completion and reconciliation.
                             let outcome = ctx
-                                .install(&id, Arc::clone(&guard), cancel, approved.as_ref(), false)
+                                .install(&id, Arc::clone(&guard), cancel, approved.as_ref(), false, false)
                                 .await?;
                             match outcome {
                                 InstallOutcome::OfferChanged => {
@@ -1149,6 +1152,11 @@ impl Ctx {
                                 }
                             }
                         }
+                        (Op::Repair(version), Some((guard, cancel))) => ctx
+                            .install(&id, guard, cancel, Some(&version), false, true)
+                            .await
+                            .map(|outcome| matches!(outcome, InstallOutcome::OfferChanged)),
+                        (Op::Reveal, Some((guard, _))) => ctx.reveal(&id, guard).await.map(|()| false),
                         (Op::Uninstall, Some((guard, _))) => {
                             ctx.uninstall(&id, guard).await.map(|()| false)
                         }
@@ -1173,6 +1181,10 @@ impl Ctx {
                 match result {
                     Ok(_) => ctx.send(Event::AppOpened(id)),
                     Err(err) => ctx.send(Event::AppActionRejected { id, err }),
+                }
+            } else if revealing_app {
+                if let Err(err) = result {
+                    ctx.send(Event::AppActionRejected { id, err });
                 }
             } else if matches!(result, Ok(true)) {
                 ctx.emit_state();
@@ -1221,6 +1233,8 @@ impl From<AdmissionError> for OpError {
 
 enum Op {
     Install(Option<Version>),
+    Repair(Version),
+    Reveal,
     Uninstall,
     Open,
     OpenHomepage,

@@ -260,9 +260,18 @@ fn check_place(target: &Path, expected_id: &str) -> Result<(), PlatformError> {
 /// rename, and it is removed again whatever happens. The self-update of the launcher uses this
 /// too.
 pub fn install_bundle(
+    artifact: VerifiedArtifact,
+    target: &Path,
+    expected_id: &str,
+) -> Result<BundleInfo, PlatformError> {
+    place_bundle(artifact, target, expected_id, replace_bundle_atomically)
+}
+
+fn place_bundle(
     mut artifact: VerifiedArtifact,
     target: &Path,
     expected_id: &str,
+    place: impl FnOnce(&Path, &Path) -> Result<(), PlatformError>,
 ) -> Result<BundleInfo, PlatformError> {
     let app_name = target
         .file_name()
@@ -306,7 +315,7 @@ pub fn install_bundle(
         });
     }
 
-    replace_bundle_atomically(&staged, target)?;
+    place(&staged, target)?;
     Ok(info)
 }
 
@@ -606,6 +615,27 @@ impl MacPlatform {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn exchange_bundles(staged: &Path, target: &Path) -> Result<(), PlatformError> {
+    use std::ffi::{c_char, c_int, c_uint, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    extern "C" {
+        fn renamex_np(from: *const c_char, to: *const c_char, flags: c_uint) -> c_int;
+    }
+    const RENAME_SWAP: c_uint = 0x0000_0002;
+    let path = |path: &Path| CString::new(path.as_os_str().as_bytes())
+        .map_err(|error| PlatformError::Io(error.to_string()));
+    let staged = path(staged)?;
+    let target = path(target)?;
+    // Both pointers name live NUL-terminated strings for this call.
+    if unsafe { renamex_np(staged.as_ptr(), target.as_ptr(), RENAME_SWAP) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error().into())
+    }
+}
+
 /// Moves the bundle to the Trash, with the system's own call (`NSFileManager`), which needs no
 /// permission from the user and does not ask Finder.
 #[cfg(target_os = "macos")]
@@ -649,6 +679,52 @@ impl crate::types::Platform for MacPlatform {
     /// as an option). The path is used and not `open -b <bundle id>`, which asks the system for
     /// any copy of the app and may find another one, or none while a new install has not been
     /// indexed yet.
+    fn repair(
+        &self,
+        app: &AppEntry,
+        artifact: VerifiedArtifact,
+        existing: &Installation,
+    ) -> Result<Installation, PlatformError> {
+        let mac = Self::mac_target(app)?;
+        if artifact.kind() != ArtifactKind::AppTarGz
+            || existing.kind != InstallKind::MacApp
+            || existing.managed != Managed::ByLauncher
+            || !self.is_search_place(&existing.location, mac)
+        {
+            return Err(PlatformError::NotSupported);
+        }
+        let approved = artifact.version().clone();
+        let info = place_bundle(artifact, &existing.location, &mac.bundle_id, |staged, target| {
+            let metadata = fs::symlink_metadata(target)?;
+            if !metadata.is_dir() || metadata.file_type().is_symlink() || has_store_receipt(target) {
+                return Err(PlatformError::NotManagedByLauncher);
+            }
+            check_place(target, &mac.bundle_id)?;
+            if !read_bundle_info(target)?.version.cmp_precedence(&approved).is_eq() {
+                return Err(PlatformError::NotSupported);
+            }
+            if bundle_running(target) {
+                return Err(PlatformError::AppRunning);
+            }
+            // A failed or unsupported exchange leaves the original at its place. There is
+            // no fallback to removing it first. Both entries are on the same volume.
+            exchange_bundles(staged, target)
+        })?;
+        Ok(Installation { version: Some(info.version), ..existing.clone() })
+    }
+
+    fn reveal(&self, app: &AppEntry, inst: &Installation) -> Result<(), PlatformError> {
+        let mac = Self::mac_target(app)?;
+        if !inst.location.is_absolute() || !self.is_search_place(&inst.location, mac)
+            || !fs::symlink_metadata(&inst.location)?.is_dir()
+        {
+            return Err(PlatformError::NotSupported);
+        }
+        check_place(&inst.location, &mac.bundle_id)?;
+        let result = std::process::Command::new("/usr/bin/open").arg("-R").arg(&inst.location).status()?;
+        if result.success() { Ok(()) } else { Err(PlatformError::Io("Finder could not reveal the app".into())) }
+    }
+
     fn open(&self, app: &AppEntry, inst: &Installation) -> Result<(), PlatformError> {
         let mac = Self::mac_target(app)?;
         if !inst.location.is_absolute() {

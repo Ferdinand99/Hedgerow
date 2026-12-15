@@ -217,7 +217,7 @@ impl Ctx {
             let result = tokio::spawn(async move {
                 let update = approved;
                 let (guard, cancel) = ctx.acquire(&update.id, ReservationKind::Install, true)?;
-                ctx.install(&update.id, guard, cancel, Some(&update.version), new_installs)
+                ctx.install(&update.id, guard, cancel, Some(&update.version), new_installs, false)
                     .await
             })
             .await

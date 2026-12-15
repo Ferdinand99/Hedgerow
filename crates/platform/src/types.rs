@@ -25,6 +25,19 @@ pub trait Platform: Send + Sync {
     ) -> Result<Installation, PlatformError>;
     /// Removes the app. What the app keeps for the user (settings, data) is left alone.
     fn uninstall(&self, app: &AppEntry, inst: &Installation) -> Result<(), PlatformError>;
+    /// Replaces the same verified release without first removing the installed app.
+    fn repair(
+        &self,
+        _app: &AppEntry,
+        _artifact: VerifiedArtifact,
+        _existing: &Installation,
+    ) -> Result<Installation, PlatformError> {
+        Err(PlatformError::NotSupported)
+    }
+    /// Shows a detected installation in the system file browser.
+    fn reveal(&self, _app: &AppEntry, _installed: &Installation) -> Result<(), PlatformError> {
+        Err(PlatformError::NotSupported)
+    }
     /// Starts the app.
     fn open(&self, app: &AppEntry, inst: &Installation) -> Result<(), PlatformError>;
     /// Cleans up after installs that did not finish (the program was closed, or the power went).

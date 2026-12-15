@@ -53,6 +53,7 @@ pub enum Sheet {
     },
     /// Asks before an app is removed ("Your data is kept").
     ConfirmUninstall { id: AppId, name: String },
+    ConfirmRepair(hedgerow_backend::AppUpdate),
     ConfirmInstalls { apps: Vec<hedgerow_backend::AppUpdate>, size: String },
     /// What is new in the version of Hedgerow that is on offer: the notes of the release, as plain
     /// text.
@@ -357,7 +358,8 @@ impl LauncherModel {
     /// Notes that a command is about to be sent, so that the window shows what it will cause.
     pub fn sent(&mut self, command: &Command, cx: &mut Context<Self>) {
         match command {
-            Command::Install(id) | Command::Update(hedgerow_backend::AppUpdate { id, .. }) => {
+            Command::Install(id) | Command::Update(hedgerow_backend::AppUpdate { id, .. })
+            | Command::Repair(hedgerow_backend::AppUpdate { id, .. }) => {
                 if matches!(command, Command::Update(_)) {
                     let installed = self.installed_version(id);
                     self.requested_updates.insert(id.clone(), installed);

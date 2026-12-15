@@ -999,6 +999,21 @@ impl crate::types::Platform for WindowsPlatform {
         self.uninstall_impl(app, inst, &run_and_wait)
     }
 
+    fn reveal(&self, app: &AppEntry, inst: &Installation) -> Result<(), PlatformError> {
+        let detected = self.detect_impl(app)?.filter(|current| current == inst)
+            .ok_or(PlatformError::NotSupported)?;
+        if detected.kind == InstallKind::Msix {
+            return Err(PlatformError::NotSupported);
+        }
+        exe_path(&detected, Self::target(app)?)?;
+        let root = std::env::var_os("SystemRoot").filter(|root| Path::new(root).is_absolute())
+            .ok_or_else(|| PlatformError::Io("SystemRoot is not available".into()))?;
+        std::process::Command::new(Path::new(&root).join("explorer.exe"))
+            .arg(&detected.location)
+            .spawn()?;
+        Ok(())
+    }
+
     fn open(&self, app: &AppEntry, inst: &Installation) -> Result<(), PlatformError> {
         self.open_impl(app, inst, start_target)
     }

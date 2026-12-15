@@ -314,8 +314,8 @@ impl RootView {
             Command::StartUpdates(_) | Command::StartInstalls(_) | Command::RetryUpdates if !model.can_start_update_queue() => {
                 return
             }
-            Command::Install(_) | Command::Update(_) if model.install_blocked() => return,
-            Command::Uninstall(id) | Command::Open(id) if model.open_or_uninstall_blocked(id) => {
+            Command::Install(_) | Command::Update(_) | Command::Repair(_) if model.install_blocked() => return,
+            Command::Uninstall(id) | Command::Open(id) | Command::Reveal(id) if model.open_or_uninstall_blocked(id) => {
                 return
             }
             Command::InstallSelfUpdate | Command::Relaunch if model.app_commands_blocked() => {
@@ -446,6 +446,53 @@ impl RootView {
     }
 
     /// Asks before an app is removed.
+    fn repair_candidate(&self, id: &AppId, cx: &App) -> Option<AppUpdate> {
+        use hedgerow_core::{AppStatus, Managed, Target};
+        let model = self.model.read(cx);
+        if model.install_blocked() || !model.catalog_is_current()
+            || model.state.as_ref()?.target != Some(Target::MacUniversal)
+        {
+            return None;
+        }
+        let app = model.card(id)?;
+        let AppStatus::Installed { version: Some(installed), managed: Managed::ByLauncher } = &app.view.status else {
+            return None;
+        };
+        let version = &app.entry.latest_version;
+        installed.cmp_precedence(version).is_eq().then(|| AppUpdate { id: id.clone(), version: version.clone() })
+    }
+
+    pub(crate) fn on_repair_requested(&mut self, id: &AppId, cx: &mut Context<Self>) {
+        self.menu = None;
+        let app = self.repair_candidate(id, cx);
+        self.model.update(cx, |model, cx| {
+            if let Some(app) = app {
+                model.sheet = Some(Sheet::ConfirmRepair(app));
+                cx.notify();
+            } else {
+                model.push_toast(t(self.locale, "repair.unavailable").into(), cx);
+            }
+        });
+    }
+
+    pub(crate) fn on_repair_confirmed(&mut self, approved: &AppUpdate, cx: &mut Context<Self>) {
+        self.close_sheet(cx);
+        if self.repair_candidate(&approved.id, cx).as_ref() == Some(approved) {
+            self.send(Command::Repair(approved.clone()), cx);
+        } else {
+            self.model.update(cx, |model, cx| {
+                model.push_toast(t(self.locale, "repair.unavailable").into(), cx);
+            });
+        }
+    }
+
+    pub(crate) fn on_app_check_requested(&mut self, cx: &mut Context<Self>) {
+        self.go(Page::Updates, cx);
+        if !self.model.read(cx).is_refreshing() {
+            self.on_retry(cx);
+        }
+    }
+
     pub fn on_uninstall_requested(&mut self, id: &AppId, cx: &mut Context<Self>) {
         if self.model.read(cx).open_or_uninstall_blocked(id) {
             return;

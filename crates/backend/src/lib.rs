@@ -109,6 +109,8 @@ pub enum Command {
     StopUpdates,
     /// Try the remaining eligible items again, keeping their previously approved versions.
     RetryUpdates,
+    Repair(AppUpdate),
+    Reveal(AppId),
     Uninstall(AppId),
     Open(AppId),
     /// Open the page of the app on `hedgerow.tools` in the browser.

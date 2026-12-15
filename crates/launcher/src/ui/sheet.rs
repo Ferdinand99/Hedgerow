@@ -66,6 +66,22 @@ impl RootView {
         let target = model.state.as_ref().and_then(|s| s.target);
         let mut card = card_model_for(source, target, self.locale, model.activity(&open.id));
         model.restrict_app_card(&mut card);
+        if source.install_location.is_some() {
+            use hedgerow_ui_model::{MenuAction, MenuItem};
+            let mut push = |action, key| card.menu.push(MenuItem {
+                action, label: t(self.locale, key).into(), danger: false,
+            });
+            push(MenuAction::CheckUpdates, "updates.check_now");
+            if !model.open_or_uninstall_blocked(&open.id) {
+                if source.view.actions.open && card.primary.as_ref().is_some_and(|button|
+                    button.action == hedgerow_ui_model::PrimaryAction::Open)
+                {
+                    push(MenuAction::Open, "action.open");
+                }
+                push(MenuAction::Reveal, "menu.reveal");
+                push(MenuAction::Repair, "menu.repair");
+            }
+        }
         if matches!(&self.page, super::root::Page::App(id) if id == &open.id) {
             card.menu
                 .retain(|item| item.action != hedgerow_ui_model::MenuAction::Details);
@@ -343,6 +359,19 @@ impl RootView {
                         track(confirm, &other).into_any_element(),
                     ],
                 )
+            }
+            Sheet::ConfirmRepair(app) => {
+                let name = self.model.read(cx).app_name(&app.id);
+                let version = app.version.to_string();
+                let cancel = button("sheet-cancel", t(locale, "common.cancel"), ButtonKind::Plain,
+                    true, 40.0, &th)
+                    .on_click(cx.listener(|root, _, _, cx| root.close_sheet(cx)));
+                let confirm = button("sheet-repair", t(locale, "menu.repair"), ButtonKind::Primary,
+                    true, 40.0, &th)
+                    .on_click(cx.listener(move |root, _, _, cx| root.on_repair_confirmed(&app, cx)));
+                (tf(locale, "repair.title", &[("app", &name), ("version", &version)]),
+                    t(locale, "repair.explain").into(),
+                    vec![track(cancel, &safe).into_any_element(), track(confirm, &other).into_any_element()])
             }
             Sheet::ConfirmInstalls { apps, size } => {
                 let list = apps.iter().map(|app| {

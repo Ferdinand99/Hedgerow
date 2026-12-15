@@ -70,6 +70,9 @@ pub enum MenuAction {
     Details,
     Website,
     Uninstall,
+    CheckUpdates,
+    Reveal,
+    Repair,
 }
 
 /// An entry of the "..." menu of a card.

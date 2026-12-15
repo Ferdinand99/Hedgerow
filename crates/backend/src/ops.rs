@@ -184,6 +184,7 @@ impl Ctx {
         cancel: watch::Receiver<bool>,
         approved: Option<&Version>,
         new_install: bool,
+        repair: bool,
     ) -> Result<InstallOutcome, OpError> {
         // The folders were checked at the start; a failed check stays failed, and they are
         // looked at again now, since they are what everything below is written to.
@@ -201,8 +202,15 @@ impl Ctx {
         let target = self.target.ok_or_else(|| {
             OpError::new(OpErrorKind::NotAvailable, "this system is not supported")
         })?;
+        if repair && target != Target::MacUniversal {
+            return Err(OpError::new(OpErrorKind::NotAvailable, "safe repair is not available on this platform"));
+        }
         let existing = self.detect_one(&app).await?;
-        if let Some(approved) = approved {
+        if repair {
+            if !repair_matches(existing.as_ref(), approved) || approved != Some(&app.latest_version) {
+                return Ok(InstallOutcome::OfferChanged);
+            }
+        } else if let Some(approved) = approved {
             if let Some(outcome) = queued_position(existing.as_ref(), approved, new_install)? {
                 return Ok(outcome);
             }
@@ -279,7 +287,7 @@ impl Ctx {
             return Ok(InstallOutcome::OfferChanged);
         }
         let installed_version = existing.as_ref().and_then(|i| i.version.as_ref());
-        let version = match check_offer(&manifest, &app.min_version, installed_version)? {
+        let version = match check_offer(&manifest, &app.min_version, if repair { None } else { installed_version })? {
             Offer::UpToDate => {
                 let installed =
                     installed_version.expect("an up-to-date offer has an installed version");
@@ -335,7 +343,7 @@ impl Ctx {
             // queue. Admit the transfer at this boundary, with no network I/O under either lock.
             let (current, fresh) =
                 self.install_entry_locked(&mut busy, &shared, id, approved.is_some())?;
-            if new_install && (current.latest_version != version || !same_install_entry(&current, &app)) {
+            if (new_install || repair) && (current.latest_version != version || !same_install_entry(&current, &app)) {
                 return Ok(InstallOutcome::OfferChanged);
             }
             if fresh != Freshness::Fresh {
@@ -379,7 +387,11 @@ impl Ctx {
         // only approved for an existing, managed installation that still needs this version.
         let existing = if let Some(approved) = approved {
             let observed = self.detect_one(&app).await?;
-            if let Some(outcome) = queued_position(observed.as_ref(), approved, new_install)? {
+            if repair {
+                if observed != existing || !repair_matches(observed.as_ref(), Some(approved)) {
+                    return Ok(InstallOutcome::OfferChanged);
+                }
+            } else if let Some(outcome) = queued_position(observed.as_ref(), approved, new_install)? {
                 return Ok(outcome);
             }
             observed
@@ -418,7 +430,7 @@ impl Ctx {
                     "the catalog changed while the file was downloaded; nothing was installed, try again",
                 ));
             }
-            if (new_install && version != current.latest_version)
+            if ((new_install || repair) && version != current.latest_version)
                 || (approved.is_some() && version.cmp_precedence(&current.latest_version).is_lt())
             {
                 return Ok(InstallOutcome::OfferChanged);
@@ -441,9 +453,12 @@ impl Ctx {
                 // The artifact is closed before the folder is removed.
                 let _guard = platform_guard;
                 let _cleanup = cleanup;
-                platform
-                    .install(&entry, verified, existing.as_ref())
-                    .map(|_| ())
+                if repair {
+                    let installed = existing.as_ref().ok_or(hedgerow_platform::PlatformError::NotSupported)?;
+                    platform.repair(&entry, verified, installed).map(|_| ())
+                } else {
+                    platform.install(&entry, verified, existing.as_ref()).map(|_| ())
+                }
             },
             |installed| {
                 let actual = installed.and_then(|inst| inst.version);
@@ -583,6 +598,21 @@ impl Ctx {
         .map_err(OpError::from)
     }
 
+    pub(crate) async fn reveal(
+        self: &Arc<Self>,
+        id: &AppId,
+        guard: Arc<OpGuard>,
+    ) -> Result<(), OpError> {
+        let (app, _) = self.app_entry(id)?;
+        let installed = self.detect_one(&app).await?
+            .ok_or_else(|| OpError::new(OpErrorKind::NotAvailable, "the app is not installed"))?;
+        let platform = self.platform.clone();
+        self.blocking(OPEN_TIMEOUT, move || {
+            let _guard = guard;
+            platform.reveal(&app, &installed)
+        }).await?.map_err(OpError::from)
+    }
+
     /// Opens an address that the catalog names (a news link or the page of an app) in the
     /// browser. Anything else is refused: the window can not make the launcher open an address of
     /// its own choosing.
@@ -632,6 +662,15 @@ fn same_install_entry(a: &hedgerow_catalog::AppEntry, b: &hedgerow_catalog::AppE
         && a.license == b.license
 }
 
+fn repair_matches(installed: Option<&Installation>, version: Option<&Version>) -> bool {
+    installed.is_some_and(|installed| {
+        installed.managed == Managed::ByLauncher
+            && installed.version.as_ref().zip(version).is_some_and(|(installed, approved)| {
+                installed.cmp_precedence(approved).is_eq()
+            })
+    })
+}
+
 fn app_running() -> OpError {
     OpError::new(
         OpErrorKind::AppRunning,
@@ -643,6 +682,24 @@ fn app_running() -> OpError {
 mod install_position_tests {
     use super::*;
     use hedgerow_core::InstallKind;
+
+    #[test]
+    fn repair_requires_the_installed_release_and_launcher_management() {
+        let mut installed = Installation {
+            kind: InstallKind::MacApp,
+            managed: Managed::ByLauncher,
+            version: Some(Version::parse("1.2.3+installed").unwrap()),
+            location: PathBuf::from("App.app"),
+        };
+        assert!(repair_matches(Some(&installed), Some(&Version::new(1, 2, 3))));
+        assert!(!repair_matches(Some(&installed), Some(&Version::new(1, 2, 2))));
+        assert!(!repair_matches(Some(&installed), Some(&Version::new(1, 2, 4))));
+        installed.managed = Managed::ByApp;
+        assert!(!repair_matches(Some(&installed), Some(&Version::new(1, 2, 3))));
+        installed.managed = Managed::ByLauncher;
+        installed.version = None;
+        assert!(!repair_matches(Some(&installed), Some(&Version::new(1, 2, 3))));
+    }
 
     #[test]
     fn a_new_install_does_not_repurpose_an_existing_copy() {
