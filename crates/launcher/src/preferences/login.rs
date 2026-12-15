@@ -2,6 +2,9 @@
 
 use std::io;
 
+#[cfg(any(target_os = "macos", test))]
+mod macos_location;
+
 #[cfg(all(windows, not(test)))]
 #[path = "login/windows.rs"]
 mod native;
@@ -20,9 +23,36 @@ pub enum Status {
     Unavailable,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnableRestriction {
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    InstallMacApp,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    CheckMacInstallation,
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    WindowsCommandTooLong,
+}
+
+impl EnableRestriction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::InstallMacApp => "preferences.login_install_mac",
+            Self::CheckMacInstallation => "preferences.login_check_mac",
+            Self::WindowsCommandTooLong => "preferences.login_long_command",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct State {
+    pub status: Status,
+    pub restriction: Option<EnableRestriction>,
+}
+
 pub(super) struct Snapshot<T> {
     pub entry: Option<T>,
     pub status: Status,
+    pub restriction: Option<EnableRestriction>,
 }
 
 pub(super) trait Registration {
@@ -39,6 +69,12 @@ mod native {
 
     pub(super) struct Native;
 
+    impl Native {
+        pub(super) fn new() -> Self {
+            Self
+        }
+    }
+
     impl Registration for Native {
         type Entry = ();
 
@@ -46,6 +82,7 @@ mod native {
             Ok(Snapshot {
                 entry: None,
                 status: Status::Unavailable,
+                restriction: None,
             })
         }
 
@@ -72,26 +109,59 @@ fn windows_approval(raw: &[u8]) -> Option<bool> {
     }
 }
 
-pub(super) fn current() -> Status {
-    native::Native
-        .read()
-        .map_or(Status::Unavailable, |entry| entry.status)
+#[cfg(any(windows, test))]
+fn windows_run_command(executable: impl IntoIterator<Item = u16>) -> Option<Vec<u16>> {
+    use crate::preferences::LOGIN_ARG;
+
+    // The Run limit is 260 UTF-16 units in the command, before the registry NUL.
+    const MAX_RUN_UNITS: usize = 260;
+    let mut command = vec![u16::from(b'"')];
+    command.extend(executable);
+    command.extend(format!("\" {LOGIN_ARG}").encode_utf16());
+    (command.len() <= MAX_RUN_UNITS).then_some(command)
+}
+
+pub(super) fn current() -> State {
+    native::Native::new().read().map_or(
+        State {
+            status: Status::Unavailable,
+            restriction: None,
+        },
+        |entry| State {
+            status: entry.status,
+            restriction: entry.restriction,
+        },
+    )
 }
 
 #[derive(Debug)]
 pub enum ChangeError {
     Write(io::Error),
     Registration(io::Error),
+    Restricted(EnableRestriction),
     Restore {
-        change: io::Error,
+        change: Box<ChangeError>,
         restore: io::Error,
     },
+}
+
+impl ChangeError {
+    pub(super) fn preference_write_failed(&self) -> bool {
+        match self {
+            Self::Write(_) => true,
+            Self::Restore { change, .. } => change.preference_write_failed(),
+            _ => false,
+        }
+    }
 }
 
 impl std::fmt::Display for ChangeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Write(err) | Self::Registration(err) => err.fmt(f),
+            Self::Restricted(restriction) => {
+                write!(f, "login startup unavailable: {restriction:?}")
+            }
             Self::Restore { change, restore } => {
                 write!(
                     f,
@@ -106,7 +176,7 @@ pub(super) fn save(
     enabled: bool,
     persist: impl FnOnce() -> io::Result<()>,
 ) -> Result<(), ChangeError> {
-    save_with(&mut native::Native, enabled, persist)
+    save_with(&mut native::Native::new(), enabled, persist)
 }
 
 fn save_with<R: Registration>(
@@ -115,6 +185,11 @@ fn save_with<R: Registration>(
     persist: impl FnOnce() -> io::Result<()>,
 ) -> Result<(), ChangeError> {
     let previous = registration.read().map_err(ChangeError::Registration)?;
+    if enabled {
+        if let Some(restriction) = previous.restriction {
+            return Err(ChangeError::Restricted(restriction));
+        }
+    }
     let next = match (enabled, previous.status) {
         (true, Status::Off | Status::Moved) => Some(Some(
             registration.expected().map_err(ChangeError::Registration)?,
@@ -132,7 +207,10 @@ fn save_with<R: Registration>(
         return persist().map_err(ChangeError::Write);
     };
     let latest = registration.read().map_err(ChangeError::Registration)?;
-    if latest.entry != previous.entry || latest.status != previous.status {
+    if latest.entry != previous.entry
+        || latest.status != previous.status
+        || latest.restriction != previous.restriction
+    {
         return Err(ChangeError::Registration(io::Error::other(
             "login registration changed",
         )));
@@ -143,11 +221,15 @@ fn save_with<R: Registration>(
         .map_err(ChangeError::Registration)?;
     let result = (|| {
         let applied = registration.read()?;
-        if applied.entry != next || (enabled && applied.status != Status::On) {
+        if applied.entry != next
+            || (enabled && (applied.status != Status::On || applied.restriction.is_some()))
+        {
             return Err(io::Error::other("login registration could not be verified"));
         }
-        persist()
-    })();
+        Ok(())
+    })()
+    .map_err(ChangeError::Registration)
+    .and_then(|()| persist().map_err(ChangeError::Write));
     if let Err(change) = result {
         let restore = (|| {
             // Avoid overwriting a concurrent change even during rollback.
@@ -163,8 +245,11 @@ fn save_with<R: Registration>(
             Ok(())
         })();
         return match restore {
-            Ok(()) => Err(ChangeError::Write(change)),
-            Err(restore) => Err(ChangeError::Restore { change, restore }),
+            Ok(()) => Err(change),
+            Err(restore) => Err(ChangeError::Restore {
+                change: Box::new(change),
+                restore,
+            }),
         };
     }
     Ok(())
@@ -180,12 +265,21 @@ mod tests {
         disabled: bool,
         writes: Vec<Option<String>>,
         reject_second_write: bool,
+        verify_read_failed: std::cell::Cell<bool>,
+        fail_verification: bool,
+        restriction: Option<EnableRestriction>,
     }
 
     impl Registration for Fake {
         type Entry = String;
 
         fn read(&self) -> io::Result<Snapshot<String>> {
+            if self.fail_verification
+                && self.writes.len() == 1
+                && !self.verify_read_failed.replace(true)
+            {
+                return Err(io::Error::other("test registration read-back failure"));
+            }
             let status = match self.entry.as_deref() {
                 Some("foreign data") => Status::Conflict,
                 _ if self.disabled => Status::Disabled,
@@ -196,6 +290,7 @@ mod tests {
             Ok(Snapshot {
                 entry: self.entry.clone(),
                 status,
+                restriction: self.restriction,
             })
         }
 
@@ -241,6 +336,78 @@ mod tests {
         assert_eq!(fake.read().unwrap().status, Status::On);
         save_with(&mut fake, false, || Ok(())).unwrap();
         assert_eq!(fake.read().unwrap().status, Status::Off);
+    }
+
+    #[test]
+    fn the_windows_limit_includes_quotes_and_login_argument_in_utf16_units() {
+        let path = |length: usize| {
+            let prefix = r"C:\Program Files\Hedgerow\";
+            let suffix = r"\hedgerow.exe";
+            format!(
+                "{prefix}{}{suffix}",
+                "a".repeat(length - prefix.len() - suffix.len())
+            )
+        };
+        let eligible = path(244);
+        let command = windows_run_command(eligible.encode_utf16()).unwrap();
+        assert_eq!(command.len(), 260);
+        assert_eq!(
+            String::from_utf16(&command).unwrap(),
+            format!("\"{eligible}\" --login-start")
+        );
+        let invalid = path(245);
+        assert!(windows_run_command(invalid.encode_utf16()).is_none());
+
+        let accented = eligible.replacen('a', "å", 1);
+        assert_eq!(
+            windows_run_command(accented.encode_utf16()).unwrap().len(),
+            260
+        );
+        let surrogate_pair = eligible.replacen('a', "🪴", 1);
+        assert_eq!(surrogate_pair.chars().count(), eligible.chars().count());
+        assert!(windows_run_command(surrogate_pair.encode_utf16()).is_none());
+
+        let mut fake = Fake {
+            entry: Some("old path with original bytes".into()),
+            restriction: Some(EnableRestriction::WindowsCommandTooLong),
+            ..Fake::default()
+        };
+        assert!(matches!(
+            save_with(&mut fake, true, || panic!(
+                "preferences must stay unchanged"
+            )),
+            Err(ChangeError::Restricted(
+                EnableRestriction::WindowsCommandTooLong
+            ))
+        ));
+        assert!(fake.writes.is_empty());
+        assert_eq!(fake.entry.as_deref(), Some("old path with original bytes"));
+    }
+
+    #[test]
+    fn verification_and_preference_write_failures_keep_their_type_after_rollback() {
+        for fail_verification in [true, false] {
+            let mut fake = Fake {
+                entry: Some("old path with original bytes".into()),
+                fail_verification,
+                ..Fake::default()
+            };
+            let mut persisted = 0;
+            let error = save_with(&mut fake, true, || {
+                persisted += 1;
+                Err(io::Error::other("test preference write failure"))
+            })
+            .unwrap_err();
+            if fail_verification {
+                assert!(matches!(error, ChangeError::Registration(_)));
+                assert_eq!(persisted, 0);
+            } else {
+                assert!(matches!(error, ChangeError::Write(_)));
+                assert_eq!(persisted, 1);
+            }
+            assert_eq!(fake.entry.as_deref(), Some("old path with original bytes"));
+            assert_eq!(fake.writes.len(), 2);
+        }
     }
 
     #[test]

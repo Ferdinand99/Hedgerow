@@ -4,7 +4,9 @@ use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, IntoElement, Ro
 use hedgerow_backend::{CatalogInterval, CatalogSource, Command};
 use hedgerow_ui_model::{format, settings_status, sidebar_status, t};
 
-use crate::preferences::{self, Appearance, ChangeError, Language, LoginStatus, Preferences};
+use crate::preferences::{
+    self, Appearance, ChangeError, Language, LoginState, LoginStatus, Preferences,
+};
 
 use super::components::{button, ButtonKind};
 use super::root::RootView;
@@ -39,6 +41,7 @@ impl RootView {
                 let key = match error {
                     ChangeError::Write(_) => "preferences.error",
                     ChangeError::Registration(_) => "preferences.login_error",
+                    ChangeError::Restricted(restriction) => restriction.label(),
                     ChangeError::Restore { .. } => "preferences.login_restore",
                 };
                 self.model.update(cx, |model, cx| {
@@ -96,10 +99,18 @@ impl RootView {
     }
 
     fn login_row(&self, saved: bool, cx: &mut Context<Self>) -> gpui::Div {
-        let (status, restoration_failed) =
-            preferences::login_status(cx).unwrap_or((LoginStatus::Unavailable, false));
+        let (state, restoration_failed) = preferences::login_status(cx).unwrap_or((
+            LoginState {
+                status: LoginStatus::Unavailable,
+                restriction: None,
+            },
+            false,
+        ));
+        let status = state.status;
         let message = if restoration_failed {
             "preferences.login_restore"
+        } else if let Some(restriction) = state.restriction {
+            restriction.label()
         } else {
             match (saved, status) {
                 (true, LoginStatus::Off) => "preferences.login_missing",
@@ -146,10 +157,11 @@ impl RootView {
                         let enabled = !(saved == on && matches_os)
                             && status != LoginStatus::Unavailable
                             && (!on
-                                || !matches!(
-                                    status,
-                                    LoginStatus::Conflict | LoginStatus::Disabled
-                                ));
+                                || state.restriction.is_none()
+                                    && !matches!(
+                                        status,
+                                        LoginStatus::Conflict | LoginStatus::Disabled
+                                    ));
                         button(
                             key,
                             t(self.locale, key),

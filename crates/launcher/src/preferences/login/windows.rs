@@ -3,7 +3,9 @@ use std::{io, path::Path};
 use windows::core::{Error, HRESULT, HSTRING};
 use windows_registry::{Type, Value, CURRENT_USER};
 
-use super::{windows_approval, Registration, Snapshot, Status};
+use super::{
+    windows_approval, windows_run_command, EnableRestriction, Registration, Snapshot, Status,
+};
 use crate::preferences::LOGIN_ARG;
 
 const NAME: &str = "Hedgerow";
@@ -39,8 +41,13 @@ impl Registration for Native {
             return Ok(Snapshot {
                 entry,
                 status: Status::Conflict,
+                restriction: None,
             });
         }
+        let expected = self.command_for_current_exe()?;
+        let restriction = expected
+            .is_none()
+            .then_some(EnableRestriction::WindowsCommandTooLong);
         let approval = read_value(APPROVAL)?;
         let disabled = match approval.as_ref() {
             Some(value) if value.ty() == Type::Bytes => windows_approval(value.as_ref()),
@@ -50,22 +57,26 @@ impl Registration for Native {
         let status = match disabled {
             Some(true) => Status::Disabled,
             Some(false) => match entry.as_ref() {
-                Some(entry) if command(entry) == command(&self.expected()?) => Status::On,
+                Some(entry) if Some(command(entry)) == expected.as_deref() => Status::On,
                 Some(_) => Status::Moved,
                 None => Status::Off,
             },
             None => Status::Unavailable,
         };
-        Ok(Snapshot { entry, status })
+        Ok(Snapshot {
+            entry,
+            status,
+            restriction,
+        })
     }
 
     fn expected(&self) -> io::Result<Value> {
-        use std::os::windows::ffi::OsStrExt;
-
-        let exe = std::env::current_exe()?;
-        let mut command = vec![b'"' as u16];
-        command.extend(exe.as_os_str().encode_wide());
-        command.extend(format!("\" {LOGIN_ARG}").encode_utf16());
+        let command = self.command_for_current_exe()?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "login command exceeds the Windows Run limit",
+            )
+        })?;
         Ok(Value::from(&HSTRING::from_wide(&command)))
     }
 
@@ -89,6 +100,20 @@ impl Registration for Native {
             }
         }
         Ok(())
+    }
+}
+
+impl Native {
+    pub(super) fn new() -> Self {
+        Self
+    }
+
+    fn command_for_current_exe(&self) -> io::Result<Option<Vec<u16>>> {
+        use std::os::windows::ffi::OsStrExt;
+
+        Ok(windows_run_command(
+            std::env::current_exe()?.as_os_str().encode_wide(),
+        ))
     }
 }
 

@@ -12,7 +12,7 @@ use crate::local_storage::{self, Problem, Store as LocalStore};
 use crate::theme::{Mode, Theme};
 
 mod login;
-pub use login::{ChangeError, Status as LoginStatus};
+pub use login::{ChangeError, State as LoginState, Status as LoginStatus};
 
 const FILE: &str = LocalStore::Preferences.file_name();
 const MAX_BYTES: u64 = 16 * 1024;
@@ -76,7 +76,7 @@ struct Store {
     path: PathBuf,
     current: Preferences,
     system_locale: Locale,
-    login_status: LoginStatus,
+    login_state: LoginState,
     login_restore_failed: bool,
 }
 
@@ -107,7 +107,7 @@ pub fn setup(directory: &Path, system_locale: Locale, cx: &mut App) -> Preferenc
                 path,
                 current,
                 system_locale,
-                login_status: login::current(),
+                login_state: login::current(),
                 login_restore_failed: false,
             });
             current
@@ -136,14 +136,14 @@ pub fn permits_login(directory: &Path) -> bool {
     load(&directory.join(FILE)).is_ok_and(|preferences| preferences.login)
 }
 
-pub fn login_status(cx: &App) -> Option<(LoginStatus, bool)> {
+pub fn login_status(cx: &App) -> Option<(LoginState, bool)> {
     cx.try_global::<Store>()
-        .map(|store| (store.login_status, store.login_restore_failed))
+        .map(|store| (store.login_state, store.login_restore_failed))
 }
 
 pub fn refresh_login_status(cx: &mut App) {
     if cx.try_global::<Store>().is_some() {
-        cx.global_mut::<Store>().login_status = login::current();
+        cx.global_mut::<Store>().login_state = login::current();
     }
 }
 
@@ -179,10 +179,10 @@ pub fn change(
         Ok(()) => {
             local_storage::report(LocalStore::Preferences, None, cx);
         }
-        Err(ChangeError::Write(_) | ChangeError::Restore { .. }) => {
+        Err(error) if error.preference_write_failed() => {
             local_storage::report(LocalStore::Preferences, Some(Problem::Write), cx);
         }
-        Err(ChangeError::Registration(_)) => {}
+        Err(_) => {}
     }
     result?;
     let store = cx.global_mut::<Store>();

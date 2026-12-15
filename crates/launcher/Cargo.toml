@@ -48,6 +48,7 @@ semver = { version = "1", optional = true }
 tempfile = "3"
 
 [dev-dependencies]
+plist = "1"
 # gpui's test platform, for the view tests.
 gpui = { version = "=0.3.0", features = ["test-support"] }
 # The apps and the news of the view tests are made from JSON, as the catalog has them.

@@ -7,13 +7,56 @@ use std::{
 use hedgerow_backend::{read_limited, write_atomic};
 use plist::{Dictionary, Value};
 
-use super::{Registration, Snapshot, Status};
+use super::{macos_location, EnableRestriction, Registration, Snapshot, Status};
 use crate::preferences::LOGIN_ARG;
 
 const LABEL: &str = "net.opland.hedgerow.desktop.login";
 const MAX_BYTES: u64 = 16 * 1024;
 
-pub(crate) struct Native;
+pub(crate) struct Native {
+    executable: Option<PathBuf>,
+    restriction: Option<EnableRestriction>,
+}
+
+impl Native {
+    pub(super) fn new() -> Self {
+        let executable = std::env::current_exe().and_then(fs::canonicalize).ok();
+        let restriction = match executable.as_deref() {
+            None => Some(EnableRestriction::CheckMacInstallation),
+            Some(exe)
+                if !macos_location::is_bundle_executable(exe)
+                    || macos_location::temporary_path(exe) =>
+            {
+                Some(EnableRestriction::InstallMacApp)
+            }
+            Some(exe) => match mounted_disk_images() {
+                Ok(mounts) => macos_location::restriction(exe, &mounts),
+                Err(error) => {
+                    eprintln!("hedgerow: could not verify the login application location: {error}");
+                    Some(EnableRestriction::CheckMacInstallation)
+                }
+            },
+        };
+        Self {
+            executable,
+            restriction,
+        }
+    }
+}
+
+fn mounted_disk_images() -> io::Result<Vec<PathBuf>> {
+    // Inspect attached images, rather than treating every read-only volume as temporary.
+    let inventory = Command::new("/usr/bin/hdiutil")
+        .args(["info", "-plist"])
+        .output()?;
+    if !inventory.status.success() {
+        return Err(io::Error::other("could not read the disk image inventory"));
+    }
+    Ok(macos_location::disk_image_mounts(&inventory.stdout)?
+        .into_iter()
+        .map(|mount| fs::canonicalize(&mount).unwrap_or(mount))
+        .collect())
+}
 
 fn path() -> io::Result<PathBuf> {
     let directory = PathBuf::from(
@@ -51,10 +94,7 @@ fn arguments(bytes: &[u8]) -> Option<(PathBuf, bool)> {
         return None;
     };
     let exe = Path::new(exe.as_string()?);
-    if argument.as_string()? != LOGIN_ARG
-        || !exe.is_absolute()
-        || !exe.ends_with("Hedgerow.app/Contents/MacOS/hedgerow")
-    {
+    if argument.as_string()? != LOGIN_ARG || !macos_location::is_bundle_executable(exe) {
         return None;
     }
     let disabled = match dict.get("Disabled") {
@@ -111,19 +151,34 @@ impl Registration for Native {
             Some(bytes) => match arguments(bytes) {
                 None => Status::Conflict,
                 Some((_, from_file)) if disabled.unwrap_or(from_file) => Status::Disabled,
-                Some((exe, _)) if exe == std::env::current_exe()? => Status::On,
+                Some((exe, _))
+                    if self.restriction.is_none()
+                        && Some(exe.as_path()) == self.executable.as_deref() =>
+                {
+                    Status::On
+                }
                 Some(_) => Status::Moved,
             },
             None if disabled == Some(true) => Status::Disabled,
             None => Status::Off,
         };
-        Ok(Snapshot { entry, status })
+        Ok(Snapshot {
+            entry,
+            status,
+            restriction: self.restriction,
+        })
     }
 
     fn expected(&self) -> io::Result<Vec<u8>> {
-        let exe = std::env::current_exe()?;
-        let exe = exe
-            .to_str()
+        if self.restriction.is_some() {
+            return Err(io::Error::other(
+                "login registration requires a verified installed application",
+            ));
+        }
+        let exe = self
+            .executable
+            .as_deref()
+            .and_then(Path::to_str)
             .ok_or_else(|| io::Error::other("launcher path is not UTF-8"))?;
         let mut dict = Dictionary::new();
         dict.insert("Label".into(), Value::String(LABEL.into()));
@@ -143,11 +198,6 @@ impl Registration for Native {
         Value::Dictionary(dict)
             .to_writer_xml(&mut bytes)
             .map_err(io::Error::other)?;
-        if arguments(&bytes).is_none() {
-            return Err(io::Error::other(
-                "login registration requires an installed application bundle",
-            ));
-        }
         Ok(bytes)
     }
 
