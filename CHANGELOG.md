@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/Ferdinand99/Hedgerow/compare/v0.2.0...v0.3.0) (2026-12-15)
+
+
+### Features
+
+* **launcher:** check for app updates and install them one at a time ([#32](https://github.com/Ferdinand99/Hedgerow/issues/32)) ([994e4ce](https://github.com/Ferdinand99/Hedgerow/commit/994e4ceb268d91caabeaf3dd9e2d581ee198473b))
+
 ## [0.2.0](https://github.com/Ferdinand99/Hedgerow/compare/v0.1.1...v0.2.0) (2026-12-14)
 
 
