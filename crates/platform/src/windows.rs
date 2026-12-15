@@ -1043,6 +1043,15 @@ impl crate::types::Platform for WindowsPlatform {
     ) -> Result<Installation, PlatformError> {
         let target = Self::target(app)?;
         crate::winrepair::native::repair(app, artifact, existing, || {
+            let entries = self.registry.uninstall_entries();
+            if entries
+                .iter()
+                .filter(|entry| entry.display_name == target.display_name)
+                .count()
+                != 1
+            {
+                return Err(PlatformError::NotManagedByLauncher);
+            }
             let found = self
                 .managed_now(target, Some(existing))?
                 .ok_or(PlatformError::NotSupported)?;

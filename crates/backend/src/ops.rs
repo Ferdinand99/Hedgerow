@@ -578,6 +578,13 @@ impl Ctx {
         let directory = tempfile::Builder::new()
             .prefix("repair-")
             .tempdir_in(downloads)?;
+        let (current, fresh) = self.app_entry_for_install(&app.id, true)?;
+        if fresh != Freshness::Fresh {
+            return Err(outdated(fresh));
+        }
+        if current.latest_version != *approved || !same_install_entry(&current, &app) {
+            return Ok(InstallOutcome::OfferChanged);
+        }
         let path = directory.path().join(ASSET);
         self.send(Event::InstallSelected {
             id: app.id.clone(),
