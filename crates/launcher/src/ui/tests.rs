@@ -497,31 +497,32 @@ fn show_overview_transfer(h: &mut Harness, size: Option<u64>) -> AppId {
     app
 }
 
+fn open_partridge_menu(h: &mut Harness) {
+    h.draw();
+    let more = h.cx.debug_bounds("more-patient-partridge").unwrap();
+    h.cx.simulate_click(more.center(), gpui::Modifiers::default());
+    h.cx.run_until_parked();
+    h.draw();
+    h.cx.run_until_parked();
+}
+
+fn activate_focused_button(h: &mut Harness) {
+    h.cx.simulate_keystrokes("enter");
+    h.cx.update(|window, cx| {
+        let keystroke = gpui::Keystroke::parse("enter").unwrap();
+        window.dispatch_event(
+            gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
+            cx,
+        );
+    });
+    h.cx.run_until_parked();
+}
+
 #[gpui::test]
 fn the_overflow_menu_skips_blocked_actions_during_an_individual_update(cx: &mut TestAppContext) {
     let mut h = Harness::new(cx, Locale::Nb);
     let app = show_overview_transfer(&mut h, Some(4096));
-    let open_menu = |h: &mut Harness| {
-        h.draw();
-        let more = h.cx.debug_bounds("more-patient-partridge").unwrap();
-        h.cx.simulate_click(more.center(), gpui::Modifiers::default());
-        h.cx.run_until_parked();
-        h.draw();
-        h.cx.run_until_parked();
-    };
-    let activate = |h: &mut Harness| {
-        h.cx.simulate_keystrokes("enter");
-        h.cx.update(|window, cx| {
-            let keystroke = gpui::Keystroke::parse("enter").unwrap();
-            window.dispatch_event(
-                gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
-                cx,
-            );
-        });
-        h.cx.run_until_parked();
-    };
-
-    open_menu(&mut h);
+    open_partridge_menu(&mut h);
     assert!(h.cx.debug_bounds("menu-patient-partridge-Open").is_none());
     assert!(h
         .cx
@@ -542,12 +543,12 @@ fn the_overflow_menu_skips_blocked_actions_during_an_individual_update(cx: &mut 
     assert_eq!(focused_overlay_button(&mut h), Some(0));
     h.cx.simulate_keystrokes("shift-tab");
     assert_eq!(focused_overlay_button(&mut h), Some(1));
-    activate(&mut h);
+    activate_focused_button(&mut h);
     assert_eq!(h.sent(), [Command::OpenHomepage(app.clone())]);
 
     // Keep the actual menu open as the operation ends. A new offer keeps the app in
     // the overview and the restored items are reachable without reopening the menu.
-    open_menu(&mut h);
+    open_partridge_menu(&mut h);
     let mut settled = state();
     settled.apps[1] = card(
         "patient-partridge",
@@ -565,18 +566,137 @@ fn the_overflow_menu_skips_blocked_actions_during_an_individual_update(cx: &mut 
         .cx
         .debug_bounds("menu-patient-partridge-Uninstall")
         .is_some());
-    assert_eq!(focused_overlay_button(&mut h), Some(0));
-    activate(&mut h);
+    assert_eq!(focused_overlay_button(&mut h), Some(1)); // Details moved down.
+    h.cx.simulate_keystrokes("shift-tab");
+    assert_eq!(focused_overlay_button(&mut h), Some(0)); // Open requires explicit navigation.
+    activate_focused_button(&mut h);
     assert_eq!(h.sent(), [Command::Open(app.clone())]);
 
-    open_menu(&mut h);
+    open_partridge_menu(&mut h);
     h.cx.simulate_keystrokes("shift-tab");
     assert_eq!(focused_overlay_button(&mut h), Some(3));
-    activate(&mut h);
+    activate_focused_button(&mut h);
     h.model.read_with(h.cx, |m, _| {
         assert!(matches!(&m.sheet, Some(Sheet::ConfirmUninstall { id, .. }) if id == &app));
     });
     assert!(h.sent().is_empty());
+}
+
+#[gpui::test]
+fn entering_a_focused_menu_action_after_a_transfer_preserves_the_action(cx: &mut TestAppContext) {
+    for succeeded in [false, true] {
+        for website in [false, true] {
+            let mut h = Harness::new(cx, Locale::Nb);
+            let app = show_overview_transfer(&mut h, None);
+            open_partridge_menu(&mut h);
+            if website {
+                h.cx.simulate_keystrokes("tab");
+            }
+            let focus_before = usize::from(website);
+            assert_eq!(focused_overlay_button(&mut h), Some(focus_before));
+
+            let mut settled = state();
+            if succeeded {
+                settled.apps[1] = card(
+                    "patient-partridge",
+                    "Patient Partridge",
+                    Some("0.4.0"),
+                    "0.5.0",
+                );
+            }
+            h.push(Event::InstallSlot(None));
+            h.push(Event::State(settled));
+            h.push(if succeeded {
+                Event::Done { id: app.clone() }
+            } else {
+                Event::Failed {
+                    id: Some(app.clone()),
+                    err: OpError::new(OpErrorKind::Offline, "test transfer failure"),
+                }
+            });
+            h.draw();
+            h.cx.run_until_parked();
+            assert_eq!(focused_overlay_button(&mut h), Some(focus_before + 1));
+            activate_focused_button(&mut h);
+            if website {
+                assert_eq!(h.sent(), [Command::OpenHomepage(app)]);
+            } else {
+                assert_eq!(h.root(|view, _| view.page.clone()), Page::App(app));
+                assert!(h.sent().is_empty());
+            }
+        }
+    }
+}
+
+#[gpui::test]
+fn same_size_menu_keeps_focus_on_a_surviving_action_at_its_new_position(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    let app = id("patient-partridge");
+    let mut installed = state();
+    installed.apps[1] = card(
+        "patient-partridge",
+        "Patient Partridge",
+        Some("0.3.0"),
+        "0.3.0",
+    );
+    h.push(Event::State(installed));
+    h.root(|view, cx| view.go(Page::AllApps, cx));
+    open_partridge_menu(&mut h);
+    assert!(h
+        .cx
+        .debug_bounds("menu-patient-partridge-Uninstall")
+        .is_some());
+    h.cx.simulate_keystrokes("tab");
+    assert_eq!(focused_overlay_button(&mut h), Some(1)); // Website in [Details, Website, Uninstall].
+
+    let mut offered = state();
+    offered.apps[1].view.actions.uninstall = false;
+    h.push(Event::State(offered));
+    h.draw();
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds("menu-patient-partridge-Open").is_some());
+    assert!(h
+        .cx
+        .debug_bounds("menu-patient-partridge-Uninstall")
+        .is_none());
+    assert_eq!(
+        h.root(|view, _| view.overlay.as_ref().unwrap().handles.len()),
+        3
+    );
+    assert_eq!(focused_overlay_button(&mut h), Some(2)); // Website in [Open, Details, Website].
+    activate_focused_button(&mut h);
+    assert_eq!(h.sent(), [Command::OpenHomepage(app)]);
+}
+
+#[gpui::test]
+fn removing_the_focused_menu_action_returns_focus_without_activating_another(
+    cx: &mut TestAppContext,
+) {
+    let mut h = Harness::new(cx, Locale::En);
+    let app = id("patient-partridge");
+    h.push(Event::State(state()));
+    h.root(|view, cx| view.go(Page::Updates, cx));
+    open_partridge_menu(&mut h);
+    assert_eq!(focused_overlay_button(&mut h), Some(0)); // Open.
+    let restore = h.root(|view, _| view.overlay.as_ref().unwrap().restore.clone());
+
+    h.push(Event::InstallSelected {
+        id: app,
+        release: InstallSelection {
+            installed: Some(ver("0.3.0")),
+            version: ver("0.4.0"),
+            download_bytes: None,
+        },
+    });
+    h.draw();
+    h.cx.run_until_parked();
+    h.root(|view, _| assert!(view.menu.is_none() && view.overlay.is_none()));
+    if let Some(restore) = restore {
+        assert!(h.cx.update(|window, _| restore.is_focused(window)));
+    }
+    activate_focused_button(&mut h);
+    assert!(h.sent().is_empty());
+    assert!(h.root(|view, _| matches!(view.page, Page::Updates)));
 }
 
 #[gpui::test]

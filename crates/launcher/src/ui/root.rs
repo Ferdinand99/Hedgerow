@@ -14,7 +14,8 @@ use gpui::{
 use hedgerow_backend::{AppUpdate, BackendHandle, Command, OpError};
 use hedgerow_catalog::AppId;
 use hedgerow_ui_model::{
-    banner_model, card_model, library, startup_banner, ButtonModel, Locale, PrimaryAction,
+    banner_model, card_model, library, startup_banner, ButtonModel, Locale, MenuAction,
+    PrimaryAction,
 };
 
 use crate::actions::{
@@ -74,8 +75,8 @@ pub struct Overlay {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OverlayKind {
-    Menu(AppId),
-    Sheet,
+    Menu(AppId, Vec<MenuAction>),
+    Sheet(usize),
 }
 
 /// Starts the backend again after it could not be started (see [`RootView::set_restart`]).
@@ -144,7 +145,7 @@ impl RootView {
                     this.menu = None;
                     // The detail button is gone. Let overlay closing focus the window instead.
                     if let Some(overlay) = &mut this.overlay {
-                        if matches!(overlay.kind, OverlayKind::Menu(_)) {
+                        if matches!(overlay.kind, OverlayKind::Menu(..)) {
                             overlay.restore = None;
                         }
                     }

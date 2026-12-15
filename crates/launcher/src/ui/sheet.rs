@@ -28,11 +28,14 @@ impl RootView {
         };
         // Whatever is on top has the keyboard: a sheet before a menu.
         let want = if sheet_open {
-            Some((OverlayKind::Sheet, sheet_stops))
+            Some(OverlayKind::Sheet(sheet_stops))
         } else {
-            menu_card
-                .as_ref()
-                .map(|card| (OverlayKind::Menu(card.id.clone()), card.menu.len()))
+            menu_card.as_ref().map(|card| {
+                OverlayKind::Menu(
+                    card.id.clone(),
+                    card.menu.iter().map(|item| item.action).collect(),
+                )
+            })
         };
         self.sync_overlay(want, window, cx);
         let handles = self
@@ -42,7 +45,7 @@ impl RootView {
             .unwrap_or_default();
 
         let mut layers = Vec::new();
-        if let Some(menu) = menu_card.filter(|_| !sheet_open) {
+        if let Some(menu) = menu_card.filter(|_| !sheet_open && self.menu.is_some()) {
             layers.push(self.render_menu(&menu, &handles, cx));
         }
         if let Some(sheet) = self.render_sheet(&handles, cx) {
@@ -74,20 +77,53 @@ impl RootView {
     /// it there while it is open, and gives it back to where it was when it closes.
     fn sync_overlay(
         &mut self,
-        want: Option<(OverlayKind, usize)>,
+        mut want: Option<OverlayKind>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match (self.overlay.as_ref(), want) {
-            (None, Some((kind, count))) => {
-                let restore = window.focused(cx);
-                self.open_overlay(kind, count, restore, window, cx);
+        if let (
+            Some(Overlay {
+                kind: OverlayKind::Menu(open_id, old_actions),
+                handles,
+                ..
+            }),
+            Some(OverlayKind::Menu(id, actions)),
+        ) = (self.overlay.as_mut(), want.as_ref())
+        {
+            if &*open_id == id && old_actions.as_slice() != actions.as_slice() {
+                // Keep each surviving action's handle, even if its position changed. If the
+                // focused action was removed, close the menu rather than focus a different action.
+                let lost_focus = old_actions
+                    .iter()
+                    .zip(handles.iter())
+                    .any(|(action, handle)| handle.is_focused(window) && !actions.contains(action));
+                if lost_focus {
+                    self.menu = None;
+                    want = None;
+                } else {
+                    *handles = actions
+                        .iter()
+                        .map(|action| {
+                            old_actions
+                                .iter()
+                                .position(|old| old == action)
+                                .map(|index| handles[index].clone())
+                                .unwrap_or_else(|| cx.focus_handle().tab_stop(true))
+                        })
+                        .collect();
+                    old_actions.clone_from(actions);
+                    return;
+                }
             }
-            (Some(open), Some((kind, count)))
-                if open.kind != kind || open.handles.len() != count =>
-            {
+        }
+        match (self.overlay.as_ref(), want) {
+            (None, Some(kind)) => {
+                let restore = window.focused(cx);
+                self.open_overlay(kind, restore, window, cx);
+            }
+            (Some(open), Some(kind)) if open.kind != kind => {
                 let restore = open.restore.clone();
-                self.open_overlay(kind, count, restore, window, cx);
+                self.open_overlay(kind, restore, window, cx);
             }
             (Some(_), None) => {
                 let Some(closed) = self.overlay.take() else {
@@ -115,11 +151,14 @@ impl RootView {
     fn open_overlay(
         &mut self,
         kind: OverlayKind,
-        count: usize,
         restore: Option<FocusHandle>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let count = match &kind {
+            OverlayKind::Menu(_, actions) => actions.len(),
+            OverlayKind::Sheet(stops) => *stops,
+        };
         let handles: Vec<FocusHandle> = (0..count)
             .map(|_| cx.focus_handle().tab_stop(true))
             .collect();
