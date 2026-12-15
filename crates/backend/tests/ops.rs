@@ -624,21 +624,38 @@ fn target_name(app: &hedgerow_catalog::AppEntry, target: Target) -> &str {
     }
 }
 
-fn publish_target(w: &World, seq: u64, target: Target, name: &str) {
-    let mut catalog = catalog(seq);
-    let platform = &mut catalog["apps"][0]["platforms"];
-    match target {
-        Target::WindowsX64 => platform["windows_x86_64"]["exe_name"] = format!("{name}.exe").into(),
-        Target::MacUniversal => platform["darwin_universal"]["bundle_id"] = name.into(),
+struct SignedTargetCatalog {
+    bytes: Vec<u8>,
+    signature: Vec<u8>,
+}
+
+impl SignedTargetCatalog {
+    // Signing opens the encrypted fixture key. Prepare all responses before holding
+    // a worker so that only the ordering of refreshes matters inside a barrier.
+    fn new(seq: u64, target: Target, name: &str) -> Self {
+        let mut catalog = catalog(seq);
+        let platform = &mut catalog["apps"][0]["platforms"];
+        match target {
+            Target::WindowsX64 => {
+                platform["windows_x86_64"]["exe_name"] = format!("{name}.exe").into()
+            }
+            Target::MacUniversal => platform["darwin_universal"]["bundle_id"] = name.into(),
+        }
+        let bytes = bytes_of(&catalog);
+        let signature = sign_catalog(&bytes, primary()).into_bytes();
+        Self { bytes, signature }
     }
-    let bytes = bytes_of(&catalog);
-    let signature = sign_catalog(&bytes, primary()).into_bytes();
-    w.routes
-        .set("/hedgerow.tools/catalog/v1/catalog.json", Reply::Ok(bytes));
-    w.routes.set(
-        "/hedgerow.tools/catalog/v1/catalog.json.sig",
-        Reply::Ok(signature),
-    );
+
+    fn publish(self, w: &World) {
+        w.routes.set(
+            "/hedgerow.tools/catalog/v1/catalog.json",
+            Reply::Ok(self.bytes),
+        );
+        w.routes.set(
+            "/hedgerow.tools/catalog/v1/catalog.json.sig",
+            Reply::Ok(self.signature),
+        );
+    }
 }
 
 fn target_manifest(w: &World, target: Target) -> Vec<u8> {
@@ -660,7 +677,7 @@ fn target_manifest(w: &World, target: Target) -> Vec<u8> {
 
 fn hold_manifest(
     w: &World,
-    target: Target,
+    bytes: Vec<u8>,
 ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
@@ -669,7 +686,7 @@ fn hold_manifest(
         Reply::Held {
             started: started.clone(),
             release: release.clone(),
-            bytes: target_manifest(w, target),
+            bytes,
         },
     );
     (started, release)
@@ -769,10 +786,12 @@ async fn assert_late_mutation_looks_up_replacement(target: Target, installing: b
             }
         }
     }));
+    let rotated = SignedTargetCatalog::new(1001, target, REPLACEMENT);
+    let manifest = installing.then(|| target_manifest(&w, target));
     let release = start_held_mutation(&w, installing).await;
-    publish_target(&w, 1001, target, REPLACEMENT);
-    let delayed_manifest = if installing {
-        let (requested, release) = hold_manifest(&w, target);
+    rotated.publish(&w);
+    let delayed_manifest = if let Some(manifest) = manifest {
+        let (requested, release) = hold_manifest(&w, manifest);
         w.send(Command::Refresh);
         wait_for_signal(&requested).await;
         Some(release)
@@ -819,9 +838,10 @@ async fn changes_to_the_other_platform_do_not_invalidate_a_late_app_operation() 
     ] {
         for installing in [true, false] {
             let w = target_world(target).await;
+            let rotated = SignedTargetCatalog::new(1001, other, REPLACEMENT);
             let release = start_held_mutation(&w, installing).await;
             w.set_clock("2026-12-14T01:00:00Z");
-            publish_target(&w, 1001, other, REPLACEMENT);
+            rotated.publish(&w);
             let overlapping = refresh_apps(&w).await;
             assert_eq!(
                 overlapping.update_check.status,
@@ -884,9 +904,13 @@ async fn an_old_replacement_observation_cannot_certify_a_target_that_returns() {
             _ => Ok(original),
         }
     }));
+    let replacement = SignedTargetCatalog::new(1001, target, REPLACEMENT);
+    let third = SignedTargetCatalog::new(1002, target, THIRD_TARGET);
+    let returning = SignedTargetCatalog::new(1003, target, REPLACEMENT);
+    let manifest = target_manifest(&w, target);
     let release_worker = start_held_mutation(&w, false).await;
     w.set_clock("2026-12-14T01:00:00Z");
-    publish_target(&w, 1001, target, REPLACEMENT);
+    replacement.publish(&w);
     assert_eq!(refresh_apps(&w).await.update_check.last_success, initial);
     hold_next.store(true, Ordering::SeqCst);
     release_worker.send(()).unwrap();
@@ -894,11 +918,11 @@ async fn an_old_replacement_observation_cannot_certify_a_target_that_returns() {
 
     present.store(false, Ordering::SeqCst);
     w.set_clock("2026-12-14T02:00:00Z");
-    publish_target(&w, 1002, target, THIRD_TARGET);
+    third.publish(&w);
     assert_eq!(refresh_apps(&w).await.update_check.last_success, initial);
     w.set_clock("2026-12-14T03:00:00Z");
-    publish_target(&w, 1003, target, REPLACEMENT);
-    let (requested, release_manifest) = hold_manifest(&w, target);
+    returning.publish(&w);
+    let (requested, release_manifest) = hold_manifest(&w, manifest.clone());
     w.send(Command::Refresh);
     wait_for_signal(&requested).await;
 
@@ -923,8 +947,7 @@ async fn an_old_replacement_observation_cannot_certify_a_target_that_returns() {
     assert!(!failed_check.update_check.checked.contains(&id(NN)));
     assert!(failed_check.apps[0].install_location.is_none());
 
-    w.routes
-        .set(NEWT_LATEST, Reply::Ok(target_manifest(&w, target)));
+    w.routes.set(NEWT_LATEST, Reply::Ok(manifest));
     w.set_clock("2026-12-14T04:00:00Z");
     let verified = refresh_apps(&w).await;
     assert_eq!(verified.apps[0].view.status, AppStatus::NotInstalled);
@@ -948,6 +971,9 @@ async fn assert_returning_target_rejects_pending_detection(mutation: bool) {
     let target = Target::WindowsX64;
     let w = target_world(target).await;
     let initial = refresh_apps(&w).await.update_check.last_success;
+    let replacement = SignedTargetCatalog::new(1001, target, REPLACEMENT);
+    let returning = SignedTargetCatalog::new(1002, target, "nimble-newt");
+    let manifest = target_manifest(&w, target);
     let release_worker = mutation.then(|| hold_mutation(&w));
     if let Some((started, _)) = &release_worker {
         w.send(Command::Install(id(NN)));
@@ -980,11 +1006,11 @@ async fn assert_returning_target_rejects_pending_detection(mutation: bool) {
     wait_for_signal(&captured).await;
 
     w.fake.set_installation(None);
-    publish_target(&w, 1001, target, REPLACEMENT);
+    replacement.publish(&w);
     refresh_apps(&w).await;
     w.set_clock("2026-12-14T03:00:00Z");
-    publish_target(&w, 1002, target, "nimble-newt");
-    let (requested, release_manifest) = hold_manifest(&w, target);
+    returning.publish(&w);
+    let (requested, release_manifest) = hold_manifest(&w, manifest);
     w.send(Command::Refresh);
     wait_for_signal(&requested).await;
     release_detection.send(()).unwrap();
