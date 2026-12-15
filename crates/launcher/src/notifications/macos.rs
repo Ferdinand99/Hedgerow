@@ -24,12 +24,19 @@ pub(super) fn start(_: &App) -> Adapter {
     if let Err(error) = std::thread::Builder::new()
         .name("hedgerow-notifications".into())
         .spawn(move || {
-            let center = autoreleasepool(|_| UNUserNotificationCenter::currentNotificationCenter());
+            let mut center = None;
             let mut prompted = false;
             while let Ok(request) = requests.recv_blocking() {
                 autoreleasepool(|_| match request {
                     Request::Post(post) => {
-                        let accepted = submit(&center, &post, &mut prompted);
+                        let accepted = if post.cancelled.load(Ordering::Acquire) {
+                            false
+                        } else {
+                            let center = center.get_or_insert_with(
+                                UNUserNotificationCenter::currentNotificationCenter,
+                            );
+                            submit(center, &post, &mut prompted)
+                        };
                         let result = if accepted {
                             Response::Accepted(post.ticket)
                         } else {
@@ -38,9 +45,11 @@ pub(super) fn start(_: &App) -> Adapter {
                         let _ = responses.try_send(result);
                     }
                     Request::Dismiss(key) => {
-                        let ids = NSArray::from_retained_slice(&[NSString::from_str(&key)]);
-                        center.removePendingNotificationRequestsWithIdentifiers(&ids);
-                        center.removeDeliveredNotificationsWithIdentifiers(&ids);
+                        if let Some(center) = &center {
+                            let ids = NSArray::from_retained_slice(&[NSString::from_str(&key)]);
+                            center.removePendingNotificationRequestsWithIdentifiers(&ids);
+                            center.removeDeliveredNotificationsWithIdentifiers(&ids);
+                        }
                     }
                 });
             }
