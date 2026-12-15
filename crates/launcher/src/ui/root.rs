@@ -5,11 +5,12 @@
 //! has the state of the navigation and what the buttons do. Everything that changes anything goes
 //! to the backend as a [`Command`]; nothing here touches the system.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{
     div, point, prelude::*, px, App, Context, Entity, FocusHandle, FontWeight, Pixels, Point,
-    ScrollHandle, Subscription, Window,
+    ScrollHandle, Subscription, Window, WindowHandle,
 };
 use hedgerow_backend::{AppUpdate, BackendHandle, Command, OpError};
 use hedgerow_catalog::AppId;
@@ -94,6 +95,11 @@ pub enum OverlayKind {
 /// Starts the backend again after it could not be started (see [`RootView::set_restart`]).
 pub type RestartBackend = fn() -> Result<BackendHandle, OpError>;
 
+struct BackendRestart {
+    run: RestartBackend,
+    profile: Option<(PathBuf, WindowHandle<RootView>)>,
+}
+
 /// How long a news slide stays before the next comes.
 const CAROUSEL_EVERY: Duration = Duration::from_secs(7);
 
@@ -102,7 +108,7 @@ pub struct RootView {
     pub(crate) theme: Theme,
     pub(crate) model: Entity<LauncherModel>,
     commands: async_channel::Sender<Command>,
-    restart: Option<RestartBackend>,
+    restart: Option<BackendRestart>,
     pub(crate) page: Page,
     /// Where the page of an app goes back to.
     pub(crate) back_to: Page,
@@ -261,8 +267,12 @@ impl RootView {
 
     /// Tells the window how to start the backend again, for the "Try again" of a backend that
     /// could not start.
-    pub fn set_restart(&mut self, restart: RestartBackend) {
-        self.restart = Some(restart);
+    pub fn set_restart(
+        &mut self,
+        run: RestartBackend,
+        profile: Option<(PathBuf, WindowHandle<RootView>)>,
+    ) {
+        self.restart = Some(BackendRestart { run, profile });
     }
 
     /// The banner for the state of the catalog, if there is one (read by the tests).
@@ -424,14 +434,31 @@ impl RootView {
     }
 
     fn restart_backend(&mut self, cx: &mut Context<Self>) {
-        let Some(restart) = self.restart else { return };
-        match restart() {
+        let Some(restart) = &self.restart else { return };
+        match (restart.run)() {
             Ok(handle) => {
+                let profile = self.restart.take().and_then(|restart| restart.profile);
+                if let Some((directory, window)) = profile {
+                    self.locale = crate::setup_production_services(directory, self.locale, cx);
+                    cx.defer(move |cx| {
+                        let _ = window.update(cx, |root, window, cx| {
+                            root.theme = crate::preferences::theme(window.appearance(), cx);
+                            #[cfg(target_os = "macos")]
+                            cx.set_menus(crate::actions::app_menus(
+                                root.locale,
+                                !root.model.read(cx).self_update.is_busy(),
+                            ));
+                            cx.notify();
+                        });
+                        crate::background::attach(window, false, cx);
+                    });
+                }
                 self.commands = handle.commands;
                 if let Some(preferences) = crate::preferences::current(cx) {
                     self.send(Command::SetCatalogInterval(preferences.interval), cx);
                 }
                 self.model.update(cx, |model, cx| {
+                    model.locale = self.locale;
                     model.startup_error = None;
                     model.refreshing = true;
                     cx.notify();

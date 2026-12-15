@@ -130,7 +130,7 @@ fn can_hide(preferred: bool, reachable: bool) -> bool {
 }
 
 pub fn setup(directory: PathBuf, locale: Locale, cx: &mut App) {
-    if !cfg!(any(windows, target_os = "macos")) {
+    if !cfg!(any(windows, target_os = "macos", test)) || cx.try_global::<Background>().is_some() {
         return;
     }
     let preferred = marker(&directory.join(PREFERENCE)).unwrap_or(false);

@@ -22,6 +22,7 @@ mod smoke;
 mod theme;
 mod ui;
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{
@@ -79,22 +80,32 @@ fn main() {
     app.on_reopen(background::reopen);
     app.run(move |cx: &mut App| {
         let mut locale = locale;
-        if startup_error.is_none() {
+        let retry_profile = if startup_error.is_some() {
+            background_dir
+        } else {
             if let Some(directory) = background_dir {
-                cx.set_app_identity("net.opland.hedgerow.desktop", "Hedgerow");
-                let preferences = preferences::setup(&directory, locale, cx);
-                locale = preferences.locale(locale);
-                let _ = backend
-                    .commands
-                    .try_send(Command::SetCatalogInterval(preferences.interval));
-                favorites::setup(&directory, cx);
-                history::setup(&directory, cx);
-                notifications::setup(&directory, preferences.notifications, cx);
-                background::setup(directory, locale, cx);
+                locale = setup_production_services(directory, locale, cx);
+                if let Some(preferences) = preferences::current(cx) {
+                    let _ = backend
+                        .commands
+                        .try_send(Command::SetCatalogInterval(preferences.interval));
+                }
             }
-        }
-        start(locale, backend, startup_error, cx);
+            None
+        };
+        start(locale, backend, startup_error, retry_profile, cx);
     });
+}
+
+fn setup_production_services(directory: PathBuf, system_locale: Locale, cx: &mut App) -> Locale {
+    cx.set_app_identity("net.opland.hedgerow.desktop", "Hedgerow");
+    let preferences = preferences::setup(&directory, system_locale, cx);
+    let locale = preferences.locale(system_locale);
+    favorites::setup(&directory, cx);
+    history::setup(&directory, cx);
+    notifications::setup(&directory, preferences.notifications, cx);
+    background::setup(directory, locale, cx);
+    locale
 }
 
 /// Norwegian when the system language is Norwegian, else English.
@@ -225,7 +236,13 @@ fn window_options(locale: Locale, cx: &mut App) -> WindowOptions {
     }
 }
 
-fn start(locale: Locale, backend: BackendHandle, startup_error: Option<OpError>, cx: &mut App) {
+fn start(
+    locale: Locale,
+    backend: BackendHandle,
+    startup_error: Option<OpError>,
+    retry_profile: Option<PathBuf>,
+    cx: &mut App,
+) {
     assets::load_fonts(cx);
     actions::bind_keys(cx);
     // gpui does not ask the system for less movement; the launcher does.
@@ -271,7 +288,8 @@ fn start(locale: Locale, backend: BackendHandle, startup_error: Option<OpError>,
         LauncherModel::pump(&model, events, cx);
         cx.new(|cx| {
             let mut root = RootView::new(locale, model, commands, window, cx);
-            root.set_restart(restart_backend);
+            let profile = retry_profile.zip(window.window_handle().downcast::<RootView>());
+            root.set_restart(restart_backend, profile);
             root
         })
     });

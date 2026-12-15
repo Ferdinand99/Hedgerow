@@ -1940,6 +1940,53 @@ fn a_menu_takes_the_keyboard_on_its_first_entry(cx: &mut TestAppContext) {
     assert_eq!(focused_overlay_button(&mut h), Some(count - 1));
 }
 
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn startup_retry_attaches_the_existing_window_using_the_saved_background_preference(
+    cx: &mut TestAppContext,
+) {
+    fn restart() -> Result<hedgerow_backend::BackendHandle, OpError> {
+        let (commands, _command_rx) = async_channel::unbounded();
+        let (_event_tx, events) = async_channel::unbounded();
+        Ok(hedgerow_backend::BackendHandle { commands, events })
+    }
+
+    let mut h = Harness::new(cx, Locale::En);
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    std::fs::create_dir(first.path().join("background-mode")).unwrap();
+    h.model.update(h.cx, |model, _| {
+        model.startup_error = Some(OpError::new(OpErrorKind::PermissionDenied, "test"));
+    });
+    let window = h.cx.update(|window, cx| {
+        assert!(crate::background::status(cx).is_none());
+        window.window_handle().downcast::<RootView>().unwrap()
+    });
+    h.root(|root, cx| {
+        root.set_restart(restart, Some((first.path().to_owned(), window)));
+        root.on_retry(cx);
+    });
+    h.cx.run_until_parked();
+    h.cx.update(|_, cx| {
+        assert_eq!(crate::background::status(cx), Some((true, false)));
+        assert!(crate::preferences::current(cx).is_some());
+        // A subsequent attempt to initialize and attach must leave the live service intact.
+        crate::background::setup(second.path().to_owned(), Locale::Nb, cx);
+        crate::background::attach(window, true, cx);
+        assert_eq!(crate::background::status(cx), Some((true, false)));
+        assert!(!crate::background::is_hidden(cx));
+    });
+    h.model
+        .read_with(h.cx, |model, _| assert!(model.startup_error.is_none()));
+
+    let request = first.path().join("reopen-window");
+    std::fs::create_dir(&request).unwrap();
+    h.cx.executor()
+        .advance_clock(std::time::Duration::from_millis(250));
+    h.cx.run_until_parked();
+    assert!(!request.exists());
+}
+
 #[gpui::test]
 fn a_backend_that_could_not_start_shows_a_banner_that_stays_and_try_again_starts_it(
     cx: &mut TestAppContext,
@@ -1957,7 +2004,7 @@ fn a_backend_that_could_not_start_shows_a_banner_that_stays_and_try_again_starts
     h.model.update(h.cx, |m, _| {
         m.startup_error = Some(OpError::new(OpErrorKind::PermissionDenied, "x"))
     });
-    h.root(|v, _| v.set_restart(restart));
+    h.root(|v, _| v.set_restart(restart, None));
     let banner = h.root(|v, cx| v.banner(cx)).unwrap();
     assert_eq!(banner.kind, BannerKind::StartFailed);
     assert!(banner.text.contains("could not start"));
