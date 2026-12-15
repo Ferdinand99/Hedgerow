@@ -49,6 +49,25 @@ pub struct BundleInfo {
 /// is `CFBundleShortVersionString` or, when that is missing, `CFBundleVersion`. A version with
 /// fewer than three numbers (`1.2`) is read as `1.2.0`.
 pub fn read_bundle_info(app: &Path) -> Result<BundleInfo, PlatformError> {
+    let value = read_bundle_plist(app)?;
+    let bad = |why: &str| PlatformError::Io(format!("{}: {why}", app.display()));
+    let dict = value
+        .as_dictionary()
+        .ok_or_else(|| bad("it is not a dictionary"))?;
+    let text = |key: &str| dict.get(key).and_then(|v| v.as_string());
+    let bundle_id = text("CFBundleIdentifier")
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| bad("it has no CFBundleIdentifier"))?
+        .to_string();
+    let version_text = text("CFBundleShortVersionString")
+        .or_else(|| text("CFBundleVersion"))
+        .ok_or_else(|| bad("it has no version"))?;
+    let version = parse_version(version_text)
+        .ok_or_else(|| bad(&format!("{version_text:?} is not a version")))?;
+    Ok(BundleInfo { bundle_id, version })
+}
+
+fn read_bundle_plist(app: &Path) -> Result<plist::Value, PlatformError> {
     let path = app.join("Contents").join("Info.plist");
     // A plain file only: opening a pipe would wait for ever, and a link is not what an app has.
     let meta = fs::symlink_metadata(&path)?;
@@ -74,23 +93,8 @@ pub fn read_bundle_info(app: &Path) -> Result<BundleInfo, PlatformError> {
             path.display()
         )));
     }
-    let bad = |why: &str| PlatformError::Io(format!("{}: {why}", path.display()));
-    let value =
-        plist::Value::from_reader(std::io::Cursor::new(bytes)).map_err(|e| bad(&e.to_string()))?;
-    let dict = value
-        .as_dictionary()
-        .ok_or_else(|| bad("it is not a dictionary"))?;
-    let text = |key: &str| dict.get(key).and_then(|v| v.as_string());
-    let bundle_id = text("CFBundleIdentifier")
-        .filter(|id| !id.is_empty())
-        .ok_or_else(|| bad("it has no CFBundleIdentifier"))?
-        .to_string();
-    let version_text = text("CFBundleShortVersionString")
-        .or_else(|| text("CFBundleVersion"))
-        .ok_or_else(|| bad("it has no version"))?;
-    let version = parse_version(version_text)
-        .ok_or_else(|| bad(&format!("{version_text:?} is not a version")))?;
-    Ok(BundleInfo { bundle_id, version })
+    plist::Value::from_reader(std::io::Cursor::new(bytes))
+        .map_err(|e| PlatformError::Io(format!("{}: {e}", path.display())))
 }
 
 /// `1.2.3`, and also `1.2` and `1` (read as `1.2.0` and `1.0.0`), with a pre-release and build
@@ -615,6 +619,116 @@ impl MacPlatform {
     }
 }
 
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn repair_identity(path: &Path) -> Result<(u64, u64), PlatformError> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_dir() {
+        return Err(PlatformError::NotManagedByLauncher);
+    }
+    Ok((meta.dev(), meta.ino()))
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn verify_repair_executable(bundle: &Path) -> Result<(), PlatformError> {
+    use std::os::unix::fs::PermissionsExt;
+    let contents = bundle.join("Contents");
+    let programs = contents.join("MacOS");
+    for dir in [bundle, &contents, &programs] {
+        repair_identity(dir)?;
+    }
+    let plist = read_bundle_plist(bundle)?;
+    let name = plist
+        .as_dictionary()
+        .and_then(|d| d.get("CFBundleExecutable"))
+        .and_then(|v| v.as_string())
+        .filter(|name| {
+            !name.is_empty()
+                && !matches!(*name, "." | "..")
+                && !name.contains(['/', '\\', ':', '\0'])
+        })
+        .ok_or_else(|| PlatformError::Io("bundle has no plain executable name".into()))?;
+    let path = programs.join(name);
+    let meta = fs::symlink_metadata(&path)?;
+    if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+        return Err(PlatformError::Io(
+            "bundle executable is missing or unusable".into(),
+        ));
+    }
+    let mut magic = [0; 4];
+    fs::File::open(path)?.read_exact(&mut magic)?;
+    if !matches!(
+        u32::from_be_bytes(magic),
+        0xfeedfacf | 0xcffaedfe | 0xcafebabe | 0xcafebabf
+    ) {
+        return Err(PlatformError::Io(
+            "bundle executable has no supported Mach-O header".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The backup is outside the staging namespace that startup sweeps. If a process stops after
+/// exchange, both the new target and the old bundle in the retained directory remain available.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn exchange_repair(
+    staged: &Path,
+    target: &Path,
+    swap: impl Fn(&Path, &Path) -> Result<(), PlatformError>,
+    verify: impl Fn(&Path) -> Result<(), PlatformError>,
+) -> Result<(), PlatformError> {
+    verify_repair_executable(staged)?;
+    let prior = repair_identity(target)?;
+    let candidate = repair_identity(staged)?;
+    let parent = target.parent().ok_or(PlatformError::NotSupported)?;
+    let recovery = tempfile::Builder::new()
+        .prefix(".hedgerow-repair-")
+        .tempdir_in(parent)?;
+    let parked = recovery.path().join("bundle");
+    fs::rename(staged, &parked)?;
+    let recovery = recovery.keep();
+    let matches =
+        |path: &Path, expected| repair_identity(path).is_ok_and(|actual| actual == expected);
+    let retained = |error: PlatformError| {
+        PlatformError::Io(format!(
+            "{error}; repair files retained in {}",
+            recovery.display()
+        ))
+    };
+    if !matches(target, prior) || !matches(&parked, candidate) {
+        return Err(retained(PlatformError::NotManagedByLauncher));
+    }
+    if let Err(error) = swap(&parked, target) {
+        if matches(target, prior) && matches(&parked, candidate) {
+            let _ = fs::remove_dir_all(&recovery);
+            return Err(error);
+        }
+        return Err(retained(error));
+    }
+    let result = if matches(target, candidate) && matches(&parked, prior) {
+        verify(target)
+    } else {
+        Err(PlatformError::NotManagedByLauncher)
+    };
+    if let Err(error) = result {
+        if matches(target, candidate)
+            && matches(&parked, prior)
+            && swap(&parked, target).is_ok()
+            && matches(target, prior)
+            && matches(&parked, candidate)
+        {
+            let _ = fs::remove_dir_all(&recovery);
+            return Err(error);
+        }
+        return Err(retained(error));
+    }
+    if !matches(target, candidate) || !matches(&parked, prior) {
+        return Err(retained(PlatformError::NotManagedByLauncher));
+    }
+    let _ = fs::remove_dir_all(&recovery);
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 fn rename_bundle(staged: &Path, target: &Path, flag: u32) -> Result<(), PlatformError> {
     use std::ffi::{c_char, c_int, c_uint, CString};
@@ -752,7 +866,28 @@ impl crate::types::Platform for MacPlatform {
                 // A failed or unsupported exchange leaves the original at its place. There is
                 // no fallback to removing it first. Both entries are on the same volume.
                 const RENAME_SWAP: u32 = 0x0000_0002;
-                rename_bundle(staged, target, RENAME_SWAP)
+                exchange_repair(
+                    staged,
+                    target,
+                    |from, to| rename_bundle(from, to, RENAME_SWAP),
+                    |placed| {
+                        verify_repair_executable(placed)?;
+                        let info = read_bundle_info(placed)?;
+                        if info.bundle_id != mac.bundle_id
+                            || !info.version.cmp_precedence(&approved).is_eq()
+                        {
+                            return Err(PlatformError::IdentityMismatch {
+                                expected: format!("{} {}", mac.bundle_id, approved),
+                                found: format!("{} {}", info.bundle_id, info.version),
+                            });
+                        }
+                        let detected = self.detect_impl(app)?.ok_or(PlatformError::NotSupported)?;
+                        if detected.location != placed || detected.managed != Managed::ByLauncher {
+                            return Err(PlatformError::NotManagedByLauncher);
+                        }
+                        Ok(())
+                    },
+                )
             },
         )?;
         Ok(Installation {
@@ -828,5 +963,93 @@ mod native_bundle_rename_tests {
         rename_bundle(&staged, &target, 0x0000_0002).unwrap();
         assert_eq!(fs::read(target.join("new")).unwrap(), b"staged");
         assert_eq!(fs::read(staged.join("old")).unwrap(), b"existing");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod repair_tests {
+    use super::*;
+    use std::{cell::Cell, os::unix::fs::PermissionsExt};
+
+    fn bundle(path: &Path, with_exec: bool) {
+        fs::create_dir_all(path.join("Contents/MacOS")).unwrap();
+        fs::write(
+            path.join("Contents/Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>CFBundleExecutable</key><string>App</string></dict></plist>"#,
+        )
+        .unwrap();
+        if with_exec {
+            let exe = path.join("Contents/MacOS/App");
+            fs::write(&exe, [0xcf, 0xfa, 0xed, 0xfe]).unwrap();
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn missing_executable_leaves_original_and_data_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("new");
+        let target = dir.path().join("old");
+        bundle(&staged, false);
+        bundle(&target, true);
+        fs::write(dir.path().join("data"), b"user").unwrap();
+        let before = repair_identity(&target).unwrap();
+        assert!(exchange_repair(
+            &staged,
+            &target,
+            |_, _| panic!("unexpected exchange"),
+            |_| Ok(())
+        )
+        .is_err());
+        assert_eq!(repair_identity(&target).unwrap(), before);
+        assert_eq!(fs::read(dir.path().join("data")).unwrap(), b"user");
+    }
+
+    #[test]
+    fn final_read_failure_restores_or_retains_the_original() {
+        for fail_rollback in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let staged = dir.path().join("new");
+            let target = dir.path().join("old");
+            bundle(&staged, true);
+            bundle(&target, true);
+            let before = repair_identity(&target).unwrap();
+            let exchange_count = Cell::new(0);
+            let swap = |from: &Path, to: &Path| {
+                if exchange_count.replace(exchange_count.get() + 1) == 1 && fail_rollback {
+                    return Err(PlatformError::Io("synthetic rollback failure".into()));
+                }
+                let temporary = dir.path().join("exchange");
+                fs::rename(to, &temporary)?;
+                fs::rename(from, to)?;
+                fs::rename(temporary, from)?;
+                Ok(())
+            };
+            assert!(
+                exchange_repair(&staged, &target, swap, |_| Err(PlatformError::Io(
+                    "synthetic final read failure".into()
+                )))
+                .is_err()
+            );
+            if fail_rollback {
+                let recovery = fs::read_dir(dir.path())
+                    .unwrap()
+                    .flatten()
+                    .find(|entry| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with(".hedgerow-repair-")
+                    })
+                    .unwrap();
+                assert_eq!(
+                    repair_identity(&recovery.path().join("bundle")).unwrap(),
+                    before
+                );
+            } else {
+                assert_eq!(repair_identity(&target).unwrap(), before);
+            }
+        }
     }
 }
