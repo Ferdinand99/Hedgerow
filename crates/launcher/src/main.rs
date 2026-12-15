@@ -13,6 +13,7 @@ mod background;
 mod demo;
 mod model;
 mod motion;
+mod notifications;
 mod preferences;
 #[cfg(feature = "smoke")]
 mod smoke;
@@ -83,6 +84,7 @@ fn main() {
                 let _ = backend
                     .commands
                     .try_send(Command::SetCatalogInterval(preferences.interval));
+                notifications::setup(&directory, preferences.notifications, cx);
                 background::setup(directory, locale, cx);
             }
         }

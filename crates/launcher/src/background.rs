@@ -279,11 +279,19 @@ pub fn should_close(window: &mut Window, cx: &mut App) -> bool {
 }
 
 pub fn reopen(cx: &mut App) {
+    show_page(None, cx);
+}
+
+pub fn open_updates(cx: &mut App) {
+    show_page(Some(Page::Updates), cx);
+}
+
+fn show_page(page: Option<Page>, cx: &mut App) {
     if let Some(handle) = cx
         .try_global::<Background>()
         .and_then(|background| background.window)
     {
-        show(handle, None, cx);
+        show(handle, page, cx);
     }
 }
 
@@ -386,7 +394,7 @@ fn tick(cx: &mut App) -> bool {
     }
     match action {
         Some(MenuAction::Open) => show(handle, None, cx),
-        Some(MenuAction::Updates) => show(handle, Some(Page::Updates), cx),
+        Some(MenuAction::Updates) => open_updates(cx),
         Some(MenuAction::Settings) => show(handle, Some(Page::Settings), cx),
         Some(MenuAction::Check) if can_check => {
             let _ = handle.update(cx, |root, _, cx| root.on_retry(cx));
@@ -397,6 +405,7 @@ fn tick(cx: &mut App) -> bool {
         }
         _ => {}
     }
+    crate::notifications::poll(handle, cx);
     true
 }
 

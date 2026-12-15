@@ -30,6 +30,7 @@ impl RootView {
                     !self.model.read(cx).self_update.is_busy(),
                 ));
                 crate::background::set_locale(locale, cx);
+                crate::notifications::set_enabled(preferences.notifications, true, cx);
                 self.send(Command::SetCatalogInterval(preferences.interval), cx);
             }
             Err(error) => {
@@ -269,6 +270,21 @@ impl RootView {
                     ],
                 ))
             })
+            .when_some(
+                preferences::current(cx).filter(|_| crate::notifications::supported()),
+                |page, preferences| {
+                    page.child(section(
+                        t(locale, "notifications.title"),
+                        vec![self.preference_row(
+                            "notifications.preference",
+                            preferences.notifications,
+                            [(false, "notifications.off"), (true, "notifications.on")],
+                            |prefs, next| prefs.notifications = next,
+                            cx,
+                        )],
+                    ))
+                },
+            )
             .child(section(t(locale, "settings.catalog"), catalog_rows))
             .when_some(
                 crate::background::status(cx),
