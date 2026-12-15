@@ -11,12 +11,14 @@ use std::ptr;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Security::{
-    GetFileSecurityW, GetSecurityDescriptorControl, GetSecurityDescriptorDacl, SetFileSecurityW,
-    ACL, DACL_SECURITY_INFORMATION, OBJECT_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    GetFileSecurityW, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
+    GetSecurityDescriptorGroup, GetSecurityDescriptorOwner, SetFileSecurityW, ACL,
+    DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, OBJECT_SECURITY_INFORMATION,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
 };
 use windows::Win32::Storage::FileSystem::{
-    FileRenameInfo, GetFileInformationByHandle, SetFileInformationByHandle,
-    BY_HANDLE_FILE_INFORMATION, FILE_RENAME_INFO,
+    FileIdInfo, FileRenameInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO, FILE_RENAME_INFO,
 };
 
 use hedgerow_catalog::AppEntry;
@@ -42,8 +44,8 @@ const ATTRIBUTE_DIRECTORY: u32 = 0x10;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Identity {
-    volume: u32,
-    index: u64,
+    volume: u64,
+    index: [u8; 16],
     created: u64,
 }
 
@@ -100,9 +102,19 @@ fn identity(file: &File, directory: bool) -> io::Result<Identity> {
             "repair path is not a plain unlinked entry",
         ));
     }
+    let mut file_id = FILE_ID_INFO::default();
+    unsafe {
+        GetFileInformationByHandleEx(
+            handle(file),
+            FileIdInfo,
+            (&mut file_id as *mut FILE_ID_INFO).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    }
+    .map_err(sys)?;
     Ok(Identity {
-        volume: info.dwVolumeSerialNumber,
-        index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        volume: file_id.VolumeSerialNumber,
+        index: file_id.FileId.Identifier,
         created: (u64::from(info.ftCreationTime.dwHighDateTime) << 32)
             | u64::from(info.ftCreationTime.dwLowDateTime),
     })
@@ -198,7 +210,9 @@ impl Access {
     fn read(path: &Path) -> io::Result<Self> {
         let name = wide(path.as_os_str());
         let mut length = 0;
-        let flag = DACL_SECURITY_INFORMATION.0;
+        let flag = DACL_SECURITY_INFORMATION.0
+            | OWNER_SECURITY_INFORMATION.0
+            | GROUP_SECURITY_INFORMATION.0;
         // The first call asks for the required size.
         unsafe { GetFileSecurityW(PCWSTR(name.as_ptr()), flag, None, 0, &mut length) };
         if !(1..=65_536).contains(&length) {
@@ -211,12 +225,16 @@ impl Access {
         let mut acl: *mut ACL = ptr::null_mut();
         let mut present = windows::core::BOOL(0);
         let mut defaulted = windows::core::BOOL(0);
+        let mut user = PSID(ptr::null_mut());
+        let mut group = PSID(ptr::null_mut());
         unsafe {
             GetFileSecurityW(PCWSTR(name.as_ptr()), flag, Some(sd), length, &mut length)
                 .ok()
                 .map_err(sys)?;
             GetSecurityDescriptorControl(sd, &mut control, &mut revision).map_err(sys)?;
             GetSecurityDescriptorDacl(sd, &mut present, &mut acl, &mut defaulted).map_err(sys)?;
+            GetSecurityDescriptorOwner(sd, &mut user, &mut defaulted).map_err(sys)?;
+            GetSecurityDescriptorGroup(sd, &mut group, &mut defaulted).map_err(sys)?;
         }
         if !present.as_bool() || acl.is_null() {
             return Err(io::Error::other("repair requires a non-null DACL"));
@@ -233,7 +251,24 @@ impl Access {
         }
         let bytes = unsafe { std::slice::from_raw_parts(acl.cast::<u8>(), acl_size) };
         let protected = control & 0x1000 != 0;
-        let digest = format!("{:x}:{protected}", Sha256::digest(bytes));
+        let mut digest = Sha256::new();
+        for sid in [user, group] {
+            let offset = (sid.0 as usize)
+                .checked_sub(data.as_ptr() as usize)
+                .ok_or_else(|| io::Error::other("invalid security principal location"))?;
+            if offset.saturating_add(8) > length as usize {
+                return Err(io::Error::other("invalid security principal header"));
+            }
+            let sid = sid.0.cast::<u8>();
+            let sid_size = 8 + 4 * usize::from(unsafe { *sid.add(1) });
+            if offset.saturating_add(sid_size) > length as usize {
+                return Err(io::Error::other("invalid security principal"));
+            }
+            digest.update([sid_size as u8]);
+            digest.update(unsafe { std::slice::from_raw_parts(sid, sid_size) });
+        }
+        digest.update(bytes);
+        let digest = format!("{:x}:{protected}", digest.finalize());
         Ok(Self {
             data,
             hash: digest,
@@ -416,9 +451,7 @@ fn retire(root: &Path, pinned: File) -> Result<(), PlatformError> {
 
 fn remove_by_handle(file: &File) -> io::Result<()> {
     use windows::Win32::Storage::FileSystem::{FileDispositionInfo, FILE_DISPOSITION_INFO};
-    let data = FILE_DISPOSITION_INFO {
-        DeleteFile: true.into(),
-    };
+    let data = FILE_DISPOSITION_INFO { DeleteFile: true };
     // Mark the exact opened file for deletion when the handle closes.
     unsafe {
         SetFileInformationByHandle(
