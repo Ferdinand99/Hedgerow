@@ -767,6 +767,17 @@ pub fn start(scenario: &str) -> BackendHandle {
                     }
                     _ => {}
                 }
+                if let Command::Update(update) = &command {
+                    let offered = current.apps.iter().any(|card| {
+                        card.entry.id == update.id
+                            && matches!(&card.view.status, AppStatus::UpdateAvailable { latest, .. }
+                                if latest == &update.version)
+                    });
+                    if !offered {
+                        let _ = event_tx.try_send(Event::AppOfferChanged(update.id.clone()));
+                        continue;
+                    }
+                }
                 if let Command::Install(id) | Command::Update(AppUpdate { id, .. }) = command {
                     let selected = announce_demo_release(&current, &id, &event_tx);
                     for step in 1..=10u64 {
@@ -789,6 +800,11 @@ pub fn start(scenario: &str) -> BackendHandle {
                     if matches!(fixture, "overview" | "queue") {
                         complete_overview_update(&mut current, &id);
                         let _ = event_tx.try_send(Event::State(current.clone()));
+                        if let Some(release) = selected {
+                            if queue.state.resolve_individual_update(&id, &release.version) {
+                                queue.publish(&event_tx);
+                            }
+                        }
                     }
                     let _ = event_tx.try_send(Event::Done { id });
                 }
@@ -1136,6 +1152,62 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    #[test]
+    fn an_individual_update_clears_the_failed_result_in_the_partial_queue_demo() {
+        use hedgerow_ui_model::{queue_view, t, Locale};
+        let handle = start("queue-partial");
+        let _ = next_state(&handle.events);
+        let Event::UpdateQueue(partial) = next_event(&handle.events) else {
+            panic!("the demo starts with a finished queue");
+        };
+        let failed = partial.items[1].update.clone();
+        let before = queue_view(&partial, ToString::to_string, None, Locale::En);
+        assert!(before.can_retry);
+        assert!(before.rows[1].failed);
+        assert_eq!(before.rows[1].status, t(Locale::En, "queue.close_app"));
+
+        let stale = AppUpdate {
+            version: version("9.9.9"),
+            ..failed.clone()
+        };
+        handle.commands.try_send(Command::Update(stale)).unwrap();
+        loop {
+            match next_event(&handle.events) {
+                Event::AppOfferChanged(id) if id == failed.id => break,
+                Event::InstallSelected { .. } => {
+                    panic!("the demo must respect the approved version")
+                }
+                _ => {}
+            }
+        }
+
+        handle
+            .commands
+            .try_send(Command::Update(failed.clone()))
+            .unwrap();
+        let mut reconciled = false;
+        loop {
+            match next_event(&handle.events) {
+                Event::InstallSelected { id, release } => {
+                    assert_eq!(id, failed.id);
+                    assert_eq!(release.version, failed.version);
+                }
+                Event::UpdateQueue(queue) => {
+                    assert_eq!(queue.items[0], partial.items[0]);
+                    assert_eq!(queue.items[1].update, failed);
+                    let after = queue_view(&queue, ToString::to_string, None, Locale::En);
+                    assert!(!after.can_retry);
+                    assert!(!after.rows[1].failed);
+                    assert_ne!(after.rows[1].status, before.rows[1].status);
+                    reconciled = true;
+                }
+                Event::Done { id } if id == failed.id => break,
+                _ => {}
+            }
+        }
+        assert!(reconciled);
     }
 
     #[test]

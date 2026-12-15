@@ -161,6 +161,66 @@ async fn stopping_keeps_the_current_update_and_retry_takes_only_the_waiting_app(
 }
 
 #[tokio::test]
+async fn retry_excludes_an_app_resolved_by_an_individual_update() {
+    let w = World::start(options()).await;
+    checked(&w).await;
+    let newt_location = PathBuf::from("/apps/nimble-newt");
+    let partridge_location = PathBuf::from("/apps/patient-partridge");
+    w.fake.set_running_at(newt_location.clone(), true);
+    w.fake.set_running_at(partridge_location.clone(), true);
+    w.send(updates());
+    let failed = queue_event(&w, |q| !q.active).await;
+    assert_eq!(
+        statuses(&failed),
+        [Status::Failed(OpErrorKind::AppRunning); 2]
+    );
+
+    w.fake.set_running_at(newt_location, false);
+    w.send(Command::Update(failed.items[0].update.clone()));
+    let events = w.until_end(NEWT).await;
+    assert!(matches!(events.last(), Some(Event::Done { .. })));
+    let repaired = events
+        .iter()
+        .find_map(|event| match event {
+            Event::UpdateQueue(queue) => Some(queue),
+            _ => None,
+        })
+        .expect("the individual update resolves its queue result before Done");
+    assert_eq!(
+        statuses(repaired),
+        [
+            Status::AlreadyCurrent,
+            Status::Failed(OpErrorKind::AppRunning)
+        ]
+    );
+    assert_eq!(repaired.items[0].update, failed.items[0].update);
+    assert_eq!(repaired.items[1], failed.items[1]);
+    let newt_checks = requests_for(&w, NEWT_LATEST);
+    assert_eq!(w.download_hits(), 1);
+
+    w.fake.set_running_at(partridge_location, false);
+    w.send(Command::RetryUpdates);
+    let started = queue_event(&w, |q| q.active).await;
+    assert_eq!(
+        statuses(&started),
+        [Status::AlreadyCurrent, Status::Waiting]
+    );
+    let retried = queue_event(&w, |q| !q.active).await;
+    assert_eq!(
+        statuses(&retried),
+        [Status::AlreadyCurrent, Status::Updated]
+    );
+    assert_eq!(retried.items[1].update, failed.items[1].update);
+    assert_eq!(requests_for(&w, NEWT_LATEST), newt_checks);
+    assert_eq!(requests_for(&w, "/dl/nimble-newt/setup.exe"), 1);
+    assert_eq!(requests_for(&w, "/dl/patient-partridge/setup.exe"), 1);
+    assert_eq!(w.fake.installed_versions(), [ver("1.2.3"), ver("1.2.3")]);
+
+    w.send(Command::RetryUpdates);
+    expect_queue_rejection(&w, OpErrorKind::NotAvailable).await;
+}
+
+#[tokio::test]
 async fn reopening_the_same_data_folder_does_not_resume_a_stopped_queue() {
     let w = World::start(options()).await;
     checked(&w).await;

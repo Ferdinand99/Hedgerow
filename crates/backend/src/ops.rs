@@ -50,7 +50,7 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 
 pub(crate) enum InstallOutcome {
-    Installed,
+    Installed(Version),
     Current,
     OfferChanged,
 }
@@ -441,7 +441,7 @@ impl Ctx {
             },
         )
         .await?;
-        Ok(InstallOutcome::Installed)
+        Ok(InstallOutcome::Installed(version))
     }
 
     /// Downloads `url` to `path`, with progress events, a time limit and the possibility to

@@ -31,6 +31,7 @@ use crate::errors::{OpError, OpErrorKind};
 use crate::fsutil::{clear_dir, ensure_private_dir};
 use crate::images::ImageCache;
 use crate::instance::InstanceLock;
+use crate::ops::InstallOutcome;
 use crate::self_update::{SelfUpdate, SelfWork};
 use crate::state::{
     build_state, has_target, CatalogSource, Inputs, LauncherState, UpdateCheckStatus,
@@ -1080,14 +1081,24 @@ impl Ctx {
                 tokio::spawn(async move {
                     match (op, reservation) {
                         (Op::Install(approved), Some((guard, cancel))) => {
-                            let outcome =
-                                ctx.install(&id, guard, cancel, approved.as_ref()).await?;
-                            if matches!(outcome, crate::ops::InstallOutcome::OfferChanged) {
-                                let version = approved.expect("only an approved offer can change");
-                                ctx.invalidate_offer(&AppUpdate { id, version });
-                                return Ok(true);
+                            // Keep the app reserved through the queue update so a retry cannot
+                            // take the old result between completion and reconciliation.
+                            let outcome = ctx
+                                .install(&id, Arc::clone(&guard), cancel, approved.as_ref())
+                                .await?;
+                            match outcome {
+                                InstallOutcome::OfferChanged => {
+                                    let version =
+                                        approved.expect("only an approved offer can change");
+                                    ctx.invalidate_offer(&AppUpdate { id, version });
+                                    Ok(true)
+                                }
+                                InstallOutcome::Installed(version) => {
+                                    ctx.resolve_individual_update(&id, &version);
+                                    Ok(false)
+                                }
+                                InstallOutcome::Current => Ok(false),
                             }
-                            Ok(false)
                         }
                         (Op::Uninstall, Some((guard, _))) => {
                             ctx.uninstall(&id, guard).await.map(|()| false)

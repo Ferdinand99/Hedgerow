@@ -65,6 +65,29 @@ impl UpdateQueue {
             .map(|row| &row.update.id)
     }
 
+    /// Resolves a past result once a standalone install confirms this version or a newer one.
+    /// The approved version and all other queue entries are preserved.
+    pub fn resolve_individual_update(&mut self, id: &AppId, installed: &Version) -> bool {
+        if self.active {
+            return false;
+        }
+        let Some(row) = self.items.iter_mut().find(|row| &row.update.id == id) else {
+            return false;
+        };
+        if installed.cmp_precedence(&row.update.version).is_lt()
+            || !matches!(
+                row.status,
+                QueueItemStatus::Failed(_)
+                    | QueueItemStatus::Stopped
+                    | QueueItemStatus::OfferChanged
+            )
+        {
+            return false;
+        }
+        row.status = QueueItemStatus::AlreadyCurrent;
+        true
+    }
+
     fn stop_waiting(&mut self) {
         for row in &mut self.items {
             if row.status == QueueItemStatus::Waiting {
@@ -88,6 +111,13 @@ fn stops_queue(error: OpErrorKind) -> bool {
 }
 
 impl Ctx {
+    pub(crate) fn resolve_individual_update(&self, id: &AppId, installed: &Version) {
+        let mut busy = self.lock_busy();
+        if busy.queue.resolve_individual_update(id, installed) {
+            self.send(Event::UpdateQueue(busy.queue.clone()));
+        }
+    }
+
     pub(crate) fn block_catalog_updates(&self, busy: &mut Busy, kind: OpErrorKind) {
         busy.catalog_block.get_or_insert(kind);
         if busy.queue.active && busy.queue_catalog_stop.is_none() {
@@ -202,7 +232,7 @@ impl Ctx {
             let mut busy = self.lock_busy();
             let queue = &mut busy.queue;
             queue.items[index].status = match result {
-                Ok(InstallOutcome::Installed) => QueueItemStatus::Updated,
+                Ok(InstallOutcome::Installed(_)) => QueueItemStatus::Updated,
                 Ok(InstallOutcome::Current) => QueueItemStatus::AlreadyCurrent,
                 Ok(InstallOutcome::OfferChanged) => QueueItemStatus::OfferChanged,
                 Err(err) => {
@@ -215,5 +245,33 @@ impl Ctx {
             };
             self.send(Event::UpdateQueue(queue.clone()));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_individual_install_below_the_approved_version_does_not_resolve_the_item() {
+        let id = AppId::new("some-app").unwrap();
+        let mut queue = UpdateQueue {
+            items: vec![QueueItem {
+                update: AppUpdate {
+                    id: id.clone(),
+                    version: Version::parse("1.2.3+build7").unwrap(),
+                },
+                status: QueueItemStatus::Stopped,
+            }],
+            ..UpdateQueue::default()
+        };
+        assert!(!queue.resolve_individual_update(&id, &Version::new(1, 2, 2)));
+        assert!(queue.items[0].status.can_retry());
+        assert!(queue.resolve_individual_update(&id, &Version::new(1, 2, 3)));
+        assert_eq!(queue.items[0].status, QueueItemStatus::AlreadyCurrent);
+        assert_eq!(
+            queue.items[0].update.version,
+            Version::parse("1.2.3+build7").unwrap()
+        );
     }
 }
