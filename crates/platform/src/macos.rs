@@ -741,13 +741,7 @@ fn exchange_repair(
     if !matches(&parked, candidate) {
         return Err(retained(PlatformError::NotManagedByLauncher));
     }
-    if let Err(error) = swap(&parked, target) {
-        if matches(target, prior) && matches(&parked, candidate) {
-            let _ = fs::remove_dir_all(&recovery);
-            return Err(error);
-        }
-        return Err(retained(error));
-    }
+    swap(&parked, target).map_err(&retained)?;
     let result = if matches(target, candidate) && matches(&parked, prior) {
         verify(target)
     } else {
@@ -758,23 +752,31 @@ fn exchange_repair(
             && original.check(&parked).is_ok()
             && verify_original(&parked).is_ok()
             && original.check(&parked).is_ok()
+            && matches(target, candidate)
             && swap(&parked, target).is_ok()
             && matches(target, prior)
             && matches(&parked, candidate)
         {
-            let _ = fs::remove_dir_all(&recovery);
-            return Err(error);
+            return Err(retained(error));
         }
-        return Err(retained(error));
+        return Err(retained(PlatformError::Io(format!(
+            "{error}; rollback could not be confirmed"
+        ))));
     }
     if !matches(target, candidate)
         || original.check(&parked).is_err()
         || verify_original(&parked).is_err()
         || original.check(&parked).is_err()
+        || !matches(target, candidate)
     {
         return Err(retained(PlatformError::NotManagedByLauncher));
     }
-    let _ = fs::remove_dir_all(&recovery);
+    // The kernel exchange has no compare-by-identity-and-remove operation. A separate
+    // updater can replace even the last verified live name, so keep the good bundle.
+    eprintln!(
+        "hedgerow: previous macOS app retained at {}",
+        parked.display()
+    );
     Ok(())
 }
 
@@ -1176,6 +1178,105 @@ mod repair_tests {
             repair_identity(&rescue.path().join("bundle")).unwrap(),
             before
         );
+    }
+
+    #[test]
+    fn last_parked_check_cannot_discard_the_original_or_exchange_an_unrelated_target() {
+        for placed_verified in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let staged = dir.path().join("staged");
+            let target = dir.path().join("target");
+            let moved = dir.path().join("moved");
+            bundle(&staged, true);
+            bundle(&target, true);
+            let original = RepairTarget::open(&target).unwrap();
+            let exchanges = Cell::new(0);
+            let result = exchange_repair(
+                &staged,
+                &target,
+                &original,
+                |path| {
+                    if path != target {
+                        fs::rename(&target, &moved)?;
+                        fs::create_dir(&target)?;
+                        fs::write(target.join("marker"), b"leave this target alone")?;
+                    }
+                    Ok(())
+                },
+                |from, to| {
+                    exchanges.set(exchanges.get() + 1);
+                    let temporary = dir.path().join("exchange");
+                    fs::rename(to, &temporary)?;
+                    fs::rename(from, to)?;
+                    fs::rename(temporary, from)?;
+                    Ok(())
+                },
+                |_| {
+                    if placed_verified {
+                        Ok(())
+                    } else {
+                        Err(PlatformError::Io(
+                            "fixture final verification failure".into(),
+                        ))
+                    }
+                },
+            );
+            assert!(result.is_err());
+            assert_eq!(exchanges.get(), 1);
+            assert_eq!(
+                fs::read(target.join("marker")).unwrap(),
+                b"leave this target alone"
+            );
+            let rescue = fs::read_dir(dir.path())
+                .unwrap()
+                .flatten()
+                .find(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".hedgerow-repair-")
+                })
+                .unwrap();
+            assert!(original.check(&rescue.path().join("bundle")).is_ok());
+            assert!(moved.join("Contents/MacOS/App").is_file());
+        }
+    }
+
+    #[test]
+    fn successful_exchange_retains_the_original_for_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("staged");
+        let target = dir.path().join("target");
+        bundle(&staged, true);
+        bundle(&target, true);
+        let original = RepairTarget::open(&target).unwrap();
+        exchange_repair(
+            &staged,
+            &target,
+            &original,
+            |_| Ok(()),
+            |from, to| {
+                let temporary = dir.path().join("exchange");
+                fs::rename(to, &temporary)?;
+                fs::rename(from, to)?;
+                fs::rename(temporary, from)?;
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+        let rescue = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".hedgerow-repair-")
+            })
+            .unwrap();
+        assert!(original.check(&rescue.path().join("bundle")).is_ok());
+        assert!(target.join("Contents/MacOS/App").is_file());
     }
 
     #[test]

@@ -33,7 +33,8 @@ impl Registration {
                 let mut message = MSG::default();
                 // Initialize this worker's thread queue before registering; the window's queue
                 // remains entirely under GPUI's control.
-                unsafe { PeekMessageW(&mut message, None, WM_HOTKEY, WM_HOTKEY, PM_REMOVE) };
+                let _ =
+                    unsafe { PeekMessageW(&mut message, None, WM_HOTKEY, WM_HOTKEY, PM_REMOVE) };
                 // This is the one registration on this thread, with no window handle.
                 let result = unsafe {
                     RegisterHotKey(None, ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, b'K'.into())

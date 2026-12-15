@@ -9,7 +9,7 @@ use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle};
 use std::path::{Component, Path, PathBuf};
 use std::ptr;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{GetLastError, ERROR_INSUFFICIENT_BUFFER, HANDLE};
 use windows::Win32::Security::{
     GetFileSecurityW, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
     GetSecurityDescriptorGroup, GetSecurityDescriptorOwner, SetFileSecurityW, ACL,
@@ -227,8 +227,14 @@ impl Access {
         let flag = DACL_SECURITY_INFORMATION.0
             | OWNER_SECURITY_INFORMATION.0
             | GROUP_SECURITY_INFORMATION.0;
-        // The first call asks for the required size.
-        unsafe { GetFileSecurityW(PCWSTR(name.as_ptr()), flag, None, 0, &mut length) };
+        // A size probe should fail with ERROR_INSUFFICIENT_BUFFER and return the size.
+        let queried =
+            unsafe { GetFileSecurityW(PCWSTR(name.as_ptr()), flag, None, 0, &mut length) };
+        if queried.as_bool() || unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER {
+            return Err(io::Error::other(
+                "could not size the repair security descriptor",
+            ));
+        }
         if !(1..=65_536).contains(&length) {
             return Err(io::Error::other("unsupported repair security descriptor"));
         }
@@ -496,11 +502,11 @@ fn remove_by_handle(file: &File) -> io::Result<()> {
 
 fn recover(root: &Path, work: &Path, journal: &Journal) -> Result<(), PlatformError> {
     check_pending_marker(work)?;
+    verify_directory_access(root, journal)?;
     if live_id(&work.join(COMPLETE))?.is_some() {
         if read_small(&work.join(COMPLETE), 16)? != COMPLETION {
             return Err(uncertain());
         }
-        verify_directory_access(root, journal)?;
         return cleanup(root, work, journal, true);
     }
     // Detect an ambiguity in any row before restoring another row.
@@ -550,6 +556,7 @@ fn recover(root: &Path, work: &Path, journal: &Journal) -> Result<(), PlatformEr
             _ => return Err(uncertain()),
         }
     }
+    verify_directory_access(root, journal)?;
     for item in journal.items.iter().rev() {
         let slots = Slots::new(root, work, &item.name);
         match live_id(&slots.live)? {
@@ -585,6 +592,7 @@ fn recover(root: &Path, work: &Path, journal: &Journal) -> Result<(), PlatformEr
             }
         }
     }
+    verify_directory_access(root, journal)?;
     cleanup(root, work, journal, false)
 }
 
@@ -670,6 +678,7 @@ pub(crate) fn recover_installation(
     }
     check_install()?;
     recover(root, &work, &journal)?;
+    verify_directory_access(root, &journal)?;
     drop(artifact);
     drop(evidence);
     retire(root, pinned)
@@ -829,11 +838,13 @@ pub(crate) fn repair(
     if let Err(error) = result {
         check_install()?;
         recover(root, &work, &journal)?;
+        verify_directory_access(root, &journal)?;
         retire(root, pinned)?;
         return Err(error);
     }
     verify_directory_access(root, &journal)?;
     cleanup(root, &work, &journal, true)?;
+    verify_directory_access(root, &journal)?;
     retire(root, pinned)?;
     Ok(existing.clone())
 }
@@ -858,6 +869,34 @@ mod tests {
         };
         assert!(recover(root, &work, &journal).is_err());
         assert_eq!(fs::read(work.join(COMPLETE)).unwrap(), COMPLETION);
+    }
+
+    #[test]
+    fn changed_directory_access_blocks_rollback_without_touching_evidence() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let work = root.join(WORK);
+        fs::create_dir(&work).unwrap();
+        write_new(&work.join(COMPLETE_PENDING), b"compl").unwrap();
+        write_new(&work.join("engine.original"), b"working original").unwrap();
+        write_new(&root.join("unrelated-marker"), b"untouched").unwrap();
+        let journal = Journal {
+            app: "patient-partridge".into(),
+            version: "1.2.3".into(),
+            directory: identity(&pin_directory(root).unwrap(), true).unwrap(),
+            directory_access: Some("a different directory ACL".into()),
+            items: Vec::new(),
+        };
+        assert!(recover(root, &work, &journal).is_err());
+        assert_eq!(fs::read(work.join(COMPLETE_PENDING)).unwrap(), b"compl");
+        assert_eq!(
+            fs::read(work.join("engine.original")).unwrap(),
+            b"working original"
+        );
+        assert_eq!(
+            fs::read(root.join("unrelated-marker")).unwrap(),
+            b"untouched"
+        );
     }
 
     #[test]
