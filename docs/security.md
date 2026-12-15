@@ -22,7 +22,7 @@ notarization](signing.md).
 | The files of the user | The launcher never reads or removes what the apps keep for the user. |
 
 Hedgerow has no account, no server of its own that takes data from the launcher, and no telemetry.
-The launcher only downloads.
+The launcher downloads over HTTPS and uses a local-only channel to reopen its window.
 
 ## Who the model is about
 
@@ -264,8 +264,8 @@ embedded launcher update key
   restart* does this by itself as soon as the update is in place, but not while an app is being
   installed or removed: the button *Restart* is then dimmed ("Wait until the install is done.") and
   the restart is made when the last install or removal ends. A program that was started with
-  `--relaunched` waits up to 15 seconds for the instance lock of the old one. Any other start ends at
-  once when another Hedgerow is open.
+  `--relaunched` waits up to 15 seconds for the instance lock of the old one. An ordinary second
+  launch uses the separate local reopening channel.
 
 What this does not do: it does not stop someone who controls the response from withholding updates
 (by serving an old genuine `latest.json` or none), and it does not help if the update key is stolen.
@@ -293,7 +293,7 @@ program back to an old version. There are four layers:
 
 ## The network
 
-Everything the launcher fetches goes through one client type, `Net`, and the rules are in the type:
+External HTTPS requests go through one client type, `Net`, and the rules are in the type:
 
 | Policy | Hosts | Used for | Redirects |
 |---|---|---|---|
@@ -342,6 +342,25 @@ Everything the launcher fetches goes through one client type, `Net`, and the rul
   the ending `.png`, so a name can not lead out of the folder.
 
 The bearer token of the tool (`GITHUB_TOKEN`, see below) is a method that the launcher never calls.
+
+### Local reopening
+
+The launcher listens only on IPv4 loopback, with background mode on or off. An ordinary second
+launch has up to two seconds to find and authenticate the running copy, request that it show its
+window, and obtain a receipt. Up to 600 ms of the budget can go to verifying an individual
+connection. Discovery can retry before dispatch. The secondary does not replay after dispatch,
+including when it cannot confirm reopening and shows a warning. The primary verifies both the
+request's expiry and its own monotonic connection limit.
+
+The 26-byte `reopen-endpoint` file in the per-user profile stores a format marker, local port and
+random per-instance value. The value stays off the wire and out of diagnostics. The two processes
+use it with a fresh challenge and distinct authentication tags for the proof, request and receipt.
+The listener closes on exit and the descriptor stays in the profile. A new launcher refreshes a
+recognized descriptor in place through a checked handle. A first publication creates the file
+without replacing an existing path. Startup retries setup at most three times on the background
+poll after the initial attempt. The channel carries no app, installation or user data. It relies on
+the per-user profile permissions and gives processes with that profile access the ability to request
+a show. The self-update relaunch uses only the separate 15-second instance-lock wait.
 
 ## Unpacking
 
@@ -454,14 +473,14 @@ app updates itself.
 - **One install at a time and one operation per app.** The slot is freed however the operation
   ends.
 - **One launcher at a time.** The first launcher holds a lock on `instance.lock` in the data
-  folder. A second one finds the lock taken and ends (a program that an update has started waits up
-  to 15 seconds for it). The backend can not be started without the lock, because it cleans up
+  folder. A second ordinary launch asks the running copy to show the window, then exits. An
+  update relaunch waits up to 15 seconds for the lock. The backend needs the lock because it cleans up
   downloads and unfinished installs.
 - **The data folder** is `%LOCALAPPDATA%\net.opland.hedgerow.desktop` on Windows and
   `~/Library/Application Support/net.opland.hedgerow.desktop` on macOS. It must not be a link
-  (a link in its place is refused), and on macOS it is made with mode 0700. Files in it are written
-  all at once (a temporary file, flushed, renamed), so a reader sees the old file or the new one,
-  never half of one.
+  (a link in its place is refused), and on macOS it is made with mode 0700. Stored catalog and
+  preference data use atomic replacement. The local reopening descriptor is refreshed in place
+  as described in [Local reopening](#local-reopening).
 - **The license field is a stub.** `license: required` is shown as not available yet, and the
   license store is always empty. No license is checked in this version.
 

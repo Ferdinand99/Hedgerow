@@ -75,7 +75,7 @@ struct Background {
     window: Option<WindowHandle<RootView>>,
     probe_at: Instant,
     locale: Locale,
-    reopen: Option<reopen::Server>,
+    reopen: reopen::Listener,
     show_retry: Option<ShowRetry>,
     warning_open: bool,
 }
@@ -145,7 +145,7 @@ pub fn setup(directory: PathBuf, locale: Locale, cx: &mut App) {
         hidden: false,
         window: None,
         probe_at: Instant::now(),
-        reopen: None,
+        reopen: reopen::Listener::default(),
         show_retry: None,
         warning_open: false,
     });
@@ -162,13 +162,7 @@ pub fn attach(handle: WindowHandle<RootView>, hidden: bool, cx: &mut App) {
     let background = cx.global_mut::<Background>();
     background.window = Some(handle);
     background.hidden = hidden;
-    background.reopen = match reopen::Server::bind(&background.directory) {
-        Ok(server) => Some(server),
-        Err(error) => {
-            eprintln!("hedgerow: could not set up reopen requests: {error}");
-            None
-        }
-    };
+    background.reopen.ensure(&background.directory);
     if startup_problem {
         show_status_error(cx);
     }
@@ -188,7 +182,9 @@ pub fn fake_status_menu(
     reachable: bool,
     cx: &mut App,
 ) {
-    let server = reopen::Server::bind(&directory).unwrap();
+    let mut reopen = reopen::Listener::default();
+    reopen.ensure(&directory);
+    assert!(reopen.server.is_some());
     cx.set_global(Background {
         directory,
         preferred: true,
@@ -197,7 +193,7 @@ pub fn fake_status_menu(
         window: Some(window),
         probe_at: Instant::now(),
         locale: Locale::En,
-        reopen: Some(server),
+        reopen,
         show_retry: None,
         warning_open: false,
     });
@@ -368,7 +364,7 @@ pub fn publish_test_request(directory: &Path) -> reopen::Client {
 }
 
 fn acknowledge_reopens(cx: &mut App) {
-    let Some(mut server) = cx.global_mut::<Background>().reopen.take() else {
+    let Some(mut server) = cx.global_mut::<Background>().reopen.server.take() else {
         return;
     };
     server.acknowledge(|| {
@@ -386,7 +382,7 @@ fn acknowledge_reopens(cx: &mut App) {
         }
         Ok(())
     });
-    cx.global_mut::<Background>().reopen = Some(server);
+    cx.global_mut::<Background>().reopen.server = Some(server);
 }
 
 fn set_window_visible(window: &Window, visible: bool, _cx: &mut App) -> bool {
@@ -578,11 +574,16 @@ fn tick_at(now: Instant, cx: &mut App) -> bool {
         tray.update(count, can_check, can_quit, &favorites);
     }
 
-    let pending = background.reopen.as_mut().is_some_and(reopen::Server::poll);
+    background.reopen.ensure(&background.directory);
+    let pending = background
+        .reopen
+        .server
+        .as_mut()
+        .is_some_and(reopen::Server::poll);
     if pending || lost_icon {
         if show(handle, None, cx) {
             let background = cx.global_mut::<Background>();
-            if let Some(server) = &mut background.reopen {
+            if let Some(server) = &mut background.reopen.server {
                 server.mark_shown();
             }
             if lost_icon {

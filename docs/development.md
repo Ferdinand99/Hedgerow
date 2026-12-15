@@ -216,8 +216,16 @@ A release build refuses to compile with the `demo` feature.
 
 The launcher keeps its files in `%LOCALAPPDATA%\net.opland.hedgerow.desktop` on Windows and in
 `~/Library/Application Support/net.opland.hedgerow.desktop` on macOS: the catalog cache and its
-signature, `seen.json`, the picture cache, `downloads/` and `instance.lock`. Deleting the folder
-resets the launcher. A running launcher holds the lock, so a second one ends at once.
+signature, `seen.json`, the picture cache, `downloads/`, `instance.lock` and `reopen-endpoint`.
+Deleting the folder resets the launcher. The first process holds the lock. An ordinary second
+launch uses `reopen-endpoint` to contact the running process over IPv4 loopback and waits up to
+two seconds for a show-window receipt. The persistent 26-byte file holds a format marker, local
+port and per-instance random value. The listener closes with the process. The self-update relaunch
+uses the instance lock instead, with a separate 15-second wait.
+
+Reopen tests use isolated temporary profiles and loopback sockets. They cover proof, receipt and
+setup recovery without opening a desktop window, including a second test process. Native window
+visibility and foreground focus can be checked separately on Windows and macOS.
 
 Test hooks (a client that trusts a test certificate, a map that sends addresses to a local server)
 exist only behind the feature `test-support`. A release build with that feature does not compile, and

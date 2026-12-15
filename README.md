@@ -40,9 +40,12 @@ The Updates page shows the result for each app. **Stop after this app** lets the
 
 Turn on Background mode in Settings to keep Hedgerow running when you close its window. The
 setting starts off. When enabled, use the Windows notification area or the macOS menu bar to
-open Hedgerow, view available updates, check now, open Settings or quit. Starting Hedgerow again
-also opens the existing window. Closing the window keeps any active app update running. Quit is
-available once active installation or restart work has settled.
+open Hedgerow, view available updates, check now, open Settings or quit. Closing the window keeps
+any active app update running. Quit is
+available once active installation or restart work has settled. With background mode on or off,
+starting Hedgerow again asks the running copy to show its window. The second launch waits up to
+two seconds for confirmation and warns you if it cannot confirm. The restart after a Hedgerow
+self-update waits separately for the old copy to exit.
 
 Background mode uses the launcher's existing periodic catalog check. Settings can change the
 interval or turn periodic checks off while keeping **Check now** available. The default is every
@@ -68,7 +71,10 @@ page, then open installed favorites from the library or the system status menu.
 
 ## Privacy
 
-Hedgerow has no telemetry and no account. It makes network requests only to `hedgerow.tools` (the catalog and its signature, icons, screenshots and drawings) and to GitHub (the releases of the apps and of Hedgerow itself), over HTTPS.
+Hedgerow has no telemetry and no account. External requests use HTTPS to `hedgerow.tools` (the catalog, signature, and artwork) and GitHub
+(app and launcher releases). The running copy uses a connection within your computer to receive
+show-window requests from a second launch, using the local `reopen-endpoint` profile file.
+See [The network](docs/security.md#the-network).
 
 ## Documentation
 
