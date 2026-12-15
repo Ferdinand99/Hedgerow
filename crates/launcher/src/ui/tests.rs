@@ -889,7 +889,7 @@ fn a_deferred_quit_veto_keeps_the_tray_live_and_allows_quit_or_handoff(cx: &mut 
     );
     let marker = background::publish_test_request(profile.path());
     tick(&mut h);
-    assert!(!marker.exists());
+    assert!(marker.confirmed());
     h.cx.update(|_, cx| assert!(!background::is_hidden(cx)));
 
     h.push(self_update(SelfUpdateState::Idle));
@@ -1011,21 +1011,21 @@ fn reopen_request_waits_for_visibility_and_activation_with_a_lost_icon(cx: &mut 
     let request = crate::background::publish_test_request(profile.path());
     // The window is temporarily borrowed here. A poll must leave the request in place.
     h.cx.update(|_, cx| crate::background::observe_background_after_probe(cx));
-    assert!(request.is_dir());
+    assert!(request.pending());
     h.cx.update(|_, cx| {
         crate::background::lose_status_icon(cx);
         crate::background::fail_next_visibility_change(cx);
         cx.defer(crate::background::observe_background_after_probe);
     });
     h.cx.run_until_parked();
-    assert!(request.is_dir());
+    assert!(request.pending());
     h.cx.update(|_, cx| {
         assert!(crate::background::is_hidden(cx));
         assert_ne!(cx.active_window(), Some(handle));
         cx.defer(crate::background::observe_background_after_probe);
     });
     h.cx.run_until_parked();
-    assert!(!request.exists());
+    assert!(request.confirmed());
     h.cx.update(|_, cx| {
         assert!(!crate::background::is_hidden(cx));
         assert_eq!(cx.active_window(), Some(handle));
@@ -1071,7 +1071,7 @@ fn assert_acknowledgement_failure(cx: &mut TestAppContext, permanent: bool) {
 
     let first = background::publish_test_request(profile.path());
     poll(&mut h);
-    assert!(first.exists());
+    assert!(first.pending());
     h.cx.update(|_, cx| {
         assert_eq!(background::reopen_counts(cx), (1, 1, 1));
         assert_eq!(cx.active_window(), Some(launcher));
@@ -1086,7 +1086,7 @@ fn assert_acknowledgement_failure(cx: &mut TestAppContext, permanent: bool) {
         poll(&mut h);
     }
     let acknowledgements = if permanent { 3 } else { 2 };
-    assert_eq!(first.exists(), permanent);
+    assert_eq!(first.confirmed(), !permanent);
     h.cx.update(|_, cx| {
         assert_eq!(background::reopen_counts(cx), (1, 1, acknowledgements));
         assert_eq!(cx.active_window(), Some(other_window));
@@ -1095,8 +1095,7 @@ fn assert_acknowledgement_failure(cx: &mut TestAppContext, permanent: bool) {
 
     let next = background::publish_test_request(profile.path());
     poll(&mut h);
-    assert!(!next.exists());
-    assert_eq!(first.exists(), permanent);
+    assert!(next.confirmed());
     h.cx.update(|_, cx| {
         assert_eq!(background::reopen_counts(cx), (2, 2, acknowledgements + 1));
         assert_eq!(cx.active_window(), Some(launcher));
@@ -2852,7 +2851,7 @@ fn startup_retry_attaches_the_existing_window_using_the_saved_background_prefere
     h.cx.executor()
         .advance_clock(std::time::Duration::from_millis(250));
     h.cx.run_until_parked();
-    assert!(!request.exists());
+    assert!(request.confirmed());
 }
 
 #[gpui::test]

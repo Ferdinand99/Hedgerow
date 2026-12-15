@@ -2419,6 +2419,7 @@ version = "0.3.0"
 dependencies = [
  "async-channel",
  "block2 0.6.2",
+ "getrandom 0.4.4",
  "gpui",
  "gpui_platform",
  "hedgerow-backend",

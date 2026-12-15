@@ -75,7 +75,7 @@ struct Background {
     window: Option<WindowHandle<RootView>>,
     probe_at: Instant,
     locale: Locale,
-    reopen: reopen::Requests,
+    reopen: Option<reopen::Server>,
     show_retry: Option<ShowRetry>,
     warning_open: bool,
 }
@@ -145,7 +145,7 @@ pub fn setup(directory: PathBuf, locale: Locale, cx: &mut App) {
         hidden: false,
         window: None,
         probe_at: Instant::now(),
-        reopen: reopen::Requests::default(),
+        reopen: None,
         show_retry: None,
         warning_open: false,
     });
@@ -162,6 +162,13 @@ pub fn attach(handle: WindowHandle<RootView>, hidden: bool, cx: &mut App) {
     let background = cx.global_mut::<Background>();
     background.window = Some(handle);
     background.hidden = hidden;
+    background.reopen = match reopen::Server::bind(&background.directory) {
+        Ok(server) => Some(server),
+        Err(error) => {
+            eprintln!("hedgerow: could not set up reopen requests: {error}");
+            None
+        }
+    };
     if startup_problem {
         show_status_error(cx);
     }
@@ -181,6 +188,7 @@ pub fn fake_status_menu(
     reachable: bool,
     cx: &mut App,
 ) {
+    let server = reopen::Server::bind(&directory).unwrap();
     cx.set_global(Background {
         directory,
         preferred: true,
@@ -189,7 +197,7 @@ pub fn fake_status_menu(
         window: Some(window),
         probe_at: Instant::now(),
         locale: Locale::En,
-        reopen: reopen::Requests::default(),
+        reopen: Some(server),
         show_retry: None,
         warning_open: false,
     });
@@ -355,24 +363,30 @@ pub fn queue_test_quit(cx: &mut App) {
 }
 
 #[cfg(all(test, not(any(windows, target_os = "macos"))))]
-pub fn publish_test_request(directory: &Path) -> PathBuf {
-    reopen::publish(directory).unwrap()
+pub fn publish_test_request(directory: &Path) -> reopen::Client {
+    reopen::test_client(directory)
 }
 
-fn acknowledge(path: &Path, _cx: &mut App) -> io::Result<()> {
-    #[cfg(all(test, not(any(windows, target_os = "macos"))))]
-    {
-        let calls = _cx.default_global::<TestFaults>();
-        calls.acknowledgements += 1;
-        if calls.ack_failures > 0 {
-            calls.ack_failures -= 1;
-            return Err(io::Error::new(
-                ErrorKind::PermissionDenied,
-                "test acknowledgement failure",
-            ));
+fn acknowledge_reopens(cx: &mut App) {
+    let Some(mut server) = cx.global_mut::<Background>().reopen.take() else {
+        return;
+    };
+    server.acknowledge(|| {
+        #[cfg(all(test, not(any(windows, target_os = "macos"))))]
+        {
+            let calls = cx.default_global::<TestFaults>();
+            calls.acknowledgements += 1;
+            if calls.ack_failures > 0 {
+                calls.ack_failures -= 1;
+                return Err(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "test acknowledgement failure",
+                ));
+            }
         }
-    }
-    reopen::acknowledge(path)
+        Ok(())
+    });
+    cx.global_mut::<Background>().reopen = Some(server);
 }
 
 fn set_window_visible(window: &Window, visible: bool, _cx: &mut App) -> bool {
@@ -564,28 +578,22 @@ fn tick_at(now: Instant, cx: &mut App) -> bool {
         tray.update(count, can_check, can_quit, &favorites);
     }
 
-    let pending = background.reopen.pending(&background.directory);
-    let inbox_readable = pending.is_ok();
-    let pending = pending.unwrap_or_default();
-    if !pending.is_empty() || lost_icon {
+    let pending = background.reopen.as_mut().is_some_and(reopen::Server::poll);
+    if pending || lost_icon {
         if show(handle, None, cx) {
-            cx.global_mut::<Background>().reopen.mark_shown(pending);
+            let background = cx.global_mut::<Background>();
+            if let Some(server) = &mut background.reopen {
+                server.mark_shown();
+            }
             if lost_icon {
-                cx.global_mut::<Background>().tray = None;
+                background.tray = None;
                 show_status_error(cx);
             }
         } else if lost_icon {
             cx.global_mut::<Background>().probe_at = now + POLL;
         }
     }
-    if inbox_readable {
-        for path in cx.global_mut::<Background>().reopen.acknowledgements() {
-            match acknowledge(&path, cx) {
-                Ok(()) => cx.global_mut::<Background>().reopen.acknowledged(&path),
-                Err(error) => eprintln!("hedgerow: could not acknowledge reopening: {error}"),
-            }
-        }
-    }
+    acknowledge_reopens(cx);
     // A newer menu choice supersedes the previous failed one.
     if !matches!(
         action,
