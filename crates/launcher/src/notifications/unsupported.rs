@@ -10,3 +10,5 @@ pub fn supported() -> bool {
 }
 pub fn set_enabled(_: bool, _: &mut App) {}
 pub fn poll(_: WindowHandle<RootView>, _: &mut App) {}
+
+pub fn invalidate(_: &crate::model::LauncherModel, _: &App) {}

@@ -1,7 +1,8 @@
 use std::ptr::NonNull;
-use std::sync::{atomic::Ordering, mpsc};
+use std::sync::mpsc;
 use std::time::Duration;
 
+use async_channel::Sender;
 use block2::RcBlock;
 use gpui::App;
 use objc2::{rc::autoreleasepool, runtime::Bool};
@@ -11,6 +12,7 @@ use objc2_user_notifications::{
     UNNotificationRequest, UNNotificationSettings, UNUserNotificationCenter,
 };
 
+use super::permission::{Decision, Prompt};
 use super::{Adapter, Post, Request, Response};
 
 const SERVICE_WAIT: Duration = Duration::from_secs(5);
@@ -25,24 +27,18 @@ pub(super) fn start(_: &App) -> Adapter {
         .name("hedgerow-notifications".into())
         .spawn(move || {
             let mut center = None;
-            let mut prompted = false;
+            let mut prompt = Prompt::default();
             while let Ok(request) = requests.recv_blocking() {
                 autoreleasepool(|_| match request {
                     Request::Post(post) => {
-                        let accepted = if post.cancelled.load(Ordering::Acquire) {
-                            false
-                        } else {
-                            let center = center.get_or_insert_with(
-                                UNUserNotificationCenter::currentNotificationCenter,
-                            );
-                            submit(center, &post, &mut prompted)
-                        };
-                        let result = if accepted {
-                            Response::Accepted(post.ticket)
-                        } else {
-                            Response::Failed(post.ticket)
-                        };
-                        let _ = responses.try_send(result);
+                        if !post.delivery.eligible() {
+                            let _ = responses.try_send(Response::Failed(post.ticket));
+                            return;
+                        }
+                        let center = center.get_or_insert_with(
+                            UNUserNotificationCenter::currentNotificationCenter,
+                        );
+                        submit(center, post, &mut prompt, &responses);
                     }
                     Request::Dismiss(key) => {
                         if let Some(center) = &center {
@@ -60,12 +56,15 @@ pub(super) fn start(_: &App) -> Adapter {
     adapter
 }
 
-fn submit(center: &UNUserNotificationCenter, post: &Post, prompted: &mut bool) -> bool {
-    if post.cancelled.load(Ordering::Acquire)
-        || !authorized(center, prompted)
-        || post.cancelled.load(Ordering::Acquire)
-    {
-        return false;
+fn submit(
+    center: &UNUserNotificationCenter,
+    post: Post,
+    prompt: &mut Prompt,
+    responses: &Sender<Response>,
+) {
+    if !authorized(center, &post, prompt) {
+        let _ = responses.try_send(Response::Failed(post.ticket));
+        return;
     }
     let content = UNMutableNotificationContent::new();
     content.setTitle(&NSString::from_str(&post.title));
@@ -75,15 +74,25 @@ fn submit(center: &UNUserNotificationCenter, post: &Post, prompted: &mut bool) -
         &content,
         None,
     );
-    let (send, receive) = mpsc::sync_channel(1);
+    let reply = responses.clone();
+    let ticket = post.ticket.clone();
     let completion = RcBlock::new(move |error: *mut NSError| {
-        let _ = send.try_send(error.is_null());
+        let result = if error.is_null() {
+            Response::Accepted(ticket.clone())
+        } else {
+            Response::Failed(ticket.clone())
+        };
+        let _ = reply.try_send(result);
     });
+    if !post.delivery.claim() {
+        let _ = responses.try_send(Response::Failed(post.ticket));
+        return;
+    }
+    // The completion owns the reply. Delay alone does not tell us whether the OS accepted it.
     center.addNotificationRequest_withCompletionHandler(&request, Some(&completion));
-    receive.recv_timeout(SERVICE_WAIT).unwrap_or(false)
 }
 
-fn authorized(center: &UNUserNotificationCenter, prompted: &mut bool) -> bool {
+fn authorized(center: &UNUserNotificationCenter, post: &Post, prompt: &mut Prompt) -> bool {
     let (send, receive) = mpsc::sync_channel(1);
     let completion = RcBlock::new(move |settings: NonNull<UNNotificationSettings>| {
         // The framework owns the settings for the duration of this callback.
@@ -93,17 +102,23 @@ fn authorized(center: &UNUserNotificationCenter, prompted: &mut bool) -> bool {
     center.getNotificationSettingsWithCompletionHandler(&completion);
     match receive.recv_timeout(SERVICE_WAIT) {
         Ok(UNAuthorizationStatus::Authorized | UNAuthorizationStatus::Provisional) => true,
-        Ok(UNAuthorizationStatus::NotDetermined) if !*prompted => {
-            *prompted = true;
-            let (send, receive) = mpsc::sync_channel(1);
-            let completion = RcBlock::new(move |granted: Bool, error: *mut NSError| {
-                let _ = send.try_send(granted.as_bool() && error.is_null());
-            });
-            center.requestAuthorizationWithOptions_completionHandler(
-                UNAuthorizationOptions::Alert,
-                &completion,
-            );
-            receive.recv_timeout(PROMPT_WAIT).unwrap_or(false)
+        Ok(UNAuthorizationStatus::NotDetermined) => {
+            prompt.request(post.checked_at, &post.delivery, PROMPT_WAIT, |send| {
+                let completion = RcBlock::new(move |granted: Bool, error: *mut NSError| {
+                    let decision = if !error.is_null() {
+                        Decision::Failed
+                    } else if granted.as_bool() {
+                        Decision::Granted
+                    } else {
+                        Decision::Denied
+                    };
+                    let _ = send.try_send(decision);
+                });
+                center.requestAuthorizationWithOptions_completionHandler(
+                    UNAuthorizationOptions::Alert,
+                    &completion,
+                );
+            })
         }
         _ => false,
     }

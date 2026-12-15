@@ -1,6 +1,5 @@
 use std::collections::{hash_map::DefaultHasher, BTreeMap};
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::Ordering;
 
 use async_channel::Sender;
 use gpui::App;
@@ -26,7 +25,7 @@ pub(super) fn start(cx: &App) -> Adapter {
             while let Ok(request) = requests.recv().await {
                 match request {
                     Request::Post(post) => {
-                        let result = if post.cancelled.load(Ordering::Acquire) {
+                        let result = if !post.delivery.eligible() {
                             Ok(None)
                         } else {
                             (|| {
@@ -34,7 +33,7 @@ pub(super) fn start(cx: &App) -> Adapter {
                                 if notifier.Setting()? != NotificationSetting::Enabled {
                                     return Ok(None);
                                 }
-                                show(notifier, &post, &responses).map(Some)
+                                show(notifier, &post, &responses)
                             })()
                         };
                         match result {
@@ -82,7 +81,7 @@ fn show(
     notifier: &ToastNotifier,
     post: &Post,
     responses: &Sender<Response>,
-) -> windows::core::Result<ToastNotification> {
+) -> windows::core::Result<Option<ToastNotification>> {
     let document = XmlDocument::new()?;
     document.LoadXml(h!("<toast><visual><binding template=\"ToastGeneric\"><text/><text/></binding></visual><audio silent=\"true\"/></toast>"))?;
     let text = document.GetElementsByTagName(h!("text"))?;
@@ -110,6 +109,9 @@ fn show(
             Ok(())
         }),
     )?;
+    if !post.delivery.claim() {
+        return Ok(None);
+    }
     notifier.Show(&toast)?;
-    Ok(toast)
+    Ok(Some(toast))
 }

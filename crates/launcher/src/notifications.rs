@@ -4,19 +4,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicU8, Ordering},
     Arc,
 };
 
 use async_channel::{Receiver, Sender};
-use gpui::{App, Global, WindowHandle};
+use gpui::{App, Global, Task, WindowHandle};
 use hedgerow_backend::{read_limited, write_atomic};
 use hedgerow_core::AppStatus;
 use hedgerow_ui_model::{t, tf, UpdatesStatus};
 use jiff::Timestamp;
 
 use crate::local_storage::{self, Problem, Store};
+use crate::model::LauncherModel;
 use crate::ui::root::RootView;
+
+#[cfg(any(target_os = "macos", test))]
+mod permission;
 
 #[cfg(target_os = "macos")]
 #[path = "notifications/macos.rs"]
@@ -35,7 +39,49 @@ struct Post {
     ticket: Ticket,
     title: String,
     body: String,
-    cancelled: Arc<AtomicBool>,
+    #[cfg(any(target_os = "macos", test))]
+    checked_at: Timestamp,
+    delivery: Arc<Delivery>,
+}
+
+const OPEN: u8 = 0;
+const SUBMITTED: u8 = 1;
+const CANCELLED: u8 = 2;
+
+struct Delivery {
+    state: AtomicU8,
+    expires_at: Timestamp,
+    clock: fn() -> Timestamp,
+}
+
+impl Delivery {
+    fn eligible(&self) -> bool {
+        self.state.load(Ordering::Acquire) == OPEN && (self.clock)() <= self.expires_at
+    }
+
+    // Claim immediately before the native call. If cancellation follows the claim,
+    // dismiss a late acceptance instead of saving the obsolete offer.
+    fn claim(&self) -> bool {
+        self.eligible()
+            && self
+                .state
+                .compare_exchange(OPEN, SUBMITTED, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+    }
+
+    fn cancel(&self) {
+        self.state.store(CANCELLED, Ordering::Release);
+    }
+
+    fn cancelled(&self) -> bool {
+        self.state.load(Ordering::Acquire) == CANCELLED
+    }
+
+    fn cancel_unsubmitted(&self) {
+        let _ = self
+            .state
+            .compare_exchange(OPEN, CANCELLED, Ordering::AcqRel, Ordering::Acquire);
+    }
 }
 
 enum Request {
@@ -76,7 +122,7 @@ impl Adapter {
 
 struct Attempt {
     number: u64,
-    cancelled: Arc<AtomicBool>,
+    delivery: Arc<Delivery>,
     accepted: bool,
 }
 
@@ -123,6 +169,7 @@ fn setup_adapter(directory: &Path, enabled: bool, adapter: Adapter, cx: &mut App
                 checked_at: None,
                 adapter,
             });
+            cx.on_app_quit(shutdown).detach();
         }
         Err(error) => {
             local_storage::report(Store::Notifications, Some(Problem::Read), cx);
@@ -150,7 +197,7 @@ pub fn set_enabled(enabled: bool, cx: &mut App) {
         cx.on_system_notification_response(|response, cx| activate(response.tag.as_str(), cx));
     } else {
         for (key, attempt) in &center.attempts {
-            attempt.cancelled.store(true, Ordering::Release);
+            attempt.delivery.cancel();
             center.adapter.dismiss(key.clone());
         }
     }
@@ -164,14 +211,22 @@ fn activate(key: &str, cx: &mut App) {
                 || center
                     .attempts
                     .get(key)
-                    .is_some_and(|attempt| !attempt.cancelled.load(Ordering::Acquire)))
+                    .is_some_and(|attempt| !attempt.delivery.cancelled()))
     }) {
         crate::background::open_updates(cx);
     }
 }
 
-fn confirmed_offers(root: &RootView, cx: &App) -> Option<(Timestamp, Vec<(String, String)>)> {
-    let updates = root.model.read(cx).app_updates();
+struct ConfirmedOffers {
+    checked_at: Timestamp,
+    expires_at: Timestamp,
+    offers: Vec<(String, String)>,
+}
+
+fn confirmed_offers(model: &LauncherModel) -> Option<ConfirmedOffers> {
+    let state = model.state.as_ref()?;
+    let expires_at = state.catalog.as_ref()?.expires_at;
+    let updates = model.app_updates();
     if updates.status != UpdatesStatus::Available {
         return None;
     }
@@ -180,6 +235,9 @@ fn confirmed_offers(root: &RootView, cx: &App) -> Option<(Timestamp, Vec<(String
         .apps
         .iter()
         .filter_map(|card| {
+            if model.app_has_work(&card.entry.id) {
+                return None;
+            }
             let AppStatus::UpdateAvailable { latest, .. } = &card.view.status else {
                 return None;
             };
@@ -191,14 +249,40 @@ fn confirmed_offers(root: &RootView, cx: &App) -> Option<(Timestamp, Vec<(String
             Some((
                 format!("{}@{latest}", card.entry.id),
                 tf(
-                    root.locale,
+                    model.locale,
                     "notifications.offer",
                     &[("app", &card.entry.name), ("version", &latest.to_string())],
                 ),
             ))
         })
         .collect();
-    Some((checked_at, offers))
+    Some(ConfirmedOffers {
+        checked_at,
+        expires_at,
+        offers,
+    })
+}
+
+pub(crate) fn invalidate(model: &LauncherModel, cx: &App) {
+    let Some(center) = cx.try_global::<Notifications>() else {
+        return;
+    };
+    if !center
+        .attempts
+        .values()
+        .any(|attempt| !attempt.accepted && !attempt.delivery.cancelled())
+    {
+        return;
+    }
+    let available = confirmed_offers(model)
+        .into_iter()
+        .flat_map(|check| check.offers.into_iter().map(|(key, _)| key))
+        .collect::<BTreeSet<_>>();
+    for (key, attempt) in &center.attempts {
+        if !attempt.accepted && !available.contains(key) {
+            attempt.delivery.cancel();
+        }
+    }
 }
 
 fn save_log(path: &Path, log: &BTreeSet<String>) -> io::Result<()> {
@@ -210,13 +294,24 @@ fn save_log(path: &Path, log: &BTreeSet<String>) -> io::Result<()> {
 }
 
 impl Notifications {
-    fn post(&mut self, key: String, title: &str, body: String) {
+    fn post(
+        &mut self,
+        key: String,
+        title: &str,
+        body: String,
+        check: &ConfirmedOffers,
+        clock: fn() -> Timestamp,
+    ) {
         if self.announced.contains(&key) || self.attempts.contains_key(&key) {
             return;
         }
         let number = self.next;
         self.next += 1;
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let delivery = Arc::new(Delivery {
+            state: AtomicU8::new(OPEN),
+            expires_at: check.expires_at,
+            clock,
+        });
         if self
             .adapter
             .requests
@@ -227,7 +322,9 @@ impl Notifications {
                 },
                 title: title.into(),
                 body,
-                cancelled: Arc::clone(&cancelled),
+                #[cfg(any(target_os = "macos", test))]
+                checked_at: check.checked_at,
+                delivery: Arc::clone(&delivery),
             }))
             .is_ok()
         {
@@ -235,92 +332,140 @@ impl Notifications {
                 key,
                 Attempt {
                     number,
-                    cancelled,
+                    delivery,
                     accepted: false,
                 },
             );
         }
     }
 
-    fn complete(&mut self, ticket: Ticket, accepted: bool) -> Option<io::Result<()>> {
-        let attempt = self.attempts.get_mut(&ticket.key)?;
+    fn complete(&mut self, ticket: Ticket, accepted: bool) -> bool {
+        let Some(attempt) = self.attempts.get_mut(&ticket.key) else {
+            return false;
+        };
         if attempt.number != ticket.number {
-            return None;
+            return false;
         }
-        let changed = if !accepted {
+        if !accepted {
             let was_accepted = attempt.accepted;
             self.attempts.remove(&ticket.key);
             if was_accepted {
                 self.adapter.dismiss(ticket.key.clone());
             }
             was_accepted && self.announced.remove(&ticket.key)
-        } else if attempt.cancelled.load(Ordering::Acquire) {
+        } else if attempt.delivery.cancelled() {
             self.adapter.dismiss(ticket.key.clone());
             self.attempts.remove(&ticket.key);
             false
         } else {
             attempt.accepted = true;
             self.announced.insert(ticket.key)
-        };
-        changed.then(|| save_log(&self.path, &self.announced))
+        }
     }
+}
+
+fn consume_responses(allow_activation: bool, cx: &mut App) -> bool {
+    let Some(center) = cx.try_global::<Notifications>() else {
+        return false;
+    };
+    let responses = center.adapter.responses.clone();
+    // Take the completed replies already queued, without waiting for any native request.
+    let mut changed = false;
+    for _ in 0..responses.len() {
+        let Ok(response) = responses.try_recv() else {
+            break;
+        };
+        match response {
+            Response::Accepted(ticket) => {
+                changed |= cx.global_mut::<Notifications>().complete(ticket, true);
+            }
+            Response::Failed(ticket) => {
+                changed |= cx.global_mut::<Notifications>().complete(ticket, false);
+            }
+            #[cfg(windows)]
+            Response::Activated(key) => {
+                if allow_activation {
+                    activate(&key, cx);
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = allow_activation;
+    changed
+}
+
+fn persist_after_poll(window: WindowHandle<RootView>, cx: &mut App) {
+    let center = cx.global::<Notifications>();
+    let result = save_log(&center.path, &center.announced);
+    let warning_changed = local_storage::report(
+        Store::Notifications,
+        result.as_ref().err().map(|_| Problem::Write),
+        cx,
+    );
+    if warning_changed {
+        let _ = window.update(cx, |_, _, cx| cx.notify());
+    }
+    if let Err(error) = result {
+        eprintln!("hedgerow: could not record notification result: {error}");
+    }
+}
+
+fn shutdown(cx: &mut App) -> Task<()> {
+    if let Some(center) = cx.try_global::<Notifications>() {
+        for attempt in center.attempts.values() {
+            attempt.delivery.cancel_unsubmitted();
+        }
+    }
+    if !consume_responses(false, cx) {
+        return Task::ready(());
+    }
+    let center = cx.global::<Notifications>();
+    let path = center.path.clone();
+    let announced = center.announced.clone();
+    // GPUI bounds the time available for quit tasks. Do not wait for new native replies,
+    // or hold the shutdown callback on file I/O before that timeout can take effect.
+    cx.background_executor().spawn(async move {
+        if let Err(error) = save_log(&path, &announced) {
+            eprintln!("hedgerow: could not save notification history at shutdown: {error}");
+        }
+    })
 }
 
 /// Runs as part of the existing desktop loop, only with a live production window.
 pub fn poll(window: WindowHandle<RootView>, cx: &mut App) {
-    let Some(center) = cx.try_global::<Notifications>() else {
-        return;
-    };
-    let responses = center.adapter.responses.clone();
-    while let Ok(response) = responses.try_recv() {
-        let result = match response {
-            Response::Accepted(ticket) => cx.global_mut::<Notifications>().complete(ticket, true),
-            Response::Failed(ticket) => cx.global_mut::<Notifications>().complete(ticket, false),
-            #[cfg(windows)]
-            Response::Activated(key) => {
-                activate(&key, cx);
-                None
-            }
-        };
-        if let Some(result) = result {
-            if local_storage::report(
-                Store::Notifications,
-                result.as_ref().err().map(|_| Problem::Write),
-                cx,
-            ) {
-                let _ = window.update(cx, |_, _, cx| cx.notify());
-            }
-            if let Err(error) = result {
-                eprintln!("hedgerow: could not record notification result: {error}");
-            }
-        }
+    if let Ok(root) = window.read(cx) {
+        let model = root.model.clone();
+        invalidate(model.read(cx), cx);
+    }
+    if consume_responses(true, cx) {
+        persist_after_poll(window, cx);
     }
 
-    let center = cx.global::<Notifications>();
-    if !center.enabled {
+    let Some(center) = cx
+        .try_global::<Notifications>()
+        .filter(|center| center.enabled)
+    else {
         return;
-    }
+    };
     let Ok(root) = window.read(cx) else { return };
-    let state = root.model.read(cx).state.as_ref();
-    let seen = state.and_then(|state| state.update_check.last_success);
+    let model = root.model.read(cx);
+    let seen = model
+        .state
+        .as_ref()
+        .and_then(|state| state.update_check.last_success);
     if seen.is_none() || seen == center.checked_at {
         return;
     }
-    // Check the backend result as well as the time-sensitive view. Active rows and
-    // retained offers after an incomplete check do not qualify.
-    if !state.is_some_and(|state| {
-        state.update_check.status == hedgerow_backend::UpdateCheckStatus::Complete
-    }) {
-        return;
-    }
     let title = t(root.locale, "notifications.title");
-    let Some((checked_at, offers)) = confirmed_offers(root, cx) else {
+    let clock = model.notification_clock();
+    let Some(mut check) = confirmed_offers(model) else {
         return;
     };
     let center = cx.global_mut::<Notifications>();
-    center.checked_at = Some(checked_at);
-    for (key, body) in offers {
-        center.post(key, title, body);
+    center.checked_at = Some(check.checked_at);
+    for (key, body) in std::mem::take(&mut check.offers) {
+        center.post(key, title, body, &check, clock);
     }
 }
 
@@ -351,13 +496,23 @@ pub(crate) mod tests {
             };
             assert_eq!(post.ticket.key, expected);
             assert!(!post.title.is_empty() && post.body.contains("0.4.0"));
-            assert!(!post.cancelled.load(Ordering::Acquire));
+            assert!(post.delivery.eligible());
+            assert!(post.checked_at < post.delivery.expires_at);
             self.post = Some(post);
+        }
+
+        pub(crate) fn can_submit(&self) -> bool {
+            self.post.as_ref().unwrap().delivery.eligible()
+        }
+
+        pub(crate) fn begin_submit(&self) {
+            assert!(self.post.as_ref().unwrap().delivery.claim());
         }
 
         pub(crate) fn result(&self, accepted: bool) {
             let ticket = self.post.as_ref().unwrap().ticket.clone();
             let result = if accepted {
+                let _ = self.post.as_ref().unwrap().delivery.claim();
                 Response::Accepted(ticket)
             } else {
                 Response::Failed(ticket)

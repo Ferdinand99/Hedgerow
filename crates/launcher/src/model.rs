@@ -123,6 +123,11 @@ impl LauncherModel {
         )
     }
 
+    #[cfg(any(windows, target_os = "macos", test))]
+    pub(crate) fn notification_clock(&self) -> fn() -> Timestamp {
+        self.clock
+    }
+
     pub fn new(locale: Locale) -> LauncherModel {
         LauncherModel {
             locale,
@@ -252,8 +257,20 @@ impl LauncherModel {
     }
 
     pub fn open_or_uninstall_blocked(&self, id: &AppId) -> bool {
-        self.app_commands_blocked()
-            || self.installing_slot.as_ref() == Some(id)
+        self.app_commands_blocked() || self.app_has_work(id)
+    }
+
+    pub(crate) fn app_has_work(&self, id: &AppId) -> bool {
+        self.installing_slot.as_ref() == Some(id)
+            || self.update_queue.items.iter().any(|item| {
+                self.update_queue.active
+                    && &item.update.id == id
+                    && matches!(
+                        item.status,
+                        hedgerow_backend::QueueItemStatus::Waiting
+                            | hedgerow_backend::QueueItemStatus::Running
+                    )
+            })
             || self.install_releases.contains_key(id)
             || self.progress.contains_key(id)
             || self.uninstalling.contains(id)
@@ -363,6 +380,7 @@ impl LauncherModel {
             _ => {}
         }
         self.publish_termination_policy();
+        crate::notifications::invalidate(self, cx);
         cx.notify();
     }
 
@@ -484,6 +502,7 @@ impl LauncherModel {
             Event::ImageReady { url, path } => self.load_picture(url, path, cx),
         }
         self.publish_termination_policy();
+        crate::notifications::invalidate(self, cx);
         cx.notify();
     }
 

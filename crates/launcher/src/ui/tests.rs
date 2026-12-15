@@ -1288,6 +1288,160 @@ fn status_menu_navigation_keeps_an_open_dialog_focused_until_escape(cx: &mut Tes
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
+fn poll_notification_adapter(h: &mut Harness) {
+    h.cx.update(|window, cx| {
+        let handle = window.window_handle().downcast::<RootView>().unwrap();
+        cx.defer(move |cx| crate::notifications::poll(handle, cx));
+    });
+    h.cx.run_until_parked();
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn checked_notification_offer() -> LauncherState {
+    let mut checked = state();
+    checked.apps[1].entry.latest_version = ver("0.4.0");
+    checked.update_check.last_success = Some(fixture_now());
+    checked
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn pending_notifications_are_cancelled_when_the_verified_offer_stops_qualifying(
+    cx: &mut TestAppContext,
+) {
+    use crate::notifications::{self, tests::Fake};
+    let mut h = Harness::new(cx, Locale::En);
+    let tag = "patient-partridge@0.4.0";
+    enum Change {
+        Expire,
+        Replace,
+        Reject,
+        Install,
+        Disable,
+    }
+    for change in [
+        Change::Expire,
+        Change::Replace,
+        Change::Reject,
+        Change::Install,
+        Change::Disable,
+    ] {
+        let profile = tempfile::tempdir().unwrap();
+        let mut fake = h.cx.update(|_, cx| Fake::setup(profile.path(), true, cx));
+        let mut checked = checked_notification_offer();
+        h.push(Event::State(checked.clone()));
+        poll_notification_adapter(&mut h);
+        fake.take_post(tag);
+        assert!(fake.can_submit());
+        match change {
+            Change::Expire => {
+                checked.catalog.as_mut().unwrap().expires_at =
+                    "2026-12-13T13:00:00Z".parse().unwrap();
+                h.push(Event::State(checked));
+            }
+            Change::Replace => {
+                let mut newer = card(
+                    "patient-partridge",
+                    "Patient Partridge",
+                    Some("0.3.0"),
+                    "0.5.0",
+                );
+                newer.entry.latest_version = ver("0.5.0");
+                checked.apps[1] = newer;
+                h.push(Event::State(checked));
+            }
+            Change::Reject => {
+                checked.update_check.status =
+                    UpdateCheckStatus::Failed(OpErrorKind::SignatureInvalid);
+                h.push(Event::State(checked));
+            }
+            Change::Install => {
+                checked.apps[1] = card(
+                    "patient-partridge",
+                    "Patient Partridge",
+                    Some("0.4.0"),
+                    "0.4.0",
+                );
+                h.push(Event::State(checked));
+            }
+            Change::Disable => h.cx.update(|_, cx| notifications::set_enabled(false, cx)),
+        }
+        assert!(!fake.can_submit());
+        // A platform completion can race cancellation. It cannot make a stale offer durable.
+        fake.result(true);
+        poll_notification_adapter(&mut h);
+        assert!(Fake::saved(profile.path()).is_empty());
+        fake.assert_no_post();
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn an_active_app_does_not_suppress_another_eligible_notification(cx: &mut TestAppContext) {
+    use crate::notifications::tests::Fake;
+    let mut h = Harness::new(cx, Locale::En);
+    let profile = tempfile::tempdir().unwrap();
+    let mut checked = checked_notification_offer();
+    checked.apps[0] = card("nimble-newt", "Nimble Newt", Some("0.3.0"), "0.4.0");
+    checked.apps[0].entry.latest_version = ver("0.4.0");
+    checked.update_check.checked.insert(id("nimble-newt"));
+    h.push(Event::State(checked));
+    h.push(Event::InstallSlot(Some(id("patient-partridge"))));
+    let mut fake = h.cx.update(|_, cx| Fake::setup(profile.path(), true, cx));
+    poll_notification_adapter(&mut h);
+    fake.take_post("nimble-newt@0.4.0");
+    fake.assert_no_post();
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn orderly_shutdown_saves_a_late_acceptance_even_without_another_poll(cx: &mut TestAppContext) {
+    assert_notification_shutdown(cx, false);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn orderly_shutdown_removes_an_acceptance_after_a_queued_late_failure(cx: &mut TestAppContext) {
+    assert_notification_shutdown(cx, true);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn assert_notification_shutdown(cx: &mut TestAppContext, late_failure: bool) {
+    use crate::notifications::tests::Fake;
+    let mut h = Harness::new(cx, Locale::En);
+    let profile = tempfile::tempdir().unwrap();
+    let mut fake = h.cx.update(|_, cx| Fake::setup(profile.path(), true, cx));
+    let tag = "patient-partridge@0.4.0";
+    let mut checked = checked_notification_offer();
+    h.push(Event::State(checked.clone()));
+    poll_notification_adapter(&mut h);
+    fake.take_post(tag);
+    fake.begin_submit();
+
+    // The native submission reply is still pending past the old five-second limit.
+    h.cx.executor()
+        .advance_clock(std::time::Duration::from_secs(6));
+    checked.update_check.last_success = Some("2026-12-14T12:01:00Z".parse().unwrap());
+    h.push(Event::State(checked));
+    poll_notification_adapter(&mut h);
+    fake.assert_no_post();
+    assert!(Fake::saved(profile.path()).is_empty());
+    fake.result(true);
+    if late_failure {
+        poll_notification_adapter(&mut h);
+        assert_eq!(Fake::saved(profile.path()), [tag.to_owned()].into());
+        fake.result(false);
+    }
+
+    cx.quit(); // GPUI's real shutdown observers run here, without the desktop poll.
+    if late_failure {
+        assert!(Fake::saved(profile.path()).is_empty());
+    } else {
+        assert_eq!(Fake::saved(profile.path()), [tag.to_owned()].into());
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 #[gpui::test]
 fn notification_acceptance_retries_after_refusal_and_only_opens_updates(cx: &mut TestAppContext) {
     use crate::notifications::{self, tests::Fake};
@@ -1300,71 +1454,62 @@ fn notification_acceptance_retries_after_refusal_and_only_opens_updates(cx: &mut
         crate::background::fake_status_menu(window, profile.path().to_owned(), true, cx);
         Fake::setup(profile.path(), false, cx)
     });
-    let poll = |h: &mut Harness| {
-        h.cx.update(|window, cx| {
-            let handle = window.window_handle().downcast::<RootView>().unwrap();
-            cx.defer(move |cx| notifications::poll(handle, cx));
-        });
-        h.cx.run_until_parked();
-    };
-    let mut checked = state();
-    checked.apps[1].entry.latest_version = ver("0.4.0");
-    checked.update_check.last_success = Some(fixture_now());
+    let mut checked = checked_notification_offer();
     h.push(Event::State(checked.clone()));
-    poll(&mut h);
+    poll_notification_adapter(&mut h);
     fake.assert_no_post();
 
     h.cx.update(|_, cx| notifications::set_enabled(true, cx));
     let mut incomplete = checked.clone();
     incomplete.update_check.status = UpdateCheckStatus::Incomplete;
     h.push(Event::State(incomplete));
-    poll(&mut h);
+    poll_notification_adapter(&mut h);
     let mut expired = checked.clone();
     expired.catalog.as_mut().unwrap().expires_at = "2026-12-13T13:00:00Z".parse().unwrap();
     h.push(Event::State(expired));
-    poll(&mut h);
+    poll_notification_adapter(&mut h);
     let mut unsigned = checked.clone();
     unsigned.apps[1].entry.latest_version = ver("0.3.5");
     unsigned.update_check.last_success = Some("2026-12-14T11:59:00Z".parse().unwrap());
     h.push(Event::State(unsigned));
-    poll(&mut h);
+    poll_notification_adapter(&mut h);
     fake.assert_no_post();
 
     let tag = "patient-partridge@0.4.0";
     h.push(Event::State(checked.clone()));
-    poll(&mut h);
+    poll_notification_adapter(&mut h);
     fake.take_post(tag);
-    poll(&mut h);
+    poll_notification_adapter(&mut h);
     fake.assert_no_post();
     assert!(Fake::saved(profile.path()).is_empty());
     fake.result(false);
-    poll(&mut h);
-    poll(&mut h);
+    poll_notification_adapter(&mut h);
+    poll_notification_adapter(&mut h);
     fake.assert_no_post();
     assert!(Fake::saved(profile.path()).is_empty());
 
     checked.update_check.last_success = Some("2026-12-14T12:01:00Z".parse().unwrap());
     h.push(Event::State(checked.clone()));
-    poll(&mut h);
+    poll_notification_adapter(&mut h);
     fake.take_post(tag);
     fake.result(true);
-    poll(&mut h);
+    poll_notification_adapter(&mut h);
     assert_eq!(Fake::saved(profile.path()), [tag.to_owned()].into());
 
     // Windows can report a failure asynchronously, even after Show accepted the request.
     fake.result(false);
-    poll(&mut h);
+    poll_notification_adapter(&mut h);
     fake.assert_no_post();
     assert!(Fake::saved(profile.path()).is_empty());
     checked.update_check.last_success = Some("2026-12-14T12:02:00Z".parse().unwrap());
     h.push(Event::State(checked.clone()));
-    poll(&mut h);
+    poll_notification_adapter(&mut h);
     fake.take_post(tag);
     fake.result(true);
-    poll(&mut h);
+    poll_notification_adapter(&mut h);
     checked.update_check.last_success = Some("2026-12-14T12:03:00Z".parse().unwrap());
     h.push(Event::State(checked));
-    poll(&mut h);
+    poll_notification_adapter(&mut h);
     fake.assert_no_post();
 
     let click = |key: &str| SystemNotificationResponse {

@@ -56,9 +56,11 @@ next sign-in. If the icon cannot be created, closing the window quits normally.
 Update notifications are off by default. When enabled, Hedgerow requests a notification for each
 app and version named by a confirmed catalog. Once the operating system accepts the request,
 Hedgerow remembers the app ID and version locally to avoid repeats. A rejected or failed request
-can be retried on the next successful check. macOS asks for permission only when it has no saved
-choice. The operating system controls presentation, including Focus and other quiet modes.
-Selecting a notification opens Updates in the running launcher.
+can be retried on the next successful check. Pending offers must still be current when the
+launcher submits them. macOS asks for permission only when it has no saved choice. Hedgerow
+saves replies it has already received at shutdown and lets the process exit without waiting for
+the operating system. Presentation is controlled by the operating system, including Focus and
+other quiet modes. Selecting a notification opens Updates in the running launcher.
 
 Settings shows the latest 100 update results, with version information and the local time.
 Recent results and favorite app IDs are stored on this device. Add favorites on an app's details
