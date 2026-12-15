@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::local_storage::{self, Problem, Store};
 
 const LIMIT: usize = 100;
-const MAX_BYTES: u64 = 1024 * 1024;
+const MAX_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -108,7 +108,7 @@ impl Global for History {}
 
 impl History {
     fn load(path: PathBuf) -> io::Result<Self> {
-        let mut entries: VecDeque<Entry> = match read_limited(&path, MAX_BYTES) {
+        let mut entries: VecDeque<Entry> = match read_limited(&path, MAX_BYTES as u64) {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => VecDeque::new(),
             Err(error) => return Err(error),
@@ -121,7 +121,30 @@ impl History {
         let mut updated = self.entries.clone();
         updated.push_front(entry);
         updated.truncate(LIMIT);
-        write_atomic(&self.path, &serde_json::to_vec_pretty(&updated)?)?;
+        let mut bytes = vec![b'['];
+        let mut retained = 0;
+        for item in &updated {
+            let row = serde_json::to_vec(item)?;
+            let separator = usize::from(retained > 0);
+            // The separator and the closing bracket count toward the read limit too.
+            if bytes.len() + separator + row.len() + 1 > MAX_BYTES {
+                break;
+            }
+            if separator != 0 {
+                bytes.push(b',');
+            }
+            bytes.extend(row);
+            retained += 1;
+        }
+        if retained == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "history entry exceeds the file limit",
+            ));
+        }
+        bytes.push(b']');
+        write_atomic(&self.path, &bytes)?;
+        updated.truncate(retained);
         self.entries = updated;
         Ok(())
     }
@@ -174,19 +197,63 @@ mod tests {
         );
     }
 
+    fn update(version: &str) -> Entry {
+        Entry {
+            app: AppId::new("newt").unwrap(),
+            from: Some("1.2.2".into()),
+            to: version.into(),
+            outcome: Outcome::Updated,
+            reason: None,
+            at: "2026-01-01T00:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn history_trims_only_oldest_entries_to_keep_a_nearly_full_file_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update-history.json");
+        let recent = update("1.3.0");
+        let mut old = update("1.2.3");
+        let small = serde_json::to_vec(&[recent.clone(), old.clone()])
+            .unwrap()
+            .len();
+        old.to.push_str(&"a".repeat(MAX_BYTES - small - 16));
+        let seed = serde_json::to_vec(&[recent.clone(), old]).unwrap();
+        assert_eq!(seed.len(), MAX_BYTES - 16);
+        std::fs::write(&path, seed).unwrap();
+
+        let newest = update("1.3.1");
+        let mut history = History::load(path.clone()).unwrap();
+        history.append(newest.clone()).unwrap();
+        assert_eq!(history.entries, VecDeque::from([newest, recent]));
+        assert_eq!(
+            History::load(path.clone()).unwrap().entries,
+            history.entries
+        );
+        assert!(std::fs::metadata(path).unwrap().len() <= MAX_BYTES as u64);
+    }
+
+    #[test]
+    fn one_entry_that_exceeds_the_serialized_limit_leaves_the_previous_file_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update-history.json");
+        let mut history = History::load(path.clone()).unwrap();
+        history.append(update("1.3.0")).unwrap();
+        let previous = std::fs::read(&path).unwrap();
+        // JSON escapes quotes, so this field by itself is below the serialized byte limit.
+        let huge = update(&"\"".repeat(MAX_BYTES / 2));
+        let error = history.append(huge).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(&path).unwrap(), previous);
+        assert_eq!(history.entries, History::load(path).unwrap().entries);
+    }
+
     #[test]
     fn only_the_latest_results_survive_reopening_and_failed_writes_leave_them_intact() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("update-history.json");
         let mut history = History::load(path.clone()).unwrap();
-        let entry = Entry {
-            app: AppId::new("newt").unwrap(),
-            from: Some("1.2.2".into()),
-            to: "1.2.3".into(),
-            outcome: Outcome::Updated,
-            reason: None,
-            at: "2026-01-01T00:00:00Z".into(),
-        };
+        let entry = update("1.2.3");
         for index in 0..=LIMIT {
             history
                 .append(Entry {
