@@ -346,6 +346,7 @@ mod tests {
                 notes: String::new(),
                 pub_date: None,
                 platforms: [(format!("darwin-{arch}"), asset.clone())].into(),
+                invalid_signatures: Default::default(),
             };
             assert_eq!(
                 size(entry_for_display(

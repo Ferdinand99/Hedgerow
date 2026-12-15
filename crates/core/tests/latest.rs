@@ -127,10 +127,10 @@ fn entries_that_cannot_be_used_are_dropped_and_do_not_spoil_the_rest() {
     assert!(!m.platforms.contains_key("darwin-aarch64"));
     assert!(!m.platforms.contains_key("darwin-x86_64"));
     assert!(!m.platforms.contains_key("windows-x86_64-msi"));
-    assert!(m.platforms.contains_key("windows-x86_64"));
+    assert!(select_asset(&m, Target::WindowsX64).is_ok());
     assert!(matches!(
         select_asset(&m, Target::MacUniversal),
-        Err(ArtifactError::NoAssetForPlatform)
+        Err(ArtifactError::BadSignatureEncoding)
     ));
 }
 

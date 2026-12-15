@@ -536,6 +536,48 @@ async fn signature_catalog_and_space_failures_stop_before_the_next_app() {
 }
 
 #[tokio::test]
+async fn missing_empty_oversized_and_malformed_signatures_stop_and_allow_explicit_retry() {
+    for signature in [
+        None,
+        Some(String::new()),
+        Some("a".repeat(4097)),
+        Some("!".into()),
+    ] {
+        let w = World::start(options()).await;
+        checked(&w).await;
+        let manifest_hits = requests_for(&w, PARTRIDGE_LATEST);
+        let mut asset = serde_json::json!({
+            "url": format!("https://localhost:{}/dl/{NEWT}/setup.exe", w.server.port)
+        });
+        if let Some(signature) = signature {
+            asset["signature"] = signature.into();
+        }
+        let manifest = serde_json::json!({
+            "version": "1.2.3",
+            "platforms": { "windows-x86_64": asset },
+        });
+        w.routes.set(NEWT_LATEST, Reply::Ok(bytes_of(&manifest)));
+        w.send(updates());
+        let done = queue_event(&w, |q| !q.active).await;
+        assert_eq!(
+            statuses(&done),
+            [
+                Status::Failed(OpErrorKind::SignatureInvalid),
+                Status::Stopped
+            ]
+        );
+        assert_eq!(requests_for(&w, PARTRIDGE_LATEST), manifest_hits);
+        assert_eq!(w.download_hits(), 0);
+        assert!(w.fake.installed_versions().is_empty());
+
+        publish_release(&w.routes, w.server.port, NEWT, "1.2.3", app_key());
+        w.send(Command::RetryUpdates);
+        let recovered = queue_event(&w, |q| !q.active).await;
+        assert_eq!(statuses(&recovered), [Status::Updated, Status::Updated]);
+    }
+}
+
+#[tokio::test]
 async fn a_pending_relaunch_excludes_a_new_app_queue() {
     let mut opts = options();
     opts.self_update = Some(SelfUpdateDeps {

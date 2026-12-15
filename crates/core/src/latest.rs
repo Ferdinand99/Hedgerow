@@ -7,7 +7,7 @@
 //! and what it points to is only used after [`crate::verify_artifact`] has checked it against the
 //! key of the app.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use semver::Version;
 use serde::Deserialize;
@@ -48,6 +48,8 @@ pub struct LatestManifest {
     /// `darwin-universal`, ...). An entry with an address that is not `https`, an address that is
     /// not an address, or a signature that is too long is left out.
     pub platforms: BTreeMap<String, PlatformAsset>,
+    /// Entries with a usable URL but a missing, empty or oversized signature.
+    pub invalid_signatures: BTreeSet<String>,
 }
 
 /// One file of a release.
@@ -68,12 +70,6 @@ struct Raw {
     platforms: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Deserialize)]
-struct RawAsset {
-    signature: String,
-    url: String,
-}
-
 /// Reads a `latest.json`. Fields that are not known are ignored. An entry for a system that
 /// cannot be used is dropped and does not spoil the others.
 pub fn parse_latest(bytes: &[u8]) -> Result<LatestManifest, ArtifactError> {
@@ -88,32 +84,38 @@ pub fn parse_latest(bytes: &[u8]) -> Result<LatestManifest, ArtifactError> {
     let version: Version = version_text
         .parse()
         .map_err(|e| ArtifactError::BadManifest(format!("version: {e}")))?;
-    let platforms = raw
-        .platforms
-        .into_iter()
-        .filter_map(|(key, value)| {
-            let asset: RawAsset = serde_json::from_value(value).ok()?;
-            let url = Url::parse(&asset.url).ok()?;
-            if url.scheme() != "https"
-                || asset.signature.is_empty()
-                || asset.signature.len() > MAX_SIGNATURE_CHARS
-            {
-                return None;
+    let mut platforms = BTreeMap::new();
+    let mut invalid_signatures = BTreeSet::new();
+    for (key, value) in raw.platforms {
+        let Some(url) = value
+            .get("url")
+            .and_then(|value| value.as_str())
+            .and_then(|url| Url::parse(url).ok())
+            .filter(|url| url.scheme() == "https")
+        else {
+            continue;
+        };
+        match value.get("signature").and_then(|value| value.as_str()) {
+            Some(signature) if !signature.is_empty() && signature.len() <= MAX_SIGNATURE_CHARS => {
+                platforms.insert(
+                    key,
+                    PlatformAsset {
+                        signature: signature.to_owned(),
+                        url,
+                    },
+                );
             }
-            Some((
-                key,
-                PlatformAsset {
-                    signature: asset.signature,
-                    url,
-                },
-            ))
-        })
-        .collect();
+            _ => {
+                invalid_signatures.insert(key);
+            }
+        }
+    }
     Ok(LatestManifest {
         version,
         notes: raw.notes.unwrap_or_default(),
         pub_date: raw.pub_date,
         platforms,
+        invalid_signatures,
     })
 }
 
@@ -152,9 +154,15 @@ pub fn select_asset_entry_for_arch<'a>(
             keys
         }
     };
-    keys.into_iter()
-        .find_map(|key| m.platforms.get(key).map(|asset| (key, asset)))
-        .ok_or(ArtifactError::NoAssetForPlatform)
+    for key in keys {
+        if m.invalid_signatures.contains(key) {
+            return Err(ArtifactError::BadSignatureEncoding);
+        }
+        if let Some(asset) = m.platforms.get(key) {
+            return Ok((key, asset));
+        }
+    }
+    Err(ArtifactError::NoAssetForPlatform)
 }
 
 /// What an acceptable offer means for the installed version.
