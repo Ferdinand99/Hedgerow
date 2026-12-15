@@ -104,6 +104,33 @@ fn active_updates_show_only_the_selected_installers_release_details() {
 }
 
 #[test]
+fn a_selected_installer_with_unknown_size_matches_the_detail_size_label() {
+    let card = sized_app("nimble-newt", Some(9 * MIB), None);
+    let selection = InstallSelection {
+        installed: Some(ver("0.5.0")),
+        version: ver("0.6.0"),
+        download_bytes: None,
+    };
+    for (locale, unknown) in [(Locale::En, "Unknown"), (Locale::Nb, "Ukjent")] {
+        let row = active_update_row(&card.entry.id, Some(&selection), &[], locale);
+        assert_eq!(row.download_size.as_deref(), Some(unknown));
+
+        let mut detail = hedgerow_ui_model::detail_model(&card, WIN, locale, false, None);
+        let size_label = hedgerow_ui_model::t(locale, "detail.download_size");
+        detail.show_active_install(None, &[], locale);
+        assert!(detail
+            .info_rows
+            .iter()
+            .all(|(label, _)| label != size_label));
+        detail.show_active_install(Some(&selection), &[], locale);
+        assert!(detail
+            .info_rows
+            .iter()
+            .any(|(label, size)| label == size_label && size == unknown));
+    }
+}
+
+#[test]
 fn shows_only_news_identified_as_the_app_and_its_exact_release() {
     let mut card = sized_app("nimble-newt", Some(MIB), None);
     let correct = release_news_id(card.entry.id.as_str(), &ver("0.6.0"));

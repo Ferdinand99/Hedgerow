@@ -446,6 +446,18 @@ impl LauncherModel {
                 self.failed(id, err, cx);
                 self.restart_if_free();
             }
+            Event::LinkFailed { id, err } => {
+                eprintln!("hedgerow: {err}");
+                let text = match id {
+                    Some(id) => hedgerow_ui_model::tf(
+                        self.locale,
+                        "error.website",
+                        &[("app", &self.app_name(&id))],
+                    ),
+                    None => t(self.locale, "error.global.website").into(),
+                };
+                self.push_toast(text, cx);
+            }
             Event::ImageReady { url, path } => self.load_picture(url, path, cx),
         }
         cx.notify();

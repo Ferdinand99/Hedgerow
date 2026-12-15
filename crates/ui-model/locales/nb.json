@@ -188,6 +188,8 @@
 
   "toast.dismiss": "Lukk",
 
+  "error.website": "Kunne ikke åpne nettsiden til {app}.",
+  "error.global.website": "Kunne ikke åpne nettsiden.",
   "error.offline": "Får ikke kontakt med Hedgerow-serverne. Sjekk nettforbindelsen og prøv igjen.",
   "error.catalog_invalid": "Katalogen kunne ikke brukes. Prøv igjen senere.",
   "error.catalog_outdated": "Katalogen er utdatert, så ingenting kan installeres nå. Sjekk at klokken på maskinen stemmer og at du er på nett.",

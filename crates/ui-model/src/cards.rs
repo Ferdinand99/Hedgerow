@@ -386,12 +386,8 @@ impl DetailModel {
                 },
             );
             self.info_rows.insert(0, (version_label.into(), value));
-            if let Some(bytes) = release.and_then(|r| r.download_bytes) {
-                self.info_rows.insert(
-                    1,
-                    (size_label.into(), download_size_label(Some(bytes), locale)),
-                );
-            }
+            let size = download_size_label(release.and_then(|r| r.download_bytes), locale);
+            self.info_rows.insert(1, (size_label.into(), size));
         }
     }
 }

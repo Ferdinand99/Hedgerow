@@ -158,9 +158,10 @@ impl RenderOnce for AppCardView {
             let action_id = id.clone();
             let mut b = button(element_id, p.label.clone(), kind, p.enabled, 40.0, &th)
                 .debug_selector(move || format!("primary-{action_id}"))
-                .when(is_update_row, |b| {
-                    b.aria_label(tf(locale, "updates.action", &[("app", &card.title)]))
-                });
+                .when(
+                    is_update_row && p.action == hedgerow_ui_model::PrimaryAction::Update,
+                    |b| b.aria_label(tf(locale, "updates.action", &[("app", &card.title)])),
+                );
             if p.enabled {
                 let on = with_root(&self.root, &id, move |root, id, _, cx| {
                     root.on_rendered_primary(id, &p, is_update_row, cx);

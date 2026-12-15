@@ -147,6 +147,11 @@ pub enum Event {
         id: Option<AppId>,
         err: OpError,
     },
+    /// Opening a website did not work. Any app operation is still independent of this link.
+    LinkFailed {
+        id: Option<AppId>,
+        err: OpError,
+    },
     /// A picture is in the cache and can be drawn from this file.
     ImageReady {
         url: Url,

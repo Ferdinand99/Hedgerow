@@ -130,12 +130,14 @@ impl RootView {
                 .on_click(cx.listener(|this, _, _, cx| this.go(Page::Updates, cx))),
             )
             .when(update_status != UpdatesStatus::Available, |nav| {
+                let status = update_status.text(locale);
                 nav.child(
                     div()
                         .mx(px(10.0))
                         .text_size(px(11.0))
                         .text_color(th.text_secondary)
-                        .child(update_status.text(locale)),
+                        .debug_selector(|| "nav-updates-status".into())
+                        .child(status),
                 )
             });
 

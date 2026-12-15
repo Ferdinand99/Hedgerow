@@ -266,7 +266,7 @@ impl Drop for RefreshGuard<'_> {
         let mut shared = self.ctx.lock_shared();
         shared.refreshing = false;
         if !self.finished {
-            shared.last_error = Some(OpErrorKind::Other);
+            shared.last_error.get_or_insert(OpErrorKind::Other);
         }
         let now = self.ctx.now();
         let mut state = self.ctx.state(&shared, now, self.finished);
@@ -724,7 +724,6 @@ impl Ctx {
 
     fn catalog_refresh_failed(&self, err: OpError) {
         let mut busy = self.lock_busy();
-        self.lock_shared().last_error = Some(err.kind);
         if matches!(
             err.kind,
             OpErrorKind::SignatureInvalid
@@ -735,6 +734,7 @@ impl Ctx {
         ) {
             self.block_catalog_updates(&mut busy, err.kind);
         }
+        self.lock_shared().last_error = busy.catalog_block.or(Some(err.kind));
         self.send(Event::Failed { id: None, err });
     }
 
@@ -787,7 +787,7 @@ impl Ctx {
                 }
                 shared.set_catalog(verified);
                 shared.source = CatalogSource::Network;
-                shared.last_error = None;
+                shared.last_error = busy.catalog_block;
             }
             Err(e) => self.catalog_refresh_failed(e),
         }
@@ -985,7 +985,7 @@ impl Ctx {
             Command::OpenLink(url) => {
                 tokio::spawn(async move {
                     if let Err(err) = ctx.open_link(&url).await {
-                        ctx.send(Event::Failed { id: None, err });
+                        ctx.send(Event::LinkFailed { id: None, err });
                     }
                 });
             }
@@ -1007,6 +1007,7 @@ impl Ctx {
     /// `Failed` and not with a window that waits for ever.
     fn run_op(ctx: Arc<Ctx>, id: AppId, op: Op) {
         let report_done = matches!(op, Op::Install(_) | Op::Uninstall);
+        let opening_link = matches!(op, Op::OpenHomepage);
         let reservation = match op {
             Op::OpenHomepage => None,
             _ => match ctx.acquire(&id, matches!(op, Op::Install(_)), false) {
@@ -1046,7 +1047,11 @@ impl Ctx {
                     "the operation failed unexpectedly: {e}"
                 )))
             });
-            if matches!(result, Ok(true)) {
+            if opening_link {
+                if let Err(err) = result {
+                    ctx.send(Event::LinkFailed { id: Some(id), err });
+                }
+            } else if matches!(result, Ok(true)) {
                 ctx.emit_state();
                 ctx.send(Event::AppOfferChanged(id));
             } else {

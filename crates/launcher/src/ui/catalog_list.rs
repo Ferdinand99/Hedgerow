@@ -504,6 +504,7 @@ impl RootView {
         let width = self.card_width(window, 1);
         let (
             offers,
+            active,
             managed_elsewhere,
             summary,
             status,
@@ -517,10 +518,21 @@ impl RootView {
             let state = model.state.as_ref();
             let target = state.and_then(|s| s.target);
             let news = state.map_or(&[][..], |s| s.news.as_slice());
-            let row = |source: &AppCard, update| {
+            let is_active = |source: &AppCard| model.update_in_progress(&source.entry.id);
+            let row = |source: &AppCard, update, active| {
                 let mut card =
                     card_model_for(source, target, locale, model.activity(&source.entry.id));
                 model.restrict_app_card(&mut card);
+                if active {
+                    card.primary = None;
+                    card.menu.retain(|item| {
+                        !matches!(
+                            item.action,
+                            hedgerow_ui_model::MenuAction::Open
+                                | hedgerow_ui_model::MenuAction::Uninstall
+                        )
+                    });
+                }
                 AppCardView {
                     root: root.clone(),
                     theme: self.theme,
@@ -539,34 +551,25 @@ impl RootView {
                     .apps
                     .iter()
                     .copied()
-                    .chain(state.into_iter().flat_map(|s| &s.apps).filter(|card| {
-                        model.update_in_progress(&card.entry.id)
-                            && !updates
-                                .apps
-                                .iter()
-                                .any(|shown| shown.entry.id == card.entry.id)
-                    }))
+                    .filter(|source| !is_active(source))
+                    .map(|source| row(source, update_row(source, target, news, locale), false))
+                    .collect::<Vec<_>>(),
+                state
+                    .into_iter()
+                    .flat_map(|state| &state.apps)
+                    .filter(|source| is_active(source))
                     .map(|source| {
                         let id = &source.entry.id;
-                        let update = if model.progress.contains_key(id)
-                            || model.install_release(id).is_some()
-                        {
-                            Some(active_update_row(
-                                id,
-                                model.install_release(id),
-                                news,
-                                locale,
-                            ))
-                        } else {
-                            update_row(source, target, news, locale)
-                        };
-                        row(source, update)
+                        let update = active_update_row(id, model.install_release(id), news, locale);
+                        row(source, Some(update), true)
                     })
                     .collect::<Vec<_>>(),
                 updates
                     .managed_elsewhere
                     .iter()
-                    .map(|source| row(source, None))
+                    .copied()
+                    .filter(|source| !is_active(source))
+                    .map(|source| row(source, None, false))
                     .collect::<Vec<_>>(),
                 updates.summary(&busy, target),
                 updates.status,
@@ -593,18 +596,14 @@ impl RootView {
                 }
             }))
         });
-        let has_offers = !offers.is_empty();
+        let has_rows = !offers.is_empty() || !active.is_empty();
         let queue = self.render_update_queue(cx);
-        let body = if !has_offers {
-            self.empty_message(status.text(locale)).into_any_element()
-        } else {
-            div()
-                .flex()
-                .flex_none()
-                .flex_col()
-                .gap(px(10.0))
-                .children(offers)
-                .into_any_element()
+        let show_status = match status {
+            UpdatesStatus::Available => false,
+            UpdatesStatus::NoInstalledApps
+            | UpdatesStatus::NoneManaged
+            | UpdatesStatus::UpToDate => !has_rows && !queue_busy,
+            _ => true,
         };
         self.page_frame("updates")
             .child(
@@ -620,7 +619,7 @@ impl RootView {
             .when_some(last_success, |page, text| {
                 page.child(div().text_color(self.theme.text_secondary).child(text))
             })
-            .when(has_offers && !queue_busy, |page| {
+            .when(summary.count != 0 && !queue_busy, |page| {
                 page.child(
                     div()
                         .flex()
@@ -655,17 +654,38 @@ impl RootView {
                             )
                         }),
                 )
-                .when(status == UpdatesStatus::Incomplete, |page| {
-                    page.child(
-                        div()
-                            .debug_selector(|| "updates-incomplete".into())
-                            .text_color(self.theme.warn)
-                            .child(status.text(locale)),
-                    )
-                })
+            })
+            .when(show_status, |page| {
+                let text = status.text(locale);
+                page.child(
+                    div()
+                        .debug_selector(|| "updates-status".into())
+                        .child(if has_rows {
+                            div()
+                                .text_color(self.theme.text_secondary)
+                                .when(status == UpdatesStatus::Incomplete, |message| {
+                                    message
+                                        .debug_selector(|| "updates-incomplete".into())
+                                        .text_color(self.theme.warn)
+                                })
+                                .child(text)
+                                .into_any_element()
+                        } else {
+                            self.empty_message(text).into_any_element()
+                        }),
+                )
             })
             .children(queue)
-            .when(has_offers || !queue_busy, |page| page.child(body))
+            .when(has_rows, |page| {
+                page.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .children(active.into_iter().chain(offers)),
+                )
+            })
             .when(!managed_elsewhere.is_empty(), |page| {
                 page.child(
                     div()
@@ -676,6 +696,7 @@ impl RootView {
                         .child(
                             div()
                                 .id("updates-managed-elsewhere")
+                                .debug_selector(|| "updates-managed-elsewhere".into())
                                 .role(Role::Heading)
                                 .aria_level(2)
                                 .text_size(px(18.0))

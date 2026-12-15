@@ -8,7 +8,7 @@ use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
 use hedgerow_backend::{
     AppCard, AppUpdate, CatalogInfo, CatalogSource, Command, Event, InstallSelection,
     LauncherState, OpError, OpErrorKind, OpEvent, QueueItem, QueueItemStatus, SelfUpdateState,
-    UpdateQueue,
+    UpdateCheckStatus, UpdateQueue,
 };
 use hedgerow_catalog::{AppEntry, AppId, Freshness, NewsItem};
 use hedgerow_core::{app_view, InstallKind, Installation, Managed, Offer, Target};
@@ -472,6 +472,175 @@ fn an_active_download_keeps_its_selected_release_across_refresh(cx: &mut TestApp
         .cx
         .debug_bounds("download-title-Patient Partridge 0.4.0")
         .is_some());
+}
+
+fn show_overview_transfer(h: &mut Harness, size: Option<u64>) -> AppId {
+    let app = id("patient-partridge");
+    h.push(Event::State(state()));
+    h.root(|view, cx| view.go(Page::Updates, cx));
+    h.push(Event::InstallSlot(Some(app.clone())));
+    h.push(Event::InstallSelected {
+        id: app.clone(),
+        release: InstallSelection {
+            installed: Some(ver("0.3.0")),
+            version: ver("0.4.0"),
+            download_bytes: size,
+        },
+    });
+    h.push(Event::Progress {
+        id: app.clone(),
+        ev: OpEvent::Downloading {
+            received: 1024,
+            total: Some(4 * 1024),
+        },
+    });
+    app
+}
+
+#[gpui::test]
+fn active_updates_show_check_status_on_the_page_and_in_the_sidebar(cx: &mut TestAppContext) {
+    use hedgerow_ui_model::UpdatesStatus;
+    let mut h = Harness::new(cx, Locale::En);
+    show_overview_transfer(&mut h, None);
+    for (check, expected) in [
+        (
+            UpdateCheckStatus::Failed(OpErrorKind::Offline),
+            UpdatesStatus::Offline,
+        ),
+        (
+            UpdateCheckStatus::Failed(OpErrorKind::SignatureInvalid),
+            UpdatesStatus::CatalogRejected,
+        ),
+        (UpdateCheckStatus::Checking, UpdatesStatus::Checking),
+        // The failed retry preserves the rejected state provided by the backend.
+        (
+            UpdateCheckStatus::Failed(OpErrorKind::SignatureInvalid),
+            UpdatesStatus::CatalogRejected,
+        ),
+        (UpdateCheckStatus::Incomplete, UpdatesStatus::Incomplete),
+    ] {
+        let mut current = state();
+        current.update_check.status = check;
+        h.push(Event::State(current));
+        h.draw();
+        h.model
+            .read_with(h.cx, |m, _| assert_eq!(m.app_updates().status, expected));
+        assert!(h.cx.debug_bounds("updates-status").is_some());
+        assert!(h.cx.debug_bounds("nav-updates-status").is_some());
+        assert!(h.cx.debug_bounds("updates-summary").is_none());
+        assert!(h.cx.debug_bounds("update-versions-0.3.0 → 0.4.0").is_some());
+        assert!(h
+            .cx
+            .debug_bounds("download-title-Patient Partridge 0.4.0")
+            .is_some());
+    }
+    h.push(Event::State(state()));
+    h.draw();
+    assert!(h.cx.debug_bounds("updates-status").is_none());
+    assert!(h.cx.debug_bounds("nav-updates-status").is_none());
+    assert!(h.cx.debug_bounds("update-versions-0.3.0 → 0.4.0").is_some());
+}
+
+#[gpui::test]
+fn an_active_update_has_one_row_even_if_its_management_changes(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    let app = show_overview_transfer(&mut h, None);
+    for managed in [Managed::ByLauncher, Managed::ByStore, Managed::ByApp] {
+        let mut current = state();
+        current.apps[1].view.status = hedgerow_core::AppStatus::Installed {
+            version: Some(ver("0.3.0")),
+            managed,
+        };
+        current.apps[1].view.actions = hedgerow_core::Actions {
+            open: true,
+            ..hedgerow_core::Actions::NONE
+        };
+        h.push(Event::State(current));
+        h.draw();
+        assert!(h.cx.debug_bounds("updates-managed-elsewhere").is_none());
+        assert!(h.cx.debug_bounds("card-patient-partridge").is_some());
+        assert!(h.cx.debug_bounds("primary-patient-partridge").is_none());
+        assert!(h.cx.debug_bounds("update-versions-0.3.0 → 0.4.0").is_some());
+    }
+
+    h.push(Event::InstallSlot(None));
+    h.push(Event::Done { id: app.clone() });
+    h.draw();
+    assert!(h.cx.debug_bounds("updates-managed-elsewhere").is_some());
+    let open = h.cx.debug_bounds("primary-patient-partridge").unwrap();
+    h.cx.simulate_click(open.center(), gpui::Modifiers::default());
+    h.cx.run_until_parked();
+    assert_eq!(h.sent(), [Command::Open(app)]);
+}
+
+#[gpui::test]
+fn a_website_failure_keeps_the_selected_release_and_progress_until_completion(
+    cx: &mut TestAppContext,
+) {
+    let mut h = Harness::new(cx, Locale::En);
+    let app = show_overview_transfer(&mut h, Some(8 * 1024 * 1024));
+    h.root(|view, cx| view.on_open_website(&app, cx));
+    assert_eq!(h.sent(), [Command::OpenHomepage(app.clone())]);
+    h.push(Event::LinkFailed {
+        id: Some(app.clone()),
+        err: OpError::new(OpErrorKind::NotAvailable, "browser unavailable"),
+    });
+    h.model.read_with(h.cx, |m, _| {
+        assert_eq!(m.install_release(&app).unwrap().version, ver("0.4.0"));
+        assert_eq!(
+            m.active_download(),
+            Some((
+                &app,
+                &OpEvent::Downloading {
+                    received: 1024,
+                    total: Some(4096)
+                }
+            ))
+        );
+        assert_eq!(m.toasts.len(), 1);
+        assert_eq!(
+            m.toasts[0].text,
+            "Could not open the website for Patient Partridge."
+        );
+    });
+    h.draw();
+    assert!(h
+        .cx
+        .debug_bounds("download-title-Patient Partridge 0.4.0")
+        .is_some());
+    assert!(h.cx.debug_bounds("update-size-8.0 MB").is_some());
+
+    h.push(Event::InstallSlot(None));
+    h.push(Event::Done { id: app.clone() });
+    h.model.read_with(h.cx, |m, _| {
+        assert!(m.install_release(&app).is_none());
+        assert!(m.active_download().is_none());
+    });
+    h.draw();
+    assert!(h
+        .cx
+        .debug_bounds("download-title-Patient Partridge 0.4.0")
+        .is_none());
+}
+
+#[gpui::test]
+fn active_rows_call_the_selected_catalog_size_unknown_even_with_a_live_total(
+    cx: &mut TestAppContext,
+) {
+    for (locale, selector) in [
+        (Locale::En, "update-size-Unknown"),
+        (Locale::Nb, "update-size-Ukjent"),
+    ] {
+        let mut h = Harness::new(cx, locale);
+        show_overview_transfer(&mut h, None);
+        h.draw();
+        assert!(h.cx.debug_bounds(selector).is_some());
+        assert!(h.cx.debug_bounds("updates-summary").is_none());
+        assert!(h
+            .cx
+            .debug_bounds("download-title-Patient Partridge 0.4.0")
+            .is_some());
+    }
 }
 
 #[gpui::test]

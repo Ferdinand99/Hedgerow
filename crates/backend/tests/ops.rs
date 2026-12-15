@@ -63,6 +63,67 @@ fn publish_sized_catalog(routes: &Routes, seq: u64, version: &str, bytes: u64) {
 }
 
 #[tokio::test]
+async fn a_rejected_catalog_remains_visible_through_a_503_during_a_single_update() {
+    use hedgerow_backend::AppUpdate;
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let w = World::start_with_routes(
+        Options {
+            installed: Some(nsis_user("1.2.2")),
+            ..Options::default()
+        },
+        |routes| {
+            routes.set(
+                "/dl/nimble-newt/setup.exe",
+                Reply::Held {
+                    started: started.clone(),
+                    release: release.clone(),
+                    bytes: payload(),
+                },
+            );
+        },
+    )
+    .await;
+    wait_state(&w.handle, |s| s.update_check.checked.contains(&id(NN))).await;
+    w.send(Command::Update(AppUpdate {
+        id: id(NN),
+        version: ver("1.2.3"),
+    }));
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    w.routes.set(
+        "/hedgerow.tools/catalog/v1/catalog.json.sig",
+        Reply::Ok(b"bad signature".to_vec()),
+    );
+    let rejected = refresh_apps(&w).await;
+    assert_eq!(
+        rejected.update_check.status,
+        UpdateCheckStatus::Failed(OpErrorKind::SignatureInvalid)
+    );
+    w.routes.set(
+        "/hedgerow.tools/catalog/v1/catalog.json",
+        Reply::Status(503),
+    );
+    let failed = refresh_apps(&w).await;
+    assert_eq!(failed.update_check.status, rejected.update_check.status);
+    assert_eq!(
+        failed.catalog.unwrap().last_error,
+        Some(OpErrorKind::SignatureInvalid)
+    );
+    assert!(failed.update_check.checked.is_empty());
+
+    publish_sized_catalog(&w.routes, 1001, "1.2.3", 200_000);
+    let verified = refresh_apps(&w).await;
+    assert_eq!(verified.update_check.status, UpdateCheckStatus::Complete);
+    assert!(verified.update_check.checked.contains(&id(NN)));
+    release.notify_one();
+    let done = w.until_end(NN).await;
+    assert!(matches!(done.last(), Some(Event::Done { .. })));
+}
+
+#[tokio::test]
 async fn a_single_install_keeps_its_selection_when_refresh_offers_a_newer_release() {
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
@@ -1626,11 +1687,27 @@ async fn only_links_that_the_catalog_names_are_opened() {
     w.send(Command::OpenLink(
         Url::parse("https://hedgerow.tools/somewhere-else/").unwrap(),
     ));
-    let events = collect_until(&w.handle, |e| matches!(e, Event::Failed { .. })).await;
+    let events = collect_until(&w.handle, |e| matches!(e, Event::LinkFailed { .. })).await;
     match events.last() {
-        Some(Event::Failed { id: None, err }) => {
+        Some(Event::LinkFailed { id: None, err }) => {
             assert_eq!(err.kind, OpErrorKind::HostNotAllowed, "{err}")
         }
         other => panic!("expected a refusal, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn a_refused_homepage_has_its_own_failure_event() {
+    let w = World::start(Options::default()).await;
+    w.ready().await;
+    let missing = id("missing-app");
+    w.send(Command::OpenHomepage(missing.clone()));
+    let events = collect_until(&w.handle, |e| {
+        matches!(e, Event::LinkFailed { .. } | Event::Failed { .. })
+    })
+    .await;
+    assert!(
+        matches!(events.last(), Some(Event::LinkFailed { id: Some(app), err })
+        if app == &missing && err.kind == OpErrorKind::NotAvailable)
+    );
 }

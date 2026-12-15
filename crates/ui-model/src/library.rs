@@ -230,9 +230,7 @@ pub fn active_update_row(
             .installed
             .as_ref()
             .map(|installed| versions(installed, &release.version, locale)),
-        download_size: release
-            .download_bytes
-            .map(|bytes| download_size_label(Some(bytes), locale)),
+        download_size: Some(download_size_label(release.download_bytes, locale)),
         whats_new: news_for_release(id, &release.version, news, locale),
     }
 }

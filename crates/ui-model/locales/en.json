@@ -188,6 +188,8 @@
 
   "toast.dismiss": "Dismiss",
 
+  "error.website": "Could not open the website for {app}.",
+  "error.global.website": "Could not open the website.",
   "error.offline": "Can't reach the Hedgerow servers. Check your internet connection and try again.",
   "error.catalog_invalid": "The catalog could not be used. Try again later.",
   "error.catalog_outdated": "The catalog is out of date, so nothing can be installed now. Check that the clock on this computer is right and that you are online.",
