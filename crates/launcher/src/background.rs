@@ -11,6 +11,9 @@ use hedgerow_ui_model::{Locale, UpdatesStatus};
 
 use crate::ui::root::{Page, RootView};
 
+#[cfg(target_os = "macos")]
+pub(crate) mod macos_termination;
+
 #[cfg(any(windows, target_os = "macos"))]
 mod native;
 

@@ -134,8 +134,7 @@ pub struct RootView {
 
 impl RootView {
     pub(crate) fn can_quit(&self, cx: &App) -> bool {
-        let model = self.model.read(cx);
-        !model.apps_busy() && !model.self_update.is_busy() && !model.restart_requested
+        self.model.read(cx).can_quit()
     }
 
     pub(crate) fn request_quit(&mut self, cx: &mut App) {

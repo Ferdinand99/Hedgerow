@@ -10,6 +10,10 @@ description = "The official desktop launcher for the Hedgerow apps"
 name = "hedgerow"
 path = "src/main.rs"
 
+[[test]]
+name = "macos_termination"
+harness = false
+
 [features]
 # Lets the program draw its window into an image and exit (HEDGEROW_SMOKE_SCREENSHOT=<file>),
 # which is how CI checks that the window renders on Windows and macOS. Never in a shipped build.
@@ -59,7 +63,7 @@ block2 = "0.6"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSBundle", "NSError", "NSString"] }
 objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNNotificationContent", "UNNotificationRequest", "UNNotificationSettings", "UNNotificationTrigger", "UNUserNotificationCenter"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWorkspace", "NSAccessibility", "NSStatusItem", "NSView", "NSWindow"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSWorkspace", "NSAccessibility", "NSStatusItem", "NSView", "NSWindow"] }
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 raw-window-handle = "0.6"

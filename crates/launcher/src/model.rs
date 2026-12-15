@@ -348,6 +348,7 @@ impl LauncherModel {
                             this.self_generation += 1;
                             this.restart_when_ready = false;
                             this.self_update = before;
+                            this.publish_termination_policy();
                             cx.notify();
                         }
                     })
@@ -357,6 +358,7 @@ impl LauncherModel {
             }
             _ => {}
         }
+        self.publish_termination_policy();
         cx.notify();
     }
 
@@ -472,6 +474,7 @@ impl LauncherModel {
             }
             Event::ImageReady { url, path } => self.load_picture(url, path, cx),
         }
+        self.publish_termination_policy();
         cx.notify();
     }
 
@@ -521,6 +524,18 @@ impl LauncherModel {
             || !self.install_releases.is_empty()
             || !self.progress.is_empty()
             || !self.uninstalling.is_empty()
+    }
+
+    pub fn can_quit(&self) -> bool {
+        !self.apps_busy() && !self.self_update.is_busy() && !self.restart_requested
+    }
+
+    fn publish_termination_policy(&self) {
+        #[cfg(target_os = "macos")]
+        // AppKit can call into the delegate while GPUI is already borrowed.
+        crate::background::macos_termination::set_termination_allowed(
+            self.quit_requested || self.can_quit(),
+        );
     }
 
     /// The restart that the user asked for is due when the update is in place and no app is being

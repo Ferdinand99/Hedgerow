@@ -82,6 +82,12 @@ fn main() {
         }
     };
     let app = gpui_platform::application().with_assets(assets::Assets);
+    #[cfg(target_os = "macos")]
+    if !background::macos_termination::install(
+        objc2::MainThreadMarker::new().expect("launcher starts on the main thread"),
+    ) {
+        eprintln!("hedgerow: could not install the system quit guard");
+    }
     app.on_reopen(background::reopen);
     app.run(move |cx: &mut App| {
         let mut locale = locale;
