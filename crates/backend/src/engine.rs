@@ -1160,13 +1160,43 @@ fn catalog_ticker(cadence: CatalogInterval) -> Option<tokio::time::Interval> {
     Some(ticker)
 }
 
+struct CatalogSchedule {
+    cadence: CatalogInterval,
+    ticker: Option<tokio::time::Interval>,
+}
+
+impl CatalogSchedule {
+    fn new() -> Self {
+        let cadence = CatalogInterval::default();
+        Self {
+            cadence,
+            ticker: catalog_ticker(cadence),
+        }
+    }
+
+    fn set(&mut self, next: CatalogInterval) {
+        if self.cadence != next {
+            self.cadence = next;
+            self.ticker = catalog_ticker(next);
+        }
+    }
+
+    async fn tick(&mut self) {
+        match &mut self.ticker {
+            Some(ticker) => {
+                ticker.tick().await;
+            }
+            None => std::future::pending().await,
+        }
+    }
+}
+
 /// Runs the backend until the window drops its end of the commands.
 pub(crate) async fn run(deps: AppDeps, commands: Receiver<Command>, events: Sender<Event>) {
     let (image_requests, requests) = watch::channel(());
     let ctx = Arc::new(Ctx::new(deps, events, image_requests));
     ctx.startup().await;
-    let mut cadence = CatalogInterval::default();
-    let mut ticker = catalog_ticker(cadence);
+    let mut catalog_schedule = CatalogSchedule::new();
     let mut freshness_ticker = tokio::time::interval(CHECK_FRESHNESS_EVERY);
     freshness_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_freshness = None;
@@ -1189,21 +1219,11 @@ pub(crate) async fn run(deps: AppDeps, commands: Receiver<Command>, events: Send
     loop {
         tokio::select! {
             command = commands.recv() => match command {
-                Ok(Command::SetCatalogInterval(next)) => {
-                    if next != cadence {
-                        cadence = next;
-                        ticker = catalog_ticker(cadence);
-                    }
-                }
+                Ok(Command::SetCatalogInterval(next)) => catalog_schedule.set(next),
                 Ok(command) => ctx.dispatch(command),
                 Err(_) => break,
             },
-            _ = async {
-                match &mut ticker {
-                    Some(ticker) => { ticker.tick().await; }
-                    None => std::future::pending::<()>().await,
-                }
-            } => {
+            _ = catalog_schedule.tick() => {
                 let ctx = ctx.clone();
                 tokio::spawn(async move { ctx.refresh().await });
             }
@@ -1238,6 +1258,39 @@ mod tests {
             catalog_ticker(CatalogInterval::Hourly).unwrap().period(),
             Duration::from_secs(3600)
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replacing_disabling_and_waking_the_catalog_timer_never_replays_checks() {
+        use tokio::time::{advance, timeout};
+
+        let hour = Duration::from_secs(3600);
+        let mut schedule = CatalogSchedule::new();
+        schedule.set(CatalogInterval::Hourly);
+        advance(hour / 2).await;
+        schedule.set(CatalogInterval::Hourly);
+        // Repeating the setting should not postpone the already scheduled check.
+        advance(hour / 2).await;
+        assert!(timeout(Duration::ZERO, schedule.tick()).await.is_ok());
+
+        schedule.set(CatalogInterval::Daily);
+        // Sleep past several periods. Only one pending check should run on wake.
+        advance(hour * 75).await;
+        assert!(timeout(Duration::ZERO, schedule.tick()).await.is_ok());
+        assert!(timeout(Duration::ZERO, schedule.tick()).await.is_err());
+        advance(hour * 23).await;
+        assert!(timeout(Duration::ZERO, schedule.tick()).await.is_err());
+        advance(hour).await;
+        assert!(timeout(Duration::ZERO, schedule.tick()).await.is_ok());
+
+        schedule.set(CatalogInterval::Off);
+        advance(hour * 72).await;
+        assert!(timeout(Duration::ZERO, schedule.tick()).await.is_err());
+        schedule.set(CatalogInterval::Hourly);
+        assert!(timeout(Duration::ZERO, schedule.tick()).await.is_err());
+        advance(hour).await;
+        assert!(timeout(Duration::ZERO, schedule.tick()).await.is_ok());
+        assert!(timeout(Duration::ZERO, schedule.tick()).await.is_err());
     }
 
     #[test]

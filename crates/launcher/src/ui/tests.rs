@@ -1160,6 +1160,57 @@ fn notification_acceptance_retries_after_refusal_and_only_opens_updates(cx: &mut
 }
 
 #[gpui::test]
+fn update_failure_history_writes_versions_without_raw_error_details(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    let profile = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let app = id("patient-partridge");
+    h.cx.update(|_, cx| crate::history::setup(profile.path(), cx));
+    h.push(Event::State(state()));
+    let outcome = || Event::Failed {
+        id: Some(app.clone()),
+        err: OpError::new(OpErrorKind::Other, "fixture-private-detail"),
+    };
+    h.root(|root, cx| root.on_primary(&app, cx));
+    assert_eq!(
+        h.sent(),
+        [Command::Update(AppUpdate {
+            id: app.clone(),
+            version: ver("0.4.0")
+        })]
+    );
+    h.push(outcome());
+    h.push(outcome());
+    let file = profile.path().join("update-history.json");
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert!(!saved.contains("fixture-private-detail"));
+    let row = crate::history::Entry {
+        app: app.clone(),
+        from: Some("0.3.0".into()),
+        to: "0.4.0".into(),
+        outcome: crate::history::Outcome::Failed,
+        at: fixture_now().to_string(),
+    };
+    assert_eq!(
+        serde_json::from_str::<Vec<crate::history::Entry>>(&saved).unwrap(),
+        [row.clone()]
+    );
+
+    h.root(|root, cx| root.on_primary(&app, cx));
+    h.push(outcome());
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Vec<crate::history::Entry>>(&saved).unwrap(),
+        [row.clone(), row]
+    );
+    h.cx.update(|_, cx| {
+        crate::history::setup(other.path(), cx);
+        assert!(crate::history::entries(cx).unwrap().is_empty());
+    });
+    assert!(!other.path().join("update-history.json").exists());
+}
+
+#[gpui::test]
 fn library_favorites_open_installed_apps_without_offering_install(cx: &mut TestAppContext) {
     let mut h = Harness::new(cx, Locale::En);
     let profile = tempfile::tempdir().unwrap();
