@@ -35,7 +35,7 @@ use crate::self_update::{SelfUpdate, SelfUpdateState, SelfWork};
 use crate::state::{
     build_state, has_target, CatalogSource, Inputs, LauncherState, UpdateCheckStatus,
 };
-use crate::{Command, Event, UpdateQueue, HEDGEROW_ILLUSTRATION_URL};
+use crate::{AppUpdate, Command, Event, UpdateQueue, HEDGEROW_ILLUSTRATION_URL};
 
 /// How often the catalog is fetched again while the program runs.
 const REFRESH_EVERY: Duration = Duration::from_secs(6 * 3600);
@@ -65,6 +65,8 @@ pub(crate) struct Shared {
     /// What `latest.json` of each app said when it was last fetched.
     pub manifests: HashMap<AppId, Result<LatestManifest, ArtifactError>>,
     pub checked_manifests: HashSet<AppId>,
+    /// A refresh that was already fetching must not restore an offer found to have changed.
+    superseded_offers: HashMap<AppId, Version>,
     pub last_success: Option<Timestamp>,
     /// A later app operation can change what is installed, but cannot complete a failed check.
     check_succeeded: bool,
@@ -307,6 +309,7 @@ impl Ctx {
                 installations: Installations::default(),
                 manifests: HashMap::new(),
                 checked_manifests: HashSet::new(),
+                superseded_offers: HashMap::new(),
                 last_success: None,
                 check_succeeded: false,
                 icons: HashMap::new(),
@@ -407,13 +410,16 @@ impl Ctx {
     pub(crate) fn app_entry_for_install(
         &self,
         id: &AppId,
-        queued: bool,
+        check_catalog_block: bool,
     ) -> Result<(AppEntry, Freshness), OpError> {
-        let mut busy = queued.then(|| self.lock_busy());
-        if let Some(kind) = busy
-            .as_ref()
-            .and_then(|busy| busy.queue_catalog_stop.or(busy.catalog_block))
-        {
+        let mut busy = check_catalog_block.then(|| self.lock_busy());
+        if let Some(kind) = busy.as_ref().and_then(|busy| {
+            if busy.queue.active {
+                busy.queue_catalog_stop.or(busy.catalog_block)
+            } else {
+                busy.catalog_block
+            }
+        }) {
             return Err(OpError::new(
                 kind,
                 "the catalog must be verified before updating apps",
@@ -828,9 +834,29 @@ impl Ctx {
             if let Ok(bytes) = fetched {
                 let manifest = parse_latest(&bytes);
                 let mut shared = self.lock_shared();
+                if manifest.as_ref().is_ok_and(|manifest| {
+                    shared.superseded_offers.get(&id) == Some(&manifest.version)
+                }) {
+                    continue;
+                }
+                if manifest.is_ok() {
+                    shared.superseded_offers.remove(&id);
+                }
                 shared.checked_manifests.insert(id.clone());
                 shared.manifests.insert(id, manifest);
             }
+        }
+    }
+
+    pub(crate) fn invalidate_offer(&self, update: &AppUpdate) {
+        let mut shared = self.lock_shared();
+        shared
+            .superseded_offers
+            .insert(update.id.clone(), update.version.clone());
+        if matches!(shared.manifests.get(&update.id), Some(Ok(manifest)) if manifest.version == update.version)
+        {
+            shared.manifests.remove(&update.id);
+            shared.checked_manifests.remove(&update.id);
         }
     }
 
@@ -946,7 +972,10 @@ impl Ctx {
             Command::Refresh => {
                 tokio::spawn(async move { ctx.refresh().await });
             }
-            Command::Install(id) => Self::run_op(ctx, id, Op::Install),
+            Command::Install(id) => Self::run_op(ctx, id, Op::Install(None)),
+            Command::Update(update) => {
+                Self::run_op(ctx, update.id, Op::Install(Some(update.version)))
+            }
             Command::StartUpdates(updates) => ctx.start_updates(Some(updates)),
             Command::RetryUpdates => ctx.start_updates(None),
             Command::StopUpdates => ctx.stop_updates(),
@@ -977,9 +1006,10 @@ impl Ctx {
     /// Runs an operation in a task of its own, so that one that panics still ends with a
     /// `Failed` and not with a window that waits for ever.
     fn run_op(ctx: Arc<Ctx>, id: AppId, op: Op) {
+        let report_done = matches!(op, Op::Install(_) | Op::Uninstall);
         let reservation = match op {
             Op::OpenHomepage => None,
-            _ => match ctx.acquire(&id, matches!(op, Op::Install), false) {
+            _ => match ctx.acquire(&id, matches!(op, Op::Install(_)), false) {
                 Ok(reservation) => Some(reservation),
                 Err(err) => {
                     ctx.send(Event::Failed { id: Some(id), err });
@@ -992,12 +1022,21 @@ impl Ctx {
                 let (ctx, id) = (ctx.clone(), id.clone());
                 tokio::spawn(async move {
                     match (op, reservation) {
-                        (Op::Install, Some((guard, cancel))) => {
-                            ctx.install(&id, guard, cancel, None).await.map(|_| ())
+                        (Op::Install(approved), Some((guard, cancel))) => {
+                            let outcome =
+                                ctx.install(&id, guard, cancel, approved.as_ref()).await?;
+                            if matches!(outcome, crate::ops::InstallOutcome::OfferChanged) {
+                                let version = approved.expect("only an approved offer can change");
+                                ctx.invalidate_offer(&AppUpdate { id, version });
+                                return Ok(true);
+                            }
+                            Ok(false)
                         }
-                        (Op::Uninstall, Some((guard, _))) => ctx.uninstall(&id, guard).await,
-                        (Op::Open, Some((guard, _))) => ctx.open(&id, guard).await,
-                        (Op::OpenHomepage, None) => ctx.open_homepage(&id).await,
+                        (Op::Uninstall, Some((guard, _))) => {
+                            ctx.uninstall(&id, guard).await.map(|()| false)
+                        }
+                        (Op::Open, Some((guard, _))) => ctx.open(&id, guard).await.map(|()| false),
+                        (Op::OpenHomepage, None) => ctx.open_homepage(&id).await.map(|()| false),
                         _ => unreachable!("only app operations reserve a slot"),
                     }
                 })
@@ -1007,7 +1046,12 @@ impl Ctx {
                     "the operation failed unexpectedly: {e}"
                 )))
             });
-            ctx.finish(Some(id), result, matches!(op, Op::Install | Op::Uninstall));
+            if matches!(result, Ok(true)) {
+                ctx.emit_state();
+                ctx.send(Event::AppOfferChanged(id));
+            } else {
+                ctx.finish(Some(id), result.map(|_| ()), report_done);
+            }
         });
     }
 
@@ -1029,9 +1073,8 @@ impl Ctx {
     }
 }
 
-#[derive(Clone, Copy)]
 enum Op {
-    Install,
+    Install(Option<Version>),
     Uninstall,
     Open,
     OpenHomepage,

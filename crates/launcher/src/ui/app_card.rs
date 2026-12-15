@@ -156,18 +156,14 @@ impl RenderOnce for AppCardView {
             let element_id = ElementId::Name(SharedString::from(format!("primary-{id}")));
             let kind = ButtonKind::Primary;
             let action_id = id.clone();
-            let mut b = button(element_id, p.label, kind, p.enabled, 40.0, &th)
+            let mut b = button(element_id, p.label.clone(), kind, p.enabled, 40.0, &th)
                 .debug_selector(move || format!("primary-{action_id}"))
                 .when(is_update_row, |b| {
                     b.aria_label(tf(locale, "updates.action", &[("app", &card.title)]))
                 });
             if p.enabled {
                 let on = with_root(&self.root, &id, move |root, id, _, cx| {
-                    if is_update_row {
-                        root.on_update_offer(id, cx);
-                    } else {
-                        root.on_primary(id, cx);
-                    }
+                    root.on_rendered_primary(id, &p, is_update_row, cx);
                 });
                 b = b.on_click(on);
             }

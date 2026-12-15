@@ -290,7 +290,13 @@ fn update_overview_counts_enabled_buttons_and_separates_external_apps(cx: &mut T
     assert!(primary.right() <= gpui::px(crate::WINDOW_MIN_SIZE.0));
     h.cx.simulate_click(primary.center(), gpui::Modifiers::default());
     h.cx.run_until_parked();
-    assert_eq!(h.sent(), [Command::Install(newt.clone())]);
+    assert_eq!(
+        h.sent(),
+        [Command::Update(hedgerow_backend::AppUpdate {
+            id: newt.clone(),
+            version: ver("0.5.1")
+        })]
+    );
     h.push(Event::InstallSlot(Some(newt.clone())));
 
     h.draw();
@@ -321,7 +327,75 @@ fn update_overview_counts_enabled_buttons_and_separates_external_apps(cx: &mut T
     let ready = h.cx.debug_bounds("primary-patient-partridge").unwrap();
     h.cx.simulate_click(ready.center(), gpui::Modifiers::default());
     h.cx.run_until_parked();
-    assert_eq!(h.sent(), [Command::Install(id("patient-partridge"))]);
+    assert_eq!(
+        h.sent(),
+        [Command::Update(hedgerow_backend::AppUpdate {
+            id: id("patient-partridge"),
+            version: ver("0.4.0")
+        })]
+    );
+}
+
+#[gpui::test]
+fn an_invalidated_offer_removes_the_update_badge_and_requires_a_new_selection(
+    cx: &mut TestAppContext,
+) {
+    let mut h = Harness::new(cx, Locale::En);
+    let pp = id("patient-partridge");
+    let initial = state();
+    h.push(Event::State(initial.clone()));
+    h.root(|view, cx| view.go(Page::Updates, cx));
+    h.draw();
+    let button = h.cx.debug_bounds("primary-patient-partridge").unwrap();
+    h.cx.simulate_click(button.center(), gpui::Modifiers::default());
+    h.cx.run_until_parked();
+    assert_eq!(
+        h.sent(),
+        [Command::Update(hedgerow_backend::AppUpdate {
+            id: pp.clone(),
+            version: ver("0.4.0")
+        })]
+    );
+
+    let mut invalidated = initial.clone();
+    invalidated.apps[1] = card(
+        "patient-partridge",
+        "Patient Partridge",
+        Some("0.3.0"),
+        "0.3.0",
+    );
+    invalidated.apps[1].view.latest = None;
+    invalidated.update_check.checked.remove(&pp);
+    invalidated.update_check.status = UpdateCheckStatus::Incomplete;
+    h.push(Event::State(invalidated));
+    h.push(Event::AppOfferChanged(pp.clone()));
+    h.draw();
+    assert!(h.cx.debug_bounds("nav-update-count-1").is_none());
+    assert!(h
+        .cx
+        .debug_bounds("nav-update-dot-patient-partridge")
+        .is_none());
+    assert!(h.cx.debug_bounds("primary-patient-partridge").is_none());
+
+    let mut refreshed = initial;
+    refreshed.apps[1] = card(
+        "patient-partridge",
+        "Patient Partridge",
+        Some("0.3.0"),
+        "0.4.1",
+    );
+    h.push(Event::State(refreshed));
+    h.draw();
+    let new_button = h.cx.debug_bounds("primary-patient-partridge").unwrap();
+    h.cx.simulate_click(new_button.center(), gpui::Modifiers::default());
+    h.cx.run_until_parked();
+    assert_eq!(
+        h.sent(),
+        [Command::Update(hedgerow_backend::AppUpdate {
+            id: pp,
+            version: ver("0.4.1")
+        })]
+    );
 }
 
 #[gpui::test]
@@ -339,7 +413,13 @@ fn an_active_download_keeps_its_selected_release_across_refresh(cx: &mut TestApp
     let button = h.cx.debug_bounds("primary-patient-partridge").unwrap();
     h.cx.simulate_click(button.center(), gpui::Modifiers::default());
     h.cx.run_until_parked();
-    assert_eq!(h.sent(), [Command::Install(pp.clone())]);
+    assert_eq!(
+        h.sent(),
+        [Command::Update(hedgerow_backend::AppUpdate {
+            id: pp.clone(),
+            version: ver("0.4.0")
+        })]
+    );
     h.draw();
     assert!(h.cx.debug_bounds("update-news-patient-partridge").is_none());
     assert!(h.cx.debug_bounds("update-versions-0.3.0 → 0.4.0").is_none());
@@ -448,7 +528,13 @@ fn the_dark_update_overview_can_update_an_app_from_the_keyboard(cx: &mut TestApp
         );
     });
     h.cx.run_until_parked();
-    assert_eq!(h.sent(), [Command::Install(id("patient-partridge"))]);
+    assert_eq!(
+        h.sent(),
+        [Command::Update(hedgerow_backend::AppUpdate {
+            id: id("patient-partridge"),
+            version: ver("0.4.0")
+        })]
+    );
 }
 
 #[gpui::test]
@@ -564,7 +650,10 @@ fn the_button_of_an_update_installs_and_the_button_of_an_installed_app_opens(
     assert_eq!(
         h.sent(),
         [
-            Command::Install(id("patient-partridge")),
+            Command::Update(hedgerow_backend::AppUpdate {
+                id: id("patient-partridge"),
+                version: ver("0.4.0")
+            }),
             Command::Open(id("vigilant-vole"))
         ]
     );
@@ -627,9 +716,21 @@ fn running_app_shows_close_sheet(cx: &mut TestAppContext) {
         Some(Sheet::CloseApp { retry, .. }) => retry.clone(),
         _ => None,
     });
-    assert_eq!(retry, Some(Command::Install(id("patient-partridge"))));
+    assert_eq!(
+        retry,
+        Some(Command::Update(hedgerow_backend::AppUpdate {
+            id: id("patient-partridge"),
+            version: ver("0.4.0")
+        }))
+    );
     h.root(|v, cx| v.on_retry_after_close(retry.clone(), cx));
-    assert_eq!(h.sent(), [Command::Install(id("patient-partridge"))]);
+    assert_eq!(
+        h.sent(),
+        [Command::Update(hedgerow_backend::AppUpdate {
+            id: id("patient-partridge"),
+            version: ver("0.4.0")
+        })]
+    );
     h.model.read_with(h.cx, |m, _| assert!(m.sheet.is_none()));
 }
 

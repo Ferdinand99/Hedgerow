@@ -751,7 +751,7 @@ pub fn start(scenario: &str) -> BackendHandle {
                     }
                     _ => {}
                 }
-                if let Command::Install(id) = command {
+                if let Command::Install(id) | Command::Update(AppUpdate { id, .. }) = command {
                     let selected = announce_demo_release(&current, &id, &event_tx);
                     for step in 1..=10u64 {
                         let _ = event_tx.try_send(Event::Progress {
@@ -860,7 +860,10 @@ impl DemoQueue {
                 )));
                 return true;
             }
-            Command::Install(id) | Command::Uninstall(id) | Command::Open(id)
+            Command::Install(id)
+            | Command::Update(AppUpdate { id, .. })
+            | Command::Uninstall(id)
+            | Command::Open(id)
                 if self.state.active =>
             {
                 let _ = tx.try_send(Event::Failed {

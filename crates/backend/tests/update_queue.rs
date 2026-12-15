@@ -244,17 +244,72 @@ async fn the_second_app_is_rechecked_against_the_frozen_offer() {
             publish_release(&w.routes, w.server.port, PARTRIDGE, "1.2.4", app_key());
         }
         release.send(()).unwrap();
-        let done = queue_event(&w, |q| !q.active).await;
+        let events = collect_until(
+            &w.handle,
+            |event| matches!(event, Event::UpdateQueue(q) if !q.active),
+        )
+        .await;
+        let Some(Event::UpdateQueue(done)) = events.last() else {
+            unreachable!()
+        };
+        if !already_current {
+            let state = events
+                .iter()
+                .rev()
+                .find_map(|event| match event {
+                    Event::State(state) => Some(state),
+                    _ => None,
+                })
+                .unwrap();
+            assert!(!state.apps[1].view.actions.update);
+            assert!(!state.update_check.checked.contains(&id(PARTRIDGE)));
+        }
         let expected = if already_current {
             Status::AlreadyCurrent
         } else {
             Status::OfferChanged
         };
-        assert_eq!(statuses(&done), [Status::Updated, expected]);
+        assert_eq!(statuses(done), [Status::Updated, expected]);
         assert!(!done.items[1].status.can_retry());
         assert_eq!(&*order.lock().unwrap(), &[NEWT]);
         assert_eq!(w.download_hits(), 1);
     }
+}
+
+#[tokio::test]
+async fn a_single_update_will_not_install_a_version_the_user_did_not_approve() {
+    let w = World::start(options()).await;
+    checked(&w).await;
+    publish_release(&w.routes, w.server.port, PARTRIDGE, "1.2.4", app_key());
+    w.send(Command::Update(AppUpdate {
+        id: id(PARTRIDGE),
+        version: ver("1.2.3"),
+    }));
+    let events = collect_until(
+        &w.handle,
+        |ev| matches!(ev, Event::AppOfferChanged(app) if *app == id(PARTRIDGE)),
+    )
+    .await;
+    let Some(Event::State(state)) = events
+        .iter()
+        .rev()
+        .find(|event| matches!(event, Event::State(_)))
+    else {
+        panic!("the stale offer must be cleared before reporting the change");
+    };
+    assert!(!state.apps[1].view.actions.update);
+    assert!(!state.update_check.checked.contains(&id(PARTRIDGE)));
+    assert_eq!(w.download_hits(), 0);
+    assert!(w.fake.installed_versions().is_empty());
+
+    refresh(&w).await;
+    w.send(Command::Update(AppUpdate {
+        id: id(PARTRIDGE),
+        version: ver("1.2.4"),
+    }));
+    let events = w.until_end(PARTRIDGE).await;
+    assert!(matches!(events.last(), Some(Event::Done { .. })));
+    assert_eq!(w.fake.installed_versions(), [ver("1.2.4")]);
 }
 
 #[tokio::test]

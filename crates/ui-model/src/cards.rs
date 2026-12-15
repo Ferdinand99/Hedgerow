@@ -44,6 +44,7 @@ pub enum Chip {
 pub struct ButtonModel {
     pub label: String,
     pub action: PrimaryAction,
+    pub approved_update: Option<semver::Version>,
     pub enabled: bool,
 }
 
@@ -234,6 +235,12 @@ pub fn card_model_for(
     let button = |action: PrimaryAction, key: &str, enabled: bool| ButtonModel {
         label: t(locale, key).to_string(),
         action,
+        approved_update: match (&view.status, action) {
+            (AppStatus::UpdateAvailable { latest, .. }, PrimaryAction::Update) => {
+                Some(latest.clone())
+            }
+            _ => None,
+        },
         enabled: enabled && !uninstalling,
     };
     let primary = match &view.status {

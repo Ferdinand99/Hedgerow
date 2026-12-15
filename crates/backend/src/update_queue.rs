@@ -181,7 +181,9 @@ impl Ctx {
                 (index, queue.items[index].update.clone())
             };
             let ctx = self.clone();
+            let approved = update.clone();
             let result = tokio::spawn(async move {
+                let update = approved;
                 let (guard, cancel) = ctx.acquire(&update.id, true, true)?;
                 ctx.install(&update.id, guard, cancel, Some(&update.version))
                     .await
@@ -193,6 +195,9 @@ impl Ctx {
                 )))
             });
 
+            if matches!(result, Ok(InstallOutcome::OfferChanged)) {
+                self.invalidate_offer(&update);
+            }
             self.emit_state();
             let mut busy = self.lock_busy();
             let queue = &mut busy.queue;

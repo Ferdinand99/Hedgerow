@@ -71,8 +71,10 @@ use url::Url;
 pub enum Command {
     /// Fetch the catalog again.
     Refresh,
-    /// Install the app, or update it to the newest release.
+    /// Install the app from its latest release.
     Install(AppId),
+    /// Update an installed app to the exact version shown to the user.
+    Update(AppUpdate),
     /// Process this exact sequence of versions with one app install at a time.
     StartUpdates(Vec<AppUpdate>),
     /// Allow the current operation to settle, then leave the remaining items waiting for a retry.
@@ -153,6 +155,7 @@ pub enum Event {
     /// How the update of the launcher itself stands. Not about an app, so it never comes as
     /// `Failed`.
     SelfUpdate(SelfUpdateState),
+    AppOfferChanged(AppId),
     UpdateQueue(UpdateQueue),
     UpdateQueueRejected(OpErrorKind),
 }

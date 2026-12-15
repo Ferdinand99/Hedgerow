@@ -15,7 +15,6 @@ use hedgerow_backend::{
     SelfUpdateState, UpdateCheckStatus, UpdateQueue, MAX_IMAGE_BYTES,
 };
 use hedgerow_catalog::AppId;
-use hedgerow_core::AppStatus;
 use hedgerow_ui_model::{
     format, is_picture, message_for, picture_aspect, t, updates_status, Activity, CardModel,
     Locale, MenuAction, PrimaryAction, SelfUpdateTracker, UpdatesModel,
@@ -301,10 +300,8 @@ impl LauncherModel {
     /// Notes that a command is about to be sent, so that the window shows what it will cause.
     pub fn sent(&mut self, command: &Command, cx: &mut Context<Self>) {
         match command {
-            Command::Install(id) => {
-                if self.card(id).is_some_and(|card| {
-                    matches!(card.view.status, AppStatus::UpdateAvailable { .. })
-                }) {
+            Command::Install(id) | Command::Update(hedgerow_backend::AppUpdate { id, .. }) => {
+                if matches!(command, Command::Update(_)) {
                     self.requested_updates.insert(id.clone());
                 }
                 self.last_command.insert(id.clone(), command.clone());
@@ -403,6 +400,11 @@ impl LauncherModel {
                 self.finish(&id);
                 self.restart_if_free();
             }
+            Event::AppOfferChanged(id) => {
+                self.finish(&id);
+                self.push_toast(t(self.locale, "queue.offer_changed").into(), cx);
+                self.restart_if_free();
+            }
             Event::SelfUpdate(state) => self.set_self_update(state, cx),
             Event::UpdateQueue(queue) => {
                 self.queue_requested = false;
@@ -419,10 +421,10 @@ impl LauncherModel {
             }
             Event::UpdateQueueRejected(kind) => {
                 self.queue_requested = false;
-                let key = if kind == OpErrorKind::Busy {
-                    "queue.busy"
-                } else {
-                    "queue.no_items"
+                let key = match kind {
+                    OpErrorKind::Busy => "queue.busy",
+                    OpErrorKind::NotAvailable => "queue.no_items",
+                    kind => hedgerow_ui_model::errors::global_message_key(kind),
                 };
                 self.push_toast(t(self.locale, key).into(), cx);
             }
