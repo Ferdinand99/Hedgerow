@@ -981,6 +981,76 @@ fn reopen_request_waits_for_visibility_and_activation_with_a_lost_icon(cx: &mut 
     assert!(h.sent().is_empty());
 }
 
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn status_menu_open_preserves_search_and_updates_restores_keyboard_navigation(
+    cx: &mut TestAppContext,
+) {
+    let mut h = Harness::new(cx, Locale::En);
+    let profile = tempfile::tempdir().unwrap();
+    h.push(Event::State(state()));
+    h.root(|root, cx| root.go(Page::AllApps, cx));
+    h.draw();
+    h.cx.dispatch_action(actions::FocusSearch);
+    h.draw();
+    h.cx.update(|window, cx| {
+        let handle = window.window_handle().downcast::<RootView>().unwrap();
+        crate::background::fake_status_menu(handle, profile.path().to_owned(), true, cx);
+        assert!(!crate::background::should_close(window, cx));
+    });
+    h.cx.run_until_parked();
+    h.cx.update(|_, cx| cx.defer(crate::background::reopen));
+    h.cx.run_until_parked();
+    assert!(h
+        .cx
+        .update(|window, cx| h.root.read(cx).search_focus.is_focused(window)));
+
+    h.cx.update(|_, cx| cx.defer(crate::background::open_updates));
+    h.cx.run_until_parked();
+    h.draw();
+    assert!(h.root(|root, _| matches!(root.page, Page::Updates)));
+    assert!(h
+        .cx
+        .update(|window, cx| h.root.read(cx).focus.is_focused(window)));
+    h.cx.simulate_keystrokes("tab");
+    assert!(h.cx.update(|window, cx| {
+        let focus = &h.root.read(cx).focus;
+        focus.contains_focused(window, cx) && !focus.is_focused(window)
+    }));
+    assert!(h.sent().is_empty());
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[gpui::test]
+fn status_menu_navigation_keeps_an_open_dialog_focused_until_escape(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::En);
+    let profile = tempfile::tempdir().unwrap();
+    h.push(Event::State(state()));
+    h.root(|root, cx| {
+        root.go(Page::AllApps, cx);
+        root.on_uninstall_requested(&id("patient-partridge"), cx);
+    });
+    h.draw();
+    h.cx.run_until_parked();
+    let focused = focused_overlay_button(&mut h);
+    assert!(focused.is_some());
+    h.cx.update(|window, cx| {
+        let handle = window.window_handle().downcast::<RootView>().unwrap();
+        crate::background::fake_status_menu(handle, profile.path().to_owned(), true, cx);
+        cx.defer(crate::background::open_updates);
+    });
+    h.cx.run_until_parked();
+    h.draw();
+    assert_eq!(focused_overlay_button(&mut h), focused);
+    h.cx.simulate_keystrokes("escape");
+    h.draw();
+    h.cx.run_until_parked();
+    assert!(h
+        .cx
+        .update(|window, cx| h.root.read(cx).focus.is_focused(window)));
+    assert!(h.sent().is_empty());
+}
+
 #[gpui::test]
 fn library_favorites_open_installed_apps_without_offering_install(cx: &mut TestAppContext) {
     let mut h = Harness::new(cx, Locale::En);

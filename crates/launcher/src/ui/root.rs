@@ -399,6 +399,25 @@ impl RootView {
         cx.notify();
     }
 
+    pub(crate) fn go_from_status_menu(
+        &mut self,
+        page: Page,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.page == page {
+            return;
+        }
+        self.go(page, cx);
+        if let Some(overlay) = self.overlay.as_mut() {
+            overlay.restore = Some(self.focus.clone());
+            if matches!(overlay.kind, OverlayKind::Sheet(_)) {
+                return;
+            }
+        }
+        window.focus(&self.focus, cx);
+    }
+
     /// Asks before an app is removed.
     pub fn on_uninstall_requested(&mut self, id: &AppId, cx: &mut Context<Self>) {
         if self.model.read(cx).open_or_uninstall_blocked(id) {

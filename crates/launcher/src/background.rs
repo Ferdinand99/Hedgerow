@@ -209,7 +209,8 @@ pub fn is_hidden(cx: &App) -> bool {
 
 #[cfg(all(test, not(any(windows, target_os = "macos"))))]
 pub fn observe_background_after_probe(cx: &mut App) {
-    assert!(tick_at(Instant::now() + PROBE_INTERVAL, cx));
+    let now = cx.global::<Background>().probe_at.max(Instant::now());
+    assert!(tick_at(now, cx));
 }
 
 #[cfg(all(test, not(any(windows, target_os = "macos"))))]
@@ -370,11 +371,11 @@ pub fn bind_quit(cx: &mut App) {
 fn show(handle: WindowHandle<RootView>, page: Option<Page>, cx: &mut App) -> bool {
     let visible = handle
         .update(cx, |root, window, cx| {
-            if let Some(page) = page {
-                root.go(page, cx);
-            }
             let visible = set_window_visible(window, true, cx);
             if visible {
+                if let Some(page) = page {
+                    root.go_from_status_menu(page, window, cx);
+                }
                 window.activate_window();
             }
             visible
