@@ -3,7 +3,7 @@
 
 mod support;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
@@ -364,16 +364,23 @@ async fn a_late_repair_notice_cannot_publish_after_uninstall_or_replace_a_newer_
         *w.fake.0.repair_notice.lock().unwrap() = Some(notice.clone());
         let events = if uninstall {
             w.send(Command::Uninstall(id(NN)));
-            let operation = w.until_end(NN).await;
+            let mut operation = w.until_end(NN).await;
             assert_eq!(
                 terminal_state(&operation).apps[0].view.status,
                 AppStatus::NotInstalled
             );
-            w.send(Command::CheckRepairNotice(id(NN)));
-            collect_until(&w.handle, |event| {
-                matches!(event, Event::RepairNotice { .. })
-            })
-            .await
+            if !operation
+                .iter()
+                .any(|event| matches!(event, Event::RepairNotice { .. }))
+            {
+                operation.extend(
+                    collect_until(&w.handle, |event| {
+                        matches!(event, Event::RepairNotice { .. })
+                    })
+                    .await,
+                );
+            }
+            operation
         } else {
             w.fake.0.repair_pending.store(true, Ordering::SeqCst);
             w.send(Command::RecoverWindowsRepair(id(NN)));
@@ -591,6 +598,267 @@ async fn a_scan_supersedes_a_held_windows_repair_notice_after_disappearance_or_d
         })
         .await
         .is_err());
+    }
+}
+
+#[tokio::test]
+async fn open_invalidates_visible_and_pending_notices_when_it_supersedes_a_scan() {
+    use hedgerow_backend::{RepairDisposition, RepairNotice};
+
+    for pending in [false, true] {
+        let w = World::start(Options {
+            target: Some(Target::MacUniversal),
+            installed: Some(Installation {
+                kind: InstallKind::MacApp,
+                ..nsis_user("1.2.2")
+            }),
+            ..Options::default()
+        })
+        .await;
+        wait_state(&w.handle, |state| {
+            state.update_check.status != UpdateCheckStatus::Checking
+                && state
+                    .catalog
+                    .as_ref()
+                    .is_some_and(|catalog| catalog.source == CatalogSource::Network)
+        })
+        .await;
+
+        let notice_calls = Arc::new(AtomicUsize::new(0));
+        let notice_read = Arc::new(tokio::sync::Notify::new());
+        let notice_finished = Arc::new(tokio::sync::Notify::new());
+        let (release_notice, held_notice) = mpsc::channel();
+        let held_notice = Mutex::new(held_notice);
+        *w.fake.0.repair_notice_hook.lock().unwrap() = Some(Arc::new({
+            let notice_calls = Arc::clone(&notice_calls);
+            let notice_read = Arc::clone(&notice_read);
+            let notice_finished = Arc::clone(&notice_finished);
+            move |_| {
+                let first = notice_calls.fetch_add(1, Ordering::SeqCst) == 0;
+                if first && pending {
+                    notice_read.notify_one();
+                    held_notice
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(15))
+                        .unwrap();
+                    notice_finished.notify_one();
+                }
+                Ok(Some(RepairNotice {
+                    disposition: if first {
+                        RepairDisposition::OriginalRetained
+                    } else {
+                        RepairDisposition::Uncertain
+                    },
+                    location: Some("/Applications/.hedgerow-repair-fixture".into()),
+                }))
+            }
+        }));
+        w.send(Command::CheckRepairNotice(id(NN)));
+        if pending {
+            wait_for_signal(&notice_read).await;
+        } else {
+            let events = collect_until(&w.handle, |event| {
+                matches!(event, Event::RepairNotice { .. })
+            })
+            .await;
+            assert!(
+                matches!(events.last(), Some(Event::RepairNotice { result: Ok(Some(notice)), .. })
+                if notice.disposition == RepairDisposition::OriginalRetained)
+            );
+        }
+
+        let scan_read = Arc::new(tokio::sync::Notify::new());
+        let first_detection = AtomicBool::new(true);
+        let (release_scan, held_scan) = mpsc::channel();
+        let held_scan = Mutex::new(held_scan);
+        *w.fake.0.detect_hook.lock().unwrap() = Some(Arc::new({
+            let scan_read = Arc::clone(&scan_read);
+            move |_, found| {
+                if first_detection.swap(false, Ordering::SeqCst) {
+                    assert!(found.is_some());
+                    scan_read.notify_one();
+                    held_scan
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(15))
+                        .unwrap();
+                }
+                Ok(found)
+            }
+        }));
+        w.send(Command::Refresh);
+        wait_for_signal(&scan_read).await;
+        w.fake.set_installation(None);
+        w.send(Command::Open(id(NN)));
+        let mut events = w.until_end(NN).await;
+        assert!(
+            matches!(events.last(), Some(Event::AppActionRejected { err, .. })
+            if err.kind == OpErrorKind::NotAvailable)
+        );
+        if !events
+            .iter()
+            .any(|event| matches!(event, Event::RepairNotice { .. }))
+        {
+            events.extend(
+                collect_until(&w.handle, |event| {
+                    matches!(event, Event::RepairNotice { .. })
+                })
+                .await,
+            );
+        }
+        assert!(events.iter().any(|event| matches!(
+            event,
+            Event::RepairNotice { result: Ok(Some(notice)), .. }
+            if notice.disposition == RepairDisposition::Uncertain
+        )));
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, Event::RepairNoticeCleared(app) if app == &id(NN))));
+        release_scan.send(()).unwrap();
+        let refreshed = wait_state(&w.handle, |state| {
+            state.update_check.status != UpdateCheckStatus::Checking
+        })
+        .await;
+        assert_eq!(refreshed.apps[0].view.status, AppStatus::NotInstalled);
+        if pending {
+            release_notice.send(()).unwrap();
+            wait_for_signal(&notice_finished).await;
+        }
+        assert_no_extra_repair_notice(&w).await;
+        assert_eq!(notice_calls.load(Ordering::SeqCst), 2);
+    }
+}
+
+async fn assert_no_extra_repair_notice(w: &World) {
+    // Negative assertion only. All scheduled operations and positive observations above
+    // are synchronized by notifications or terminal events.
+    assert!(tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if matches!(
+                w.handle.events.recv().await.unwrap(),
+                Event::RepairNotice { .. }
+            ) {
+                return;
+            }
+        }
+    })
+    .await
+    .is_err());
+}
+
+#[tokio::test]
+async fn scans_during_a_download_recheck_once_after_success_cancellation_or_failure() {
+    for outcome in [None, Some(OpErrorKind::Cancelled), Some(OpErrorKind::Other)] {
+        let w = World::start(Options {
+            installed: Some(nsis_user("1.2.2")),
+            ..Options::default()
+        })
+        .await;
+        wait_state(&w.handle, |state| {
+            state.update_check.status == UpdateCheckStatus::Complete
+        })
+        .await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        *w.fake.0.repair_notice_hook.lock().unwrap() = Some(Arc::new({
+            let calls = Arc::clone(&calls);
+            move |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(None)
+            }
+        }));
+        w.send(Command::CheckRepairNotice(id(NN)));
+        let initial = collect_until(&w.handle, |event| {
+            matches!(event, Event::RepairNotice { .. })
+        })
+        .await;
+        assert!(matches!(
+            initial.last(),
+            Some(Event::RepairNotice {
+                result: Ok(None),
+                ..
+            })
+        ));
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        w.routes.set(
+            "/dl/nimble-newt/setup.exe",
+            Reply::Held {
+                started: Arc::clone(&started),
+                release: Arc::clone(&release),
+                bytes: payload(),
+            },
+        );
+        if outcome == Some(OpErrorKind::Other) {
+            w.fake.0.fail_install.store(true, Ordering::SeqCst);
+        }
+        w.send(Command::Install(id(NN)));
+        wait_for_signal(&started).await;
+        for _ in 0..2 {
+            w.send(Command::Refresh);
+            let refresh = collect_until(&w.handle, |event| {
+                matches!(event, Event::State(state) if state.update_check.status == UpdateCheckStatus::Checking)
+            }).await;
+            let finished = collect_until(&w.handle, |event| {
+                matches!(event, Event::State(state) if state.update_check.status != UpdateCheckStatus::Checking)
+            }).await;
+            assert!(refresh
+                .iter()
+                .chain(&finished)
+                .all(|event| !matches!(event, Event::RepairNotice { .. })));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        w.send(Command::CheckRepairNotice(id(NN)));
+        let explicit = collect_until(&w.handle, |event| {
+            matches!(
+                event,
+                Event::AppActionRejected { .. } | Event::RepairNotice { .. }
+            )
+        })
+        .await;
+        assert!(
+            matches!(explicit.last(), Some(Event::AppActionRejected { err, .. })
+            if err.kind == OpErrorKind::Busy)
+        );
+
+        let mut events = if outcome == Some(OpErrorKind::Cancelled) {
+            w.send(Command::Cancel(id(NN)));
+            let events = w.until_end(NN).await;
+            release.notify_one();
+            events
+        } else {
+            release.notify_one();
+            w.until_end(NN).await
+        };
+        match outcome {
+            Some(expected) => assert!(
+                matches!(events.last(), Some(Event::Failed { err, .. }) if err.kind == expected)
+            ),
+            None => assert!(matches!(events.last(), Some(Event::Done { .. }))),
+        }
+        if !events
+            .iter()
+            .any(|event| matches!(event, Event::RepairNotice { .. }))
+        {
+            events.extend(
+                collect_until(&w.handle, |event| {
+                    matches!(event, Event::RepairNotice { .. })
+                })
+                .await,
+            );
+        }
+        let results: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::RepairNotice { result, .. } => Some(result),
+                _ => None,
+            })
+            .collect();
+        assert!(matches!(results.as_slice(), [Ok(None)]));
+        assert_no_extra_repair_notice(&w).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }
 

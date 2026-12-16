@@ -62,6 +62,7 @@ pub(crate) struct Shared {
     pub last_error: Option<OpErrorKind>,
     installations: Installations,
     repair_notice_requests: HashMap<AppId, u64>,
+    deferred_repair_notices: HashSet<AppId>,
     /// What `latest.json` of each app said when it was last fetched.
     pub manifests: HashMap<AppId, Result<LatestManifest, ArtifactError>>,
     pub checked_manifests: HashSet<AppId>,
@@ -311,12 +312,26 @@ pub(crate) struct OpGuard {
 
 impl Drop for OpGuard {
     fn drop(&mut self) {
-        let mut busy = self.ctx.lock_busy();
-        busy.apps.remove(&self.id);
-        busy.cancels.remove(&self.id);
-        if self.installing && busy.installing.as_ref() == Some(&self.id) {
-            busy.installing = None;
-            self.ctx.send(Event::InstallSlot(None));
+        let lookup = {
+            let mut busy = self.ctx.lock_busy();
+            let kind = busy.apps.remove(&self.id);
+            busy.cancels.remove(&self.id);
+            if self.installing && busy.installing.as_ref() == Some(&self.id) {
+                busy.installing = None;
+                self.ctx.send(Event::InstallSlot(None));
+            }
+            kind.filter(|kind| *kind != ReservationKind::Open)
+                .and_then(|_| {
+                    let mut shared = self.ctx.lock_shared();
+                    if shared.deferred_repair_notices.remove(&self.id) {
+                        self.ctx.begin_repair_notice_locked(&mut shared, &self.id)
+                    } else {
+                        None
+                    }
+                })
+        };
+        if let Some(lookup) = lookup {
+            self.ctx.spawn_repair_notice(lookup, false);
         }
     }
 }
@@ -375,6 +390,7 @@ impl Ctx {
                 last_error: None,
                 installations: Installations::default(),
                 repair_notice_requests: HashMap::new(),
+                deferred_repair_notices: HashSet::new(),
                 manifests: HashMap::new(),
                 checked_manifests: HashSet::new(),
                 superseded_offers: HashMap::new(),
@@ -563,7 +579,7 @@ impl Ctx {
                 ),
             });
         }
-        let installing = kind == ReservationKind::Install;
+        let installing = matches!(kind, ReservationKind::Install | ReservationKind::Repair);
         if installing {
             if let Some(other) = &busy.installing {
                 return Err(AdmissionError {
@@ -577,10 +593,14 @@ impl Ctx {
             busy.installing = Some(id.clone());
             self.send(Event::InstallSlot(Some(id.clone())));
         }
-        if matches!(kind, ReservationKind::Install | ReservationKind::Uninstall) {
+        if kind != ReservationKind::Open {
             let mut shared = self.lock_shared();
             if shared.repair_notice_requests.contains_key(id) {
                 self.clear_repair_notice(&mut shared, id);
+                // Repair already checks its result in the command's completion path.
+                if kind != ReservationKind::Repair {
+                    shared.deferred_repair_notices.insert(id.clone());
+                }
             }
         }
         busy.apps.insert(id.clone(), kind);
@@ -614,30 +634,29 @@ impl Ctx {
     fn begin_repair_notice(&self, id: &AppId) -> Option<(AppEntry, u64, u64)> {
         let busy = self.lock_busy();
         let mut shared = self.lock_shared();
-        self.begin_repair_notice_locked(&busy, &mut shared, id)
-    }
-
-    fn begin_repair_notice_locked(
-        &self,
-        busy: &Busy,
-        shared: &mut Shared,
-        id: &AppId,
-    ) -> Option<(AppEntry, u64, u64)> {
-        let request = self.clear_repair_notice(shared, id);
         if busy
             .apps
             .get(id)
             .is_some_and(|kind| *kind != ReservationKind::Open)
         {
-            self.send(Event::RepairNotice {
+            self.send(Event::AppActionRejected {
                 id: id.clone(),
-                result: Err(OpError::new(
+                err: OpError::new(
                     OpErrorKind::Busy,
                     "the repair status cannot be checked while the app is changing",
-                )),
+                ),
             });
             return None;
         }
+        self.begin_repair_notice_locked(&mut shared, id)
+    }
+
+    fn begin_repair_notice_locked(
+        &self,
+        shared: &mut Shared,
+        id: &AppId,
+    ) -> Option<(AppEntry, u64, u64)> {
+        let request = self.clear_repair_notice(shared, id);
         let Some(app) = shared.current_app(id).cloned() else {
             self.send(Event::RepairNotice {
                 id: id.clone(),
@@ -647,6 +666,60 @@ impl Ctx {
         };
         let target = shared.installations.target_revision(id);
         Some((app, target, request))
+    }
+
+    /// Called only for accepted installation observations, with Busy before Shared.
+    fn observed_installation_locked(
+        &self,
+        busy: &Busy,
+        shared: &mut Shared,
+        id: &AppId,
+        conclusive: bool,
+    ) -> Option<(AppEntry, u64, u64)> {
+        if !shared.repair_notice_requests.contains_key(id) {
+            return None;
+        }
+        match busy.apps.get(id) {
+            Some(ReservationKind::Repair) => {
+                self.clear_repair_notice(shared, id);
+                None
+            }
+            Some(ReservationKind::Install | ReservationKind::Uninstall) => {
+                self.clear_repair_notice(shared, id);
+                shared.deferred_repair_notices.insert(id.clone());
+                None
+            }
+            _ if conclusive => self.begin_repair_notice_locked(shared, id),
+            _ => {
+                self.clear_repair_notice(shared, id);
+                self.send(Event::RepairNotice {
+                    id: id.clone(),
+                    result: Err(OpError::other("the installed app could not be checked")),
+                });
+                None
+            }
+        }
+    }
+
+    fn repair_finished_notice(&self, id: &AppId) -> Option<(AppEntry, u64, u64)> {
+        let busy = self.lock_busy();
+        let mut shared = self.lock_shared();
+        if busy
+            .apps
+            .get(id)
+            .is_some_and(|kind| *kind != ReservationKind::Open)
+        {
+            // A blocking platform call may still hold the reservation after a timeout.
+            self.clear_repair_notice(&mut shared, id);
+            shared.deferred_repair_notices.insert(id.clone());
+            return None;
+        }
+        self.begin_repair_notice_locked(&mut shared, id)
+    }
+
+    fn spawn_repair_notice(self: &Arc<Self>, lookup: (AppEntry, u64, u64), reveal: bool) {
+        let ctx = self.clone();
+        tokio::spawn(async move { ctx.repair_notice_action(lookup, reveal).await });
     }
 
     async fn read_repair_notice(&self, app: &AppEntry) -> Result<Option<RepairNotice>, OpError> {
@@ -711,19 +784,39 @@ impl Ctx {
     }
 
     /// Looks the app up on the system and records even an inconclusive result or timeout.
-    pub(crate) async fn detect_one(&self, app: &AppEntry) -> Result<Option<Installation>, OpError> {
+    pub(crate) async fn detect_one(
+        self: &Arc<Self>,
+        app: &AppEntry,
+    ) -> Result<Option<Installation>, OpError> {
         let revision = self
             .lock_shared()
             .detection_revision(app, self.target)
             .ok_or_else(changed_detection_target)?;
         let found = self.detect(app).await;
-        let mut shared = self.lock_shared();
-        if shared.detection_revision(app, self.target) != Some(revision) {
-            return Err(changed_detection_target());
+        let lookup = {
+            let busy = self.lock_busy();
+            let mut shared = self.lock_shared();
+            if shared.detection_revision(app, self.target) != Some(revision) {
+                return Err(changed_detection_target());
+            }
+            let observed = found.as_ref().cloned().map_err(|_| ());
+            let known = &shared.installations;
+            let changed = match &observed {
+                Ok(value) => {
+                    known.failed.contains(&app.id) || known.known.get(&app.id) != Some(value)
+                }
+                Err(()) => !known.failed.contains(&app.id),
+            };
+            shared.installations.record(&app.id, observed);
+            if changed {
+                self.observed_installation_locked(&busy, &mut shared, &app.id, found.is_ok())
+            } else {
+                None
+            }
+        };
+        if let Some(lookup) = lookup {
+            self.spawn_repair_notice(lookup, false);
         }
-        shared
-            .installations
-            .record(&app.id, found.as_ref().cloned().map_err(|_| ()));
         found
     }
 
@@ -859,7 +952,9 @@ impl Ctx {
         if let Some(verified) = cached {
             let mut shared = self.lock_shared();
             for id in shared.set_catalog(verified, self.target) {
-                self.clear_repair_notice(&mut shared, &id);
+                if shared.repair_notice_requests.contains_key(&id) {
+                    self.clear_repair_notice(&mut shared, &id);
+                }
             }
             shared.source = CatalogSource::Cache;
         }
@@ -924,30 +1019,17 @@ impl Ctx {
             let busy = self.lock_busy();
             let mut shared = self.lock_shared();
             let accepted = shared.installations.record_scan(scanned, found);
-            let mut lookups = Vec::new();
-            for (id, conclusive) in accepted {
-                if !shared.repair_notice_requests.contains_key(&id) {
-                    continue;
-                }
-                // A replacement can have the same detected path and version. Recheck
-                // observed notices against current disk identities after every accepted scan.
-                if conclusive {
-                    if let Some(lookup) = self.begin_repair_notice_locked(&busy, &mut shared, &id) {
-                        lookups.push(lookup);
-                    }
-                } else {
-                    self.clear_repair_notice(&mut shared, &id);
-                    self.send(Event::RepairNotice {
-                        id,
-                        result: Err(OpError::other("the installed app could not be checked")),
-                    });
-                }
-            }
-            lookups
+            // A replacement can have the same path and version. Recheck previously
+            // observed notices even when an accepted scan reports unchanged metadata.
+            accepted
+                .into_iter()
+                .filter_map(|(id, conclusive)| {
+                    self.observed_installation_locked(&busy, &mut shared, &id, conclusive)
+                })
+                .collect::<Vec<_>>()
         };
         for lookup in lookups {
-            let ctx = self.clone();
-            tokio::spawn(async move { ctx.repair_notice_action(lookup, false).await });
+            self.spawn_repair_notice(lookup, false);
         }
     }
 
@@ -1043,7 +1125,9 @@ impl Ctx {
                     self.block_catalog_updates(&mut busy, OpErrorKind::CatalogOutdated);
                 }
                 for id in shared.set_catalog(verified, self.target) {
-                    self.clear_repair_notice(&mut shared, &id);
+                    if shared.repair_notice_requests.contains_key(&id) {
+                        self.clear_repair_notice(&mut shared, &id);
+                    }
                 }
                 shared.source = CatalogSource::Network;
                 shared.last_error = busy.catalog_block;
@@ -1246,7 +1330,7 @@ impl Ctx {
             Command::CheckRepairNotice(ref id) | Command::RevealRepairNotice(ref id) => {
                 let reveal = matches!(command, Command::RevealRepairNotice(_));
                 if let Some(lookup) = ctx.begin_repair_notice(id) {
-                    tokio::spawn(async move { ctx.repair_notice_action(lookup, reveal).await });
+                    ctx.spawn_repair_notice(lookup, reveal);
                 }
             }
             Command::Repair(app) => Self::run_op(ctx, app.id, Op::Repair(app.version)),
@@ -1294,9 +1378,8 @@ impl Ctx {
         };
         let revealing_app = matches!(op, Op::Reveal);
         let kind = match op {
-            Op::Install(_) | Op::Repair(_) | Op::RecoverWindowsRepair => {
-                Some(ReservationKind::Install)
-            }
+            Op::Install(_) => Some(ReservationKind::Install),
+            Op::Repair(_) | Op::RecoverWindowsRepair => Some(ReservationKind::Repair),
             Op::Uninstall => Some(ReservationKind::Uninstall),
             Op::Open | Op::QuickOpen(_) | Op::Reveal => Some(ReservationKind::Open),
             Op::OpenHomepage => None,
@@ -1380,7 +1463,7 @@ impl Ctx {
                     "the operation failed unexpectedly: {e}"
                 )))
             });
-            let lookup = repair.then(|| ctx.begin_repair_notice(&id)).flatten();
+            let lookup = repair.then(|| ctx.repair_finished_notice(&id)).flatten();
             if let Some(lookup) = lookup {
                 ctx.repair_notice_action(lookup, false).await;
             }
@@ -1442,6 +1525,7 @@ impl Ctx {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReservationKind {
     Install,
+    Repair,
     Uninstall,
     Open,
 }
