@@ -16,14 +16,19 @@
 
 pub mod macos;
 pub mod running;
+mod space;
 pub mod types;
+pub use space::available_bytes;
 pub mod windows;
 #[cfg(windows)]
 pub mod windows_msix;
 #[cfg(windows)]
 pub mod windows_registry;
+pub mod winrepair;
 
-pub use types::{InstallKind, Installation, Managed, Platform, PlatformError};
+pub use types::{
+    InstallKind, Installation, Managed, Platform, PlatformError, RepairDisposition, RepairNotice,
+};
 
 use hedgerow_catalog::AppEntry;
 use hedgerow_core::VerifiedArtifact;

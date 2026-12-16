@@ -261,6 +261,9 @@ type DetectHook = dyn Fn(
     ) -> Result<Option<Installation>, PlatformError>
     + Send
     + Sync;
+type RepairNoticeHook = dyn Fn(Option<&Installation>) -> Result<Option<hedgerow_backend::RepairNotice>, PlatformError>
+    + Send
+    + Sync;
 type InstallHook = dyn Fn(&AppId, &Version) -> Result<(), PlatformError> + Send + Sync;
 
 #[derive(Default)]
@@ -273,6 +276,14 @@ pub struct FakeInner {
     pub running: AtomicBool,
     pub uninstalls: AtomicUsize,
     pub opens: AtomicUsize,
+    pub repairs_recovered: Mutex<Vec<Version>>,
+    pub repair_notice: Mutex<Option<hedgerow_backend::RepairNotice>>,
+    pub repair_notice_hook: Mutex<Option<Arc<RepairNoticeHook>>>,
+    pub reveal_notice: Mutex<Option<hedgerow_backend::RepairNotice>>,
+    pub reveal_calls: AtomicUsize,
+    pub repair_preflight_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    pub repair_pending: AtomicBool,
+    pub repair_stage_blocked: AtomicBool,
     pub fail_install: AtomicBool,
     pub keep_after_uninstall: AtomicBool,
     pub sweeps: Mutex<Vec<Vec<(String, String)>>>,
@@ -398,6 +409,47 @@ impl Platform for Fake {
         }
     }
 
+    fn prepare_repair(
+        &self,
+        _app: &hedgerow_catalog::AppEntry,
+        _installed: &Installation,
+    ) -> Result<(), PlatformError> {
+        let hook = self.0.repair_preflight_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+        if self.0.repair_stage_blocked.load(Ordering::SeqCst) {
+            Err(PlatformError::RepairCopyPresent)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn repair_notice(
+        &self,
+        _app: &hedgerow_catalog::AppEntry,
+        installed: Option<&Installation>,
+    ) -> Result<Option<hedgerow_backend::RepairNotice>, PlatformError> {
+        let hook = self.0.repair_notice_hook.lock().unwrap().clone();
+        match hook {
+            Some(hook) => hook(installed),
+            None => Ok(installed.and_then(|_| self.0.repair_notice.lock().unwrap().clone())),
+        }
+    }
+
+    fn reveal_repair(
+        &self,
+        _app: &hedgerow_catalog::AppEntry,
+    ) -> Result<hedgerow_backend::RepairNotice, PlatformError> {
+        self.0.reveal_calls.fetch_add(1, Ordering::SeqCst);
+        self.0
+            .reveal_notice
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or(PlatformError::NotSupported)
+    }
+
     fn is_running(&self, inst: &Installation) -> bool {
         let hook = self.0.running_hook.lock().unwrap().clone();
         if let Some(hook) = hook {
@@ -419,7 +471,9 @@ impl Platform for Fake {
         let kind = match artifact.kind() {
             ArtifactKind::NsisSetup => InstallKind::NsisUser,
             ArtifactKind::AppTarGz => InstallKind::MacApp,
-            ArtifactKind::LauncherZip => panic!("the app received the launcher's update"),
+            ArtifactKind::LauncherZip | ArtifactKind::WindowsRepair => {
+                panic!("unexpected artifact for install")
+            }
         };
         assert_eq!(
             artifact.path().file_name().and_then(|n| n.to_str()),
@@ -461,6 +515,23 @@ impl Platform for Fake {
         }
         self.set_app_installation(&app.id, Some(observed));
         Ok(inst)
+    }
+
+    fn recover_windows_repair(
+        &self,
+        _app: &hedgerow_catalog::AppEntry,
+        installed: &Installation,
+    ) -> Result<(), PlatformError> {
+        if !self.0.repair_pending.load(Ordering::SeqCst) {
+            return Err(PlatformError::NoInterruptedRepair);
+        }
+        self.0.repairs_recovered.lock().unwrap().push(
+            installed
+                .version
+                .clone()
+                .ok_or(PlatformError::NotSupported)?,
+        );
+        Ok(())
     }
 
     fn uninstall(
@@ -664,7 +735,7 @@ impl World {
     pub async fn until_end(&self, app: &str) -> Vec<Event> {
         let app = id(app);
         collect_until(&self.handle, move |event| match event {
-            Event::Done { id } => *id == app,
+            Event::Done { id } | Event::RepairRecoveryAbsent(id) => *id == app,
             Event::Failed { id: Some(id), .. } | Event::AppActionRejected { id, .. } => *id == app,
             _ => false,
         })

@@ -537,7 +537,7 @@ async fn macos_update_to_a_bundle_with_another_id_is_refused() {
     let states = w.install().await;
     assert_eq!(
         states.last(),
-        Some(&SelfUpdateState::Failed(OpErrorKind::Other)),
+        Some(&SelfUpdateState::Failed(OpErrorKind::SignatureInvalid)),
         "{states:?}"
     );
     assert_eq!(read(&w.exe), OLD);
@@ -828,6 +828,12 @@ async fn a_relaunch_refused_during_a_queue_preserves_the_ready_update() {
     use tokio::sync::Notify;
 
     let w = SelfWorld::start(SelfOptions::windows(), Some(Release::windows("1.1.0"))).await;
+    // Catalog and launcher update workers start independently. Observe catalog readiness
+    // before install() consumes unrelated events.
+    let ready = collect_until(&w.handle, |event| {
+        matches!(event, Event::State(state) if state.catalog.is_some() && !state.apps.is_empty())
+    }).await;
+    assert!(matches!(ready.last(), Some(Event::State(state)) if state.catalog.is_some()));
     let states = w.install().await;
     assert_eq!(states.last(), Some(&SelfUpdateState::Ready));
     let before = w.hits();

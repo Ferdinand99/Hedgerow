@@ -419,6 +419,14 @@ pub fn menu_panel(
                         MenuAction::Details => root.on_open_detail(&id, cx),
                         MenuAction::Website => root.on_open_website(&id, cx),
                         MenuAction::Uninstall => root.on_uninstall_requested(&id, cx),
+                        MenuAction::CheckUpdates => root.on_app_check_requested(cx),
+                        MenuAction::Repair => root.on_repair_requested(&id, cx),
+                        MenuAction::RepairRecovery => root.on_repair_recovery_requested(&id, cx),
+                        MenuAction::Reveal => {
+                            root.menu = None;
+                            root.send(hedgerow_backend::Command::Reveal(id.clone()), cx);
+                            cx.notify();
+                        }
                     });
                 }),
         );

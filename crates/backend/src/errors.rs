@@ -53,6 +53,9 @@ pub enum OpErrorKind {
     /// A folder the launcher keeps its files in can not be written to or is not a plain folder.
     NotWritable,
     Other,
+    RepairUnavailable,
+    NoInterruptedRepair,
+    RepairCopyPresent,
 }
 
 /// An error, with the kind for the window and a sentence for the details.
@@ -65,7 +68,7 @@ pub struct OpError {
 impl OpErrorKind {
     /// Every kind, so that the window can prove that it has a message for each. The test
     /// `all_lists_every_kind` fails when a kind is added and not listed.
-    pub const ALL: [OpErrorKind; 19] = [
+    pub const ALL: [OpErrorKind; 22] = [
         OpErrorKind::Offline,
         OpErrorKind::CatalogInvalid,
         OpErrorKind::CatalogOutdated,
@@ -85,6 +88,9 @@ impl OpErrorKind {
         OpErrorKind::Busy,
         OpErrorKind::NotWritable,
         OpErrorKind::Other,
+        OpErrorKind::RepairUnavailable,
+        OpErrorKind::NoInterruptedRepair,
+        OpErrorKind::RepairCopyPresent,
     ];
 }
 
@@ -148,6 +154,7 @@ impl From<NetError> for OpError {
             }
             NetError::Offline | NetError::Timeout => OpErrorKind::Offline,
             NetError::DiskFull => OpErrorKind::DiskFull,
+            NetError::DownloadStorage(_) => OpErrorKind::NotWritable,
             NetError::TooManyRedirects
             | NetError::TooLarge
             | NetError::InvalidSignatureText
@@ -209,6 +216,8 @@ impl From<PlatformError> for OpError {
         }
         let kind = match &e {
             PlatformError::NotSupported => OpErrorKind::NotAvailable,
+            PlatformError::NoInterruptedRepair => OpErrorKind::NoInterruptedRepair,
+            PlatformError::RepairCopyPresent => OpErrorKind::RepairCopyPresent,
             PlatformError::NotManagedByLauncher => OpErrorKind::ManagedElsewhere,
             PlatformError::AppRunning => OpErrorKind::AppRunning,
             PlatformError::PermissionDenied(_) => OpErrorKind::PermissionDenied,
@@ -217,8 +226,8 @@ impl From<PlatformError> for OpError {
             PlatformError::Archive(inner) if says_disk_full(&inner.to_string()) => {
                 OpErrorKind::DiskFull
             }
-            PlatformError::IdentityMismatch { .. }
-            | PlatformError::InstallerFailed(_)
+            PlatformError::IdentityMismatch { .. } => OpErrorKind::SignatureInvalid,
+            PlatformError::InstallerFailed(_)
             | PlatformError::Archive(_)
             | PlatformError::Io(_) => OpErrorKind::Other,
         };
@@ -265,6 +274,9 @@ mod tests {
             OpErrorKind::Busy => 16,
             OpErrorKind::NotWritable => 17,
             OpErrorKind::Other => 18,
+            OpErrorKind::RepairUnavailable => 19,
+            OpErrorKind::NoInterruptedRepair => 20,
+            OpErrorKind::RepairCopyPresent => 21,
         }
     }
 
@@ -273,6 +285,6 @@ mod tests {
         for (position, kind) in OpErrorKind::ALL.iter().enumerate() {
             assert_eq!(index_of(*kind), position, "{kind:?} is in the wrong place");
         }
-        assert_eq!(OpErrorKind::ALL.len(), 19);
+        assert_eq!(OpErrorKind::ALL.len(), 22);
     }
 }

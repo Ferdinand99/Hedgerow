@@ -35,6 +35,7 @@ pub enum Page {
     AllApps,
     Updates,
     Settings,
+    QuickLaunch,
     /// The page of one app.
     App(AppId),
 }
@@ -107,12 +108,19 @@ pub struct RootView {
     pub(crate) locale: Locale,
     pub(crate) theme: Theme,
     pub(crate) model: Entity<LauncherModel>,
-    commands: async_channel::Sender<Command>,
+    pub(super) commands: async_channel::Sender<Command>,
     restart: Option<BackendRestart>,
     pub(crate) page: Page,
     /// Where the page of an app goes back to.
     pub(crate) back_to: Page,
     pub(crate) view_mode: ViewMode,
+    pub(crate) install_selection: std::collections::BTreeSet<AppId>,
+    pub(crate) quick_selected: Option<AppId>,
+    pub(crate) quick_selection_text: String,
+    pub(crate) quick_request: u64,
+    pub(crate) quick_pending: Option<u64>,
+    pub(crate) quick_return_hidden: bool,
+    quick_previous: Option<(Page, hedgerow_ui_model::search::Search)>,
     pub(crate) query: hedgerow_ui_model::search::Search,
     pub(crate) search_layout: Option<super::search::Layout>,
     pub(crate) search_drag_origin: Option<std::ops::Range<usize>>,
@@ -189,12 +197,24 @@ impl RootView {
             this.theme = crate::preferences::theme(window.appearance(), cx);
             cx.notify();
         });
-        let observed = cx.observe(&model, |this, model, cx| {
+        let observed = cx.observe_in(&model, window, |this, model, window, cx| {
             // What the model has found out that only the window can act on: the restart that the
             // user asked for is due, or the new program is running and this one ends.
-            let (restart, quit) = model.update(cx, |model, _| {
-                (model.take_restart_due(), model.quit_requested)
+            let (restart, quit, opened) = model.update(cx, |model, _| {
+                (
+                    model.take_restart_due(),
+                    model.quit_requested,
+                    model.quick_open_finished.take(),
+                )
             });
+            if let Some((request, succeeded)) = opened {
+                if this.quick_pending == Some(request) && this.page == Page::QuickLaunch {
+                    this.quick_pending = None;
+                    if succeeded {
+                        this.close_quick_launch(window, cx);
+                    }
+                }
+            }
             if restart {
                 this.send(Command::Relaunch, cx);
             }
@@ -248,6 +268,13 @@ impl RootView {
             page: Page::Home,
             back_to: Page::AllApps,
             view_mode: ViewMode::Grid,
+            install_selection: Default::default(),
+            quick_selected: None,
+            quick_selection_text: String::new(),
+            quick_request: 0,
+            quick_pending: None,
+            quick_return_hidden: false,
+            quick_previous: None,
             query: Default::default(),
             search_layout: None,
             search_drag_origin: None,
@@ -309,11 +336,22 @@ impl RootView {
     pub fn send(&mut self, command: Command, cx: &mut Context<Self>) {
         let model = self.model.read(cx);
         match &command {
-            Command::StartUpdates(_) | Command::RetryUpdates if !model.can_start_update_queue() => {
+            Command::StartUpdates(_) | Command::StartInstalls(_) | Command::RetryUpdates
+                if !model.can_start_update_queue() =>
+            {
                 return
             }
-            Command::Install(_) | Command::Update(_) if model.install_blocked() => return,
-            Command::Uninstall(id) | Command::Open(id) if model.open_or_uninstall_blocked(id) => {
+            Command::Install(_)
+            | Command::Update(_)
+            | Command::Repair(_)
+            | Command::RecoverWindowsRepair(_)
+                if model.install_blocked() =>
+            {
+                return
+            }
+            Command::Uninstall(id) | Command::Open(id) | Command::Reveal(id)
+                if model.open_or_uninstall_blocked(id) =>
+            {
                 return
             }
             Command::InstallSelfUpdate | Command::Relaunch if model.app_commands_blocked() => {
@@ -393,7 +431,26 @@ impl RootView {
 
     /// Opens the page of an app.
     pub fn on_open_detail(&mut self, id: &AppId, cx: &mut Context<Self>) {
+        let news = self
+            .model
+            .read(cx)
+            .state
+            .as_ref()
+            .and_then(|state| crate::personal_home::latest_for(state, id).cloned());
+        if let Some(news) = news {
+            crate::personal_home::read(id.clone(), &news, cx);
+        }
         self.go(Page::App(id.clone()), cx);
+        let model = self.model.read(cx);
+        let target = model.state.as_ref().and_then(|state| state.target);
+        if target == Some(hedgerow_core::Target::MacUniversal)
+            || (target == Some(hedgerow_core::Target::WindowsX64)
+                && model.card(id).is_some_and(|app| {
+                    hedgerow_backend::windows_repair_repository(&app.entry).is_some()
+                }))
+        {
+            self.send(Command::ObserveRepairNotice(id.clone()), cx);
+        }
     }
 
     pub fn on_open_website(&mut self, id: &AppId, cx: &mut Context<Self>) {
@@ -403,6 +460,14 @@ impl RootView {
 
     pub fn go(&mut self, page: Page, cx: &mut Context<Self>) {
         self.menu = None;
+        if self.page == Page::QuickLaunch && page != Page::QuickLaunch {
+            self.quick_return_hidden = false;
+            self.quick_pending = None;
+            if let Some((previous_page, query)) = self.quick_previous.take() {
+                self.page = previous_page;
+                self.query = query;
+            }
+        }
         // The page of an app goes back to the page it was opened from.
         if matches!(page, Page::App(_)) && !matches!(self.page, Page::App(_)) {
             self.back_to = self.page.clone();
@@ -424,6 +489,19 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if page == Page::QuickLaunch {
+            if self.model.read(cx).sheet.is_some() {
+                return;
+            }
+            if self.page != Page::QuickLaunch {
+                self.quick_previous = Some((self.page.clone(), std::mem::take(&mut self.query)));
+                self.go(Page::QuickLaunch, cx);
+                self.reset_quick_selection(cx);
+                self.overlay = None;
+            }
+            window.focus(&self.search_focus, cx);
+            return;
+        }
         if self.page == page {
             return;
         }
@@ -438,6 +516,98 @@ impl RootView {
     }
 
     /// Asks before an app is removed.
+    pub(super) fn repair_candidate(&self, id: &AppId, cx: &App) -> Option<AppUpdate> {
+        use hedgerow_core::{AppStatus, Managed, Target};
+        let model = self.model.read(cx);
+        if model.install_blocked() || !model.catalog_is_current() {
+            return None;
+        }
+        let target = model.state.as_ref()?.target?;
+        let app = model.card(id)?;
+        if target == Target::WindowsX64
+            && hedgerow_backend::windows_repair_repository(&app.entry).is_none()
+        {
+            return None;
+        }
+        let AppStatus::Installed {
+            version: Some(installed),
+            managed: Managed::ByLauncher,
+        } = &app.view.status
+        else {
+            return None;
+        };
+        let version = &app.entry.latest_version;
+        let same = match target {
+            Target::WindowsX64 => {
+                installed == version && version.pre.is_empty() && version.build.is_empty()
+            }
+            Target::MacUniversal => installed.cmp_precedence(version).is_eq(),
+        };
+        same.then(|| AppUpdate {
+            id: id.clone(),
+            version: version.clone(),
+        })
+    }
+
+    /// An authenticated older installation can have a recoverable journal even when its
+    /// release is no longer on offer. The platform checks whether a journal actually exists.
+    pub(super) fn can_check_repair_recovery(&self, id: &AppId, cx: &App) -> bool {
+        let model = self.model.read(cx);
+        !model.install_blocked()
+            && model.state.as_ref().and_then(|state| state.target)
+                == Some(hedgerow_core::Target::WindowsX64)
+            && model.card(id).is_some_and(|card| {
+                card.install_location
+                    .as_ref()
+                    .is_some_and(|path| !path.as_os_str().is_empty())
+                    && card.view.actions.uninstall
+                    && hedgerow_backend::windows_repair_repository(&card.entry).is_some()
+            })
+    }
+
+    pub(crate) fn on_repair_recovery_requested(&mut self, id: &AppId, cx: &mut Context<Self>) {
+        self.menu = None;
+        if self.can_check_repair_recovery(id, cx) {
+            self.go(Page::App(id.clone()), cx);
+            self.send(Command::RecoverWindowsRepair(id.clone()), cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn on_repair_requested(&mut self, id: &AppId, cx: &mut Context<Self>) {
+        self.menu = None;
+        let app = self.repair_candidate(id, cx);
+        if app.is_some() {
+            self.go(Page::App(id.clone()), cx);
+        }
+        self.model.update(cx, |model, cx| {
+            if let Some(app) = app {
+                model.sheet = Some(Sheet::ConfirmRepair(app));
+                cx.notify();
+            } else {
+                model.push_toast(t(self.locale, "repair.unavailable").into(), cx);
+            }
+        });
+    }
+
+    pub(crate) fn on_repair_confirmed(&mut self, approved: &AppUpdate, cx: &mut Context<Self>) {
+        self.close_sheet(cx);
+        if self.repair_candidate(&approved.id, cx).as_ref() == Some(approved) {
+            self.send(Command::Repair(approved.clone()), cx);
+        } else {
+            self.model.update(cx, |model, cx| {
+                model.push_toast(t(self.locale, "repair.unavailable").into(), cx);
+            });
+        }
+    }
+
+    pub(crate) fn on_app_check_requested(&mut self, cx: &mut Context<Self>) {
+        self.go(Page::Updates, cx);
+        if !self.model.read(cx).is_refreshing() {
+            self.on_retry(cx);
+        }
+    }
+
     pub fn on_uninstall_requested(&mut self, id: &AppId, cx: &mut Context<Self>) {
         if self.model.read(cx).open_or_uninstall_blocked(id) {
             return;
@@ -530,6 +700,23 @@ impl RootView {
         });
     }
 
+    pub(super) fn close_quick_launch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.quick_pending = None;
+        if let Some((page, query)) = self.quick_previous.take() {
+            self.page = page;
+            self.query = query;
+        } else {
+            self.page = Page::Home;
+        }
+        window.focus(&self.focus, cx);
+        if std::mem::take(&mut self.quick_return_hidden)
+            && !crate::background::hide_after_quick_launch(window, cx)
+        {
+            self.background_notice("background.hide_failed", cx);
+        }
+        cx.notify();
+    }
+
     fn on_close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // A sheet is on top of a menu (which is hidden under it): it goes first.
         if self.model.read(cx).sheet.is_some() {
@@ -540,6 +727,8 @@ impl RootView {
             // Escape during composition cancels the preedit, preserving the rest of the query.
             self.query.cancel_composition();
             self.search_changed(window, cx);
+        } else if self.page == Page::QuickLaunch {
+            self.close_quick_launch(window, cx);
         } else if !self.query.text().is_empty() {
             self.query = Default::default();
             self.search_changed(window, cx);
@@ -574,7 +763,7 @@ impl RootView {
         if self.menu.is_some() || self.model.read(cx).sheet.is_some() {
             return;
         }
-        if !matches!(self.page, Page::Home | Page::AllApps) {
+        if !matches!(self.page, Page::Home | Page::AllApps | Page::QuickLaunch) {
             self.page = Page::Home;
         }
         window.focus(&self.search_focus, cx);
@@ -649,7 +838,7 @@ impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let th = self.theme;
         self.carousel.focus_within = self.news_focus.contains_focused(window, cx);
-        let sidebar = self.render_sidebar(window, cx);
+        let sidebar = (self.page != Page::QuickLaunch).then(|| self.render_sidebar(window, cx));
         let content = self.render_content(window, cx);
         let overlays = self.render_overlays(window, cx);
 
@@ -683,7 +872,7 @@ impl Render for RootView {
             .font_family(FONT_FAMILY)
             .font_weight(FontWeight::NORMAL)
             .text_size(px(14.0))
-            .child(sidebar)
+            .children(sidebar)
             .child(content)
             .children(overlays)
     }
@@ -698,6 +887,7 @@ impl RootView {
             Page::AllApps => self.render_all_apps(window, cx).into_any_element(),
             Page::Updates => self.render_updates(window, cx).into_any_element(),
             Page::Settings => self.render_settings(cx).into_any_element(),
+            Page::QuickLaunch => self.render_quick_launch(cx),
             Page::App(id) => self.render_app_page(&id, window, cx).into_any_element(),
         };
         let downloads = self.render_download_bar(cx);

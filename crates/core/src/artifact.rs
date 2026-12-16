@@ -52,6 +52,8 @@ pub enum ArtifactKind {
     AppTarGz,
     /// The Windows file of a Hedgerow launcher release (`Hedgerow_<v>_windows_x86_64.zip`).
     LauncherZip,
+    /// A non-executable Windows app repair payload.
+    WindowsRepair,
 }
 
 impl ArtifactKind {
@@ -61,6 +63,7 @@ impl ArtifactKind {
             ArtifactKind::NsisSetup => "-setup.exe",
             ArtifactKind::AppTarGz => ".app.tar.gz",
             ArtifactKind::LauncherZip => "_windows_x86_64.zip",
+            ArtifactKind::WindowsRepair => ".hrp",
         }
     }
 }

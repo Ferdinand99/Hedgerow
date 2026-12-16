@@ -354,6 +354,11 @@ pub fn queue_test_open(page: Option<Page>, cx: &mut App) {
 }
 
 #[cfg(all(test, not(any(windows, target_os = "macos"))))]
+pub fn show_quick_for_test(cx: &mut App) {
+    show_page(Some(Page::QuickLaunch), cx);
+}
+
+#[cfg(all(test, not(any(windows, target_os = "macos"))))]
 pub fn queue_test_quit(cx: &mut App) {
     cx.default_global::<TestFaults>().menu_action = Some(MenuAction::Quit);
 }
@@ -497,13 +502,29 @@ pub fn bind_quit(cx: &mut App) {
     });
 }
 
+pub(crate) fn hide_after_quick_launch(window: &Window, cx: &mut App) -> bool {
+    if !status_menu_ready(cx) || !set_window_visible(window, false, cx) {
+        return false;
+    }
+    let background = cx.global_mut::<Background>();
+    background.hidden = true;
+    background.probe_at = Instant::now() + PROBE_INTERVAL;
+    true
+}
+
 fn show(handle: WindowHandle<RootView>, page: Option<Page>, cx: &mut App) -> bool {
+    let was_hidden = cx.global::<Background>().hidden;
     let visible = handle
         .update(cx, |root, window, cx| {
             let visible = set_window_visible(window, true, cx);
             if visible {
                 if let Some(page) = page {
+                    let remember_hidden =
+                        page == Page::QuickLaunch && root.page != Page::QuickLaunch && was_hidden;
                     root.go_from_status_menu(page, window, cx);
+                    if remember_hidden && root.page == Page::QuickLaunch {
+                        root.quick_return_hidden = true;
+                    }
                 }
                 #[cfg(all(test, not(any(windows, target_os = "macos"))))]
                 {
@@ -617,6 +638,9 @@ fn tick_at(now: Instant, cx: &mut App) -> bool {
             // AppKit may refuse the deferred request if the launcher becomes busy.
         }
         _ => {}
+    }
+    if crate::quick_shortcut::take_press(cx) {
+        show_page(Some(Page::QuickLaunch), cx);
     }
     crate::notifications::poll(handle, cx);
     true

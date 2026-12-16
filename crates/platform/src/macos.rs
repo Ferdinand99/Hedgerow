@@ -49,6 +49,25 @@ pub struct BundleInfo {
 /// is `CFBundleShortVersionString` or, when that is missing, `CFBundleVersion`. A version with
 /// fewer than three numbers (`1.2`) is read as `1.2.0`.
 pub fn read_bundle_info(app: &Path) -> Result<BundleInfo, PlatformError> {
+    let value = read_bundle_plist(app)?;
+    let bad = |why: &str| PlatformError::Io(format!("{}: {why}", app.display()));
+    let dict = value
+        .as_dictionary()
+        .ok_or_else(|| bad("it is not a dictionary"))?;
+    let text = |key: &str| dict.get(key).and_then(|v| v.as_string());
+    let bundle_id = text("CFBundleIdentifier")
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| bad("it has no CFBundleIdentifier"))?
+        .to_string();
+    let version_text = text("CFBundleShortVersionString")
+        .or_else(|| text("CFBundleVersion"))
+        .ok_or_else(|| bad("it has no version"))?;
+    let version = parse_version(version_text)
+        .ok_or_else(|| bad(&format!("{version_text:?} is not a version")))?;
+    Ok(BundleInfo { bundle_id, version })
+}
+
+fn read_bundle_plist(app: &Path) -> Result<plist::Value, PlatformError> {
     let path = app.join("Contents").join("Info.plist");
     // A plain file only: opening a pipe would wait for ever, and a link is not what an app has.
     let meta = fs::symlink_metadata(&path)?;
@@ -74,23 +93,8 @@ pub fn read_bundle_info(app: &Path) -> Result<BundleInfo, PlatformError> {
             path.display()
         )));
     }
-    let bad = |why: &str| PlatformError::Io(format!("{}: {why}", path.display()));
-    let value =
-        plist::Value::from_reader(std::io::Cursor::new(bytes)).map_err(|e| bad(&e.to_string()))?;
-    let dict = value
-        .as_dictionary()
-        .ok_or_else(|| bad("it is not a dictionary"))?;
-    let text = |key: &str| dict.get(key).and_then(|v| v.as_string());
-    let bundle_id = text("CFBundleIdentifier")
-        .filter(|id| !id.is_empty())
-        .ok_or_else(|| bad("it has no CFBundleIdentifier"))?
-        .to_string();
-    let version_text = text("CFBundleShortVersionString")
-        .or_else(|| text("CFBundleVersion"))
-        .ok_or_else(|| bad("it has no version"))?;
-    let version = parse_version(version_text)
-        .ok_or_else(|| bad(&format!("{version_text:?} is not a version")))?;
-    Ok(BundleInfo { bundle_id, version })
+    plist::Value::from_reader(std::io::Cursor::new(bytes))
+        .map_err(|e| PlatformError::Io(format!("{}: {e}", path.display())))
 }
 
 /// `1.2.3`, and also `1.2` and `1` (read as `1.2.0` and `1.0.0`), with a pre-release and build
@@ -260,9 +264,18 @@ fn check_place(target: &Path, expected_id: &str) -> Result<(), PlatformError> {
 /// rename, and it is removed again whatever happens. The self-update of the launcher uses this
 /// too.
 pub fn install_bundle(
+    artifact: VerifiedArtifact,
+    target: &Path,
+    expected_id: &str,
+) -> Result<BundleInfo, PlatformError> {
+    place_bundle(artifact, target, expected_id, replace_bundle_atomically)
+}
+
+fn place_bundle(
     mut artifact: VerifiedArtifact,
     target: &Path,
     expected_id: &str,
+    place: impl FnOnce(&Path, &Path) -> Result<(), PlatformError>,
 ) -> Result<BundleInfo, PlatformError> {
     let app_name = target
         .file_name()
@@ -306,7 +319,7 @@ pub fn install_bundle(
         });
     }
 
-    replace_bundle_atomically(&staged, target)?;
+    place(&staged, target)?;
     Ok(info)
 }
 
@@ -606,6 +619,427 @@ impl MacPlatform {
     }
 }
 
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn repair_identity(path: &Path) -> Result<(u64, u64), PlatformError> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_dir() {
+        return Err(PlatformError::NotManagedByLauncher);
+    }
+    Ok((meta.dev(), meta.ino()))
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod repair_records {
+    use super::*;
+    use crate::{RepairDisposition, RepairNotice};
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
+    const RECORD: &str = "repair.json";
+    const OUTCOME: &str = "outcome.json";
+
+    #[derive(Debug, serde::Serialize, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct Record {
+        pub bundle_id: String,
+        pub target: String,
+        pub original: (u64, u64),
+        pub candidate: (u64, u64),
+    }
+
+    pub(super) fn slot(parent: &Path, id: &str) -> PathBuf {
+        let digest = Sha256::digest(id.as_bytes());
+        let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        parent.join(format!(".hedgerow-repair-v2-{hex}"))
+    }
+
+    pub(super) fn reserve(path: &Path, record: &Record) -> Result<(), PlatformError> {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(path)
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    PlatformError::RepairCopyPresent
+                } else {
+                    error.into()
+                }
+            })?;
+        persist(path, RECORD, record)
+    }
+
+    fn persist(path: &Path, file: &str, data: &impl serde::Serialize) -> Result<(), PlatformError> {
+        use std::io::Write;
+        let mut pending = tempfile::NamedTempFile::new_in(path)?;
+        pending.write_all(&serde_json::to_vec(data).map_err(json_error)?)?;
+        pending.as_file().sync_all()?;
+        pending
+            .persist_noclobber(path.join(file))
+            .map_err(|err| err.error)?;
+        fs::File::open(path)?.sync_all()?;
+        Ok(())
+    }
+
+    fn json_error(error: serde_json::Error) -> PlatformError {
+        PlatformError::Io(error.to_string())
+    }
+
+    fn read<T: serde::de::DeserializeOwned>(path: &Path, name: &str) -> Result<T, PlatformError> {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path.join(name))?;
+        if !file.metadata()?.is_file() {
+            return Err(PlatformError::NotSupported);
+        }
+        let mut data = Vec::new();
+        file.take(4097).read_to_end(&mut data)?;
+        if data.len() > 4096 {
+            return Err(PlatformError::NotSupported);
+        }
+        serde_json::from_slice(&data).map_err(json_error)
+    }
+
+    pub(super) fn mark(path: &Path, outcome: RepairDisposition) -> Result<(), PlatformError> {
+        use std::io::Write;
+        let mut pending = tempfile::NamedTempFile::new_in(path)?;
+        pending.write_all(&serde_json::to_vec(&outcome).map_err(json_error)?)?;
+        pending.as_file().sync_all()?;
+        // Publish only after all fallible preparatory checks. After a power loss,
+        // an absent outcome is rediscovered as uncertain.
+        fs::File::open(path)?.sync_all()?;
+        pending
+            .persist_noclobber(path.join(OUTCOME))
+            .map_err(|err| err.error)?;
+        Ok(())
+    }
+
+    fn present(path: &Path) -> bool {
+        !matches!(fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    }
+
+    pub(super) fn discover(parent: &Path, id: &str, app_name: &str) -> Option<RepairNotice> {
+        let slot = slot(parent, id);
+        if !present(&slot) {
+            // Early development builds kept a random private holder without a journal.
+            // Recognize an intact matching bundle conservatively; never sweep these names.
+            if !parent.is_absolute()
+                || !fs::symlink_metadata(parent).is_ok_and(|meta| meta.is_dir())
+            {
+                return None;
+            }
+            return fs::read_dir(parent)
+                .ok()?
+                .filter_map(Result::ok)
+                .find_map(|entry| {
+                    let name = entry.file_name();
+                    let suffix = name.to_str()?.strip_prefix(".hedgerow-repair-")?;
+                    if suffix.len() != 6 || !suffix.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                        return None;
+                    }
+                    let holder = entry.path();
+                    if !fs::symlink_metadata(&holder)
+                        .is_ok_and(|meta| meta.is_dir() && meta.permissions().mode() & 0o077 == 0)
+                    {
+                        return None;
+                    }
+                    let parked = holder.join("bundle");
+                    (repair_identity(&parked).is_ok()
+                        && read_bundle_info(&parked).is_ok_and(|info| info.bundle_id == id))
+                    .then_some(RepairNotice {
+                        disposition: RepairDisposition::Uncertain,
+                        location: Some(holder),
+                    })
+                });
+        }
+        let uncertain = || RepairNotice {
+            disposition: RepairDisposition::Uncertain,
+            location: None,
+        };
+        if !parent.is_absolute()
+            || !fs::symlink_metadata(parent).is_ok_and(|meta| meta.is_dir())
+            || !fs::symlink_metadata(&slot)
+                .is_ok_and(|meta| meta.is_dir() && meta.permissions().mode() & 0o077 == 0)
+        {
+            return Some(uncertain());
+        }
+        // The private directory is itself a safe Finder destination even if the
+        // record is missing; without the record we do not identify its bundle.
+        let unresolved = || RepairNotice {
+            disposition: RepairDisposition::Uncertain,
+            location: Some(slot.clone()),
+        };
+        let Ok(record) = read::<Record>(&slot, RECORD) else {
+            return Some(unresolved());
+        };
+        if record.bundle_id != id
+            || record.target != app_name
+            || record.original == record.candidate
+        {
+            return Some(unresolved());
+        }
+        let parked = slot.join("bundle");
+        let Ok(parked_identity) = repair_identity(&parked) else {
+            return Some(unresolved());
+        };
+        if (parked_identity != record.original && parked_identity != record.candidate)
+            || !read_bundle_info(&parked).is_ok_and(|info| info.bundle_id == id)
+        {
+            return Some(unresolved());
+        }
+        let live = repair_identity(&parent.join(app_name)).ok();
+        let disposition = match read(&slot, OUTCOME) {
+            Ok(RepairDisposition::OriginalRetained)
+                if parked_identity == record.original && live == Some(record.candidate) =>
+            {
+                RepairDisposition::OriginalRetained
+            }
+            Ok(RepairDisposition::CandidateRetained)
+                if parked_identity == record.candidate && live == Some(record.original) =>
+            {
+                RepairDisposition::CandidateRetained
+            }
+            Ok(RepairDisposition::OriginalRestored)
+                if parked_identity == record.candidate && live == Some(record.original) =>
+            {
+                RepairDisposition::OriginalRestored
+            }
+            _ => RepairDisposition::Uncertain,
+        };
+        Some(RepairNotice {
+            disposition,
+            location: Some(slot),
+        })
+    }
+
+    pub(super) fn budget(available: Option<u64>, expanded: u64) -> Result<(), PlatformError> {
+        match available {
+            Some(bytes) if bytes >= expanded => Ok(()),
+            Some(_) => Err(PlatformError::Io(
+                "not enough space on the app volume for expanded repair contents".into(),
+            )),
+            None => Err(PlatformError::Io(
+                "could not measure space on the app volume for repair".into(),
+            )),
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+struct RepairTarget {
+    file: fs::File,
+    identity: (u64, u64),
+    bundle_id: String,
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+impl RepairTarget {
+    fn open(path: &Path, bundle_id: &str) -> Result<Self, PlatformError> {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)?;
+        let metadata = file.metadata()?;
+        let identity = (metadata.dev(), metadata.ino());
+        let target = Self {
+            file,
+            identity,
+            bundle_id: bundle_id.into(),
+        };
+        target.check(path)?;
+        Ok(target)
+    }
+
+    fn check(&self, path: &Path) -> Result<(), PlatformError> {
+        use std::os::unix::fs::MetadataExt;
+        let current = self.file.metadata()?;
+        if self.identity != (current.dev(), current.ino())
+            || repair_identity(path)? != self.identity
+        {
+            return Err(PlatformError::NotManagedByLauncher);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn verify_repair_executable(bundle: &Path) -> Result<(), PlatformError> {
+    use std::os::unix::fs::PermissionsExt;
+    let contents = bundle.join("Contents");
+    let programs = contents.join("MacOS");
+    for dir in [bundle, &contents, &programs] {
+        repair_identity(dir)?;
+    }
+    let plist = read_bundle_plist(bundle)?;
+    let name = plist
+        .as_dictionary()
+        .and_then(|d| d.get("CFBundleExecutable"))
+        .and_then(|v| v.as_string())
+        .filter(|name| {
+            !name.is_empty()
+                && !matches!(*name, "." | "..")
+                && !name.contains(['/', '\\', ':', '\0'])
+        })
+        .ok_or_else(|| PlatformError::Io("bundle has no plain executable name".into()))?;
+    let path = programs.join(name);
+    let meta = fs::symlink_metadata(&path)?;
+    if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+        return Err(PlatformError::Io(
+            "bundle executable is missing or unusable".into(),
+        ));
+    }
+    let mut magic = [0; 4];
+    fs::File::open(path)?.read_exact(&mut magic)?;
+    if !matches!(
+        u32::from_be_bytes(magic),
+        0xfeedfacf | 0xcffaedfe | 0xcafebabe | 0xcafebabf
+    ) {
+        return Err(PlatformError::Io(
+            "bundle executable has no supported Mach-O header".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The backup is outside the staging namespace that startup sweeps. If a process stops after
+/// exchange, both the new target and the old bundle in the retained directory remain available.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn exchange_repair(
+    staged: &Path,
+    target: &Path,
+    original: &RepairTarget,
+    verify_original: impl Fn(&Path) -> Result<(), PlatformError>,
+    swap: impl Fn(&Path, &Path) -> Result<(), PlatformError>,
+    verify: impl Fn(&Path) -> Result<(), PlatformError>,
+) -> Result<(), PlatformError> {
+    verify_repair_executable(staged)?;
+    original.check(target)?;
+    let prior = original.identity;
+    let candidate = repair_identity(staged)?;
+    let parent = target.parent().ok_or(PlatformError::NotSupported)?;
+    let recovery = repair_records::slot(parent, &original.bundle_id);
+    let target_name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or(PlatformError::NotSupported)?;
+    repair_records::reserve(
+        &recovery,
+        &repair_records::Record {
+            bundle_id: original.bundle_id.clone(),
+            target: target_name.to_owned(),
+            original: prior,
+            candidate,
+        },
+    )?;
+    let parked = recovery.join("bundle");
+    fs::rename(staged, &parked)?;
+    use crate::RepairDisposition;
+    let matches =
+        |path: &Path, expected| repair_identity(path).is_ok_and(|actual| actual == expected);
+    let retained = |error: PlatformError| {
+        PlatformError::Io(format!(
+            "{error}; repair files retained in {}",
+            recovery.display()
+        ))
+    };
+    if let Err(error) = original
+        .check(target)
+        .and_then(|()| verify_original(target))
+        .and_then(|()| original.check(target))
+    {
+        return Err(retained(error));
+    }
+    if !matches(&parked, candidate) {
+        return Err(retained(PlatformError::NotManagedByLauncher));
+    }
+    if let Err(error) = swap(&parked, target) {
+        if original.check(target).is_ok() && matches(&parked, candidate) {
+            repair_records::mark(&recovery, RepairDisposition::CandidateRetained)
+                .map_err(retained)?;
+        }
+        return Err(retained(error));
+    }
+    let result = if matches(target, candidate) && matches(&parked, prior) {
+        verify(target)
+    } else {
+        Err(PlatformError::NotManagedByLauncher)
+    };
+    if let Err(error) = result {
+        if matches(target, candidate)
+            && original.check(&parked).is_ok()
+            && verify_original(&parked).is_ok()
+            && original.check(&parked).is_ok()
+            && matches(target, candidate)
+            && swap(&parked, target).is_ok()
+            && matches(target, prior)
+            && matches(&parked, candidate)
+        {
+            repair_records::mark(&recovery, RepairDisposition::OriginalRestored)
+                .map_err(retained)?;
+            return Err(retained(error));
+        }
+        return Err(retained(PlatformError::Io(format!(
+            "{error}; rollback could not be confirmed"
+        ))));
+    }
+    if !matches(target, candidate)
+        || original.check(&parked).is_err()
+        || verify_original(&parked).is_err()
+        || original.check(&parked).is_err()
+        || !matches(target, candidate)
+    {
+        return Err(retained(PlatformError::NotManagedByLauncher));
+    }
+    repair_records::mark(&recovery, RepairDisposition::OriginalRetained).map_err(retained)?;
+    // The kernel exchange has no compare-by-identity-and-remove operation. A separate
+    // updater can replace even the last verified live name, so keep the good bundle.
+    eprintln!(
+        "hedgerow: previous macOS app retained at {}",
+        parked.display()
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn verify_repair_signature(bundle: &Path) -> Result<(), PlatformError> {
+    verify_repair_executable(bundle)?;
+    let status = std::process::Command::new("/usr/bin/codesign")
+        .args(["--verify", "--strict", "--deep"])
+        .arg(bundle)
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(PlatformError::IdentityMismatch {
+            expected: "a valid macOS bundle signature".into(),
+            found: "system code verification failed".into(),
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn rename_bundle(staged: &Path, target: &Path, flag: u32) -> Result<(), PlatformError> {
+    use std::ffi::{c_char, c_int, c_uint, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    extern "C" {
+        fn renamex_np(from: *const c_char, to: *const c_char, flags: c_uint) -> c_int;
+    }
+    let path = |path: &Path| {
+        CString::new(path.as_os_str().as_bytes())
+            .map_err(|error| PlatformError::Io(error.to_string()))
+    };
+    let staged = path(staged)?;
+    let target = path(target)?;
+    // Both pointers name live NUL-terminated strings for this call.
+    if unsafe { renamex_np(staged.as_ptr(), target.as_ptr(), flag) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error().into())
+    }
+}
+
 /// Moves the bundle to the Trash, with the system's own call (`NSFileManager`), which needs no
 /// permission from the user and does not ask Finder.
 #[cfg(target_os = "macos")]
@@ -649,6 +1083,188 @@ impl crate::types::Platform for MacPlatform {
     /// as an option). The path is used and not `open -b <bundle id>`, which asks the system for
     /// any copy of the app and may find another one, or none while a new install has not been
     /// indexed yet.
+    fn install_new(
+        &self,
+        app: &AppEntry,
+        artifact: VerifiedArtifact,
+    ) -> Result<Installation, PlatformError> {
+        let mac = Self::mac_target(app)?;
+        let system = self
+            .search_dirs
+            .first()
+            .ok_or(PlatformError::NotSupported)?;
+        let user = self.search_dirs.last().ok_or(PlatformError::NotSupported)?;
+        let mut folder = choose_install_dir(None, system, user);
+        if folder != *user && fs::symlink_metadata(folder.join(&mac.app_name)).is_ok() {
+            folder = user.clone();
+        }
+        let location = folder.join(&mac.app_name);
+        let info = place_bundle(artifact, &location, &mac.bundle_id, |staged, target| {
+            if self.detect_impl(app)?.is_some() {
+                return Err(PlatformError::NotManagedByLauncher);
+            }
+            const RENAME_EXCL: u32 = 0x0000_0004;
+            rename_bundle(staged, target, RENAME_EXCL)
+        })?;
+        Ok(Installation {
+            kind: InstallKind::MacApp,
+            managed: Managed::ByLauncher,
+            version: Some(info.version),
+            location,
+        })
+    }
+
+    fn prepare_repair(
+        &self,
+        app: &AppEntry,
+        _existing: &Installation,
+    ) -> Result<(), PlatformError> {
+        if self.repair_notice(app, None)?.is_some() {
+            return Err(PlatformError::RepairCopyPresent);
+        }
+        Ok(())
+    }
+
+    fn repair_notice(
+        &self,
+        app: &AppEntry,
+        _installed: Option<&Installation>,
+    ) -> Result<Option<crate::RepairNotice>, PlatformError> {
+        let Some(mac) = app.platforms.darwin_universal.as_ref() else {
+            return Ok(None);
+        };
+        Ok(self
+            .search_dirs
+            .iter()
+            .find_map(|dir| repair_records::discover(dir, &mac.bundle_id, &mac.app_name)))
+    }
+
+    fn reveal_repair(&self, app: &AppEntry) -> Result<crate::RepairNotice, PlatformError> {
+        let notice = self
+            .repair_notice(app, None)?
+            .ok_or(PlatformError::NotSupported)?;
+        let location = notice
+            .location
+            .as_ref()
+            .ok_or(PlatformError::NotSupported)?;
+        let status = std::process::Command::new("/usr/bin/open")
+            .arg("-R")
+            .arg(location)
+            .status()?;
+        if status.success() {
+            Ok(notice)
+        } else {
+            Err(PlatformError::Io(
+                "Finder could not reveal the repair copy".into(),
+            ))
+        }
+    }
+
+    fn repair(
+        &self,
+        app: &AppEntry,
+        mut artifact: VerifiedArtifact,
+        existing: &Installation,
+    ) -> Result<Installation, PlatformError> {
+        let mac = Self::mac_target(app)?;
+        if artifact.kind() != ArtifactKind::AppTarGz
+            || existing.kind != InstallKind::MacApp
+            || existing.managed != Managed::ByLauncher
+            || !self.is_search_place(&existing.location, mac)
+        {
+            return Err(PlatformError::NotSupported);
+        }
+        self.prepare_repair(app, existing)?;
+        let parent = existing
+            .location
+            .parent()
+            .ok_or(PlatformError::NotSupported)?;
+        let expanded =
+            hedgerow_core::app_bundle_space(artifact.reader()?, ExtractLimits::default())?;
+        repair_records::budget(crate::available_bytes(parent)?, expanded)?;
+        let approved = artifact.version().clone();
+        let original = RepairTarget::open(&existing.location, &mac.bundle_id)?;
+        let original_info = read_bundle_info(&existing.location)?;
+        let verify_original = |path: &Path| {
+            if has_store_receipt(path) {
+                return Err(PlatformError::NotManagedByLauncher);
+            }
+            check_place(path, &mac.bundle_id)?;
+            let found = read_bundle_info(path)?;
+            if found != original_info
+                || found.bundle_id != mac.bundle_id
+                || !found.version.cmp_precedence(&approved).is_eq()
+            {
+                return Err(PlatformError::NotManagedByLauncher);
+            }
+            if bundle_running(path) {
+                return Err(PlatformError::AppRunning);
+            }
+            Ok(())
+        };
+        verify_original(&existing.location)?;
+        original.check(&existing.location)?;
+        let info = place_bundle(
+            artifact,
+            &existing.location,
+            &mac.bundle_id,
+            |staged, target| {
+                // A failed or unsupported exchange leaves the original at its place. There is
+                // no fallback to removing it first. Both entries are on the same volume.
+                verify_repair_signature(staged)?;
+                const RENAME_SWAP: u32 = 0x0000_0002;
+                exchange_repair(
+                    staged,
+                    target,
+                    &original,
+                    verify_original,
+                    |from, to| rename_bundle(from, to, RENAME_SWAP),
+                    |placed| {
+                        verify_repair_signature(placed)?;
+                        let info = read_bundle_info(placed)?;
+                        if info.bundle_id != mac.bundle_id
+                            || !info.version.cmp_precedence(&approved).is_eq()
+                        {
+                            return Err(PlatformError::IdentityMismatch {
+                                expected: format!("{} {}", mac.bundle_id, approved),
+                                found: format!("{} {}", info.bundle_id, info.version),
+                            });
+                        }
+                        let detected = self.detect_impl(app)?.ok_or(PlatformError::NotSupported)?;
+                        if detected.location != placed || detected.managed != Managed::ByLauncher {
+                            return Err(PlatformError::NotManagedByLauncher);
+                        }
+                        Ok(())
+                    },
+                )
+            },
+        )?;
+        Ok(Installation {
+            version: Some(info.version),
+            ..existing.clone()
+        })
+    }
+
+    fn reveal(&self, app: &AppEntry, inst: &Installation) -> Result<(), PlatformError> {
+        let mac = Self::mac_target(app)?;
+        if !inst.location.is_absolute()
+            || !self.is_search_place(&inst.location, mac)
+            || !fs::symlink_metadata(&inst.location)?.is_dir()
+        {
+            return Err(PlatformError::NotSupported);
+        }
+        check_place(&inst.location, &mac.bundle_id)?;
+        let result = std::process::Command::new("/usr/bin/open")
+            .arg("-R")
+            .arg(&inst.location)
+            .status()?;
+        if result.success() {
+            Ok(())
+        } else {
+            Err(PlatformError::Io("Finder could not reveal the app".into()))
+        }
+    }
+
     fn open(&self, app: &AppEntry, inst: &Installation) -> Result<(), PlatformError> {
         let mac = Self::mac_target(app)?;
         if !inst.location.is_absolute() {
@@ -673,6 +1289,441 @@ impl crate::types::Platform for MacPlatform {
                 "open ended with the code {}",
                 status.code().unwrap_or(-1)
             )))
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod native_bundle_rename_tests {
+    use super::*;
+
+    #[test]
+    fn an_exclusive_install_keeps_the_existing_bundle_and_exchange_keeps_both_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("staged");
+        let target = dir.path().join("target");
+        fs::create_dir(&staged).unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(staged.join("new"), b"staged").unwrap();
+        fs::write(target.join("old"), b"existing").unwrap();
+
+        assert!(rename_bundle(&staged, &target, 0x0000_0004).is_err());
+        assert_eq!(fs::read(target.join("old")).unwrap(), b"existing");
+        rename_bundle(&staged, &target, 0x0000_0002).unwrap();
+        assert_eq!(fs::read(target.join("new")).unwrap(), b"staged");
+        assert_eq!(fs::read(staged.join("old")).unwrap(), b"existing");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod repair_tests {
+    use super::*;
+    use std::{cell::Cell, os::unix::fs::PermissionsExt};
+
+    fn bundle(path: &Path, with_exec: bool) {
+        fs::create_dir_all(path.join("Contents/MacOS")).unwrap();
+        fs::write(
+            path.join("Contents/Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>CFBundleExecutable</key><string>App</string><key>CFBundleIdentifier</key><string>fixture.app</string><key>CFBundleShortVersionString</key><string>1.2.3</string></dict></plist>"#,
+        )
+        .unwrap();
+        if with_exec {
+            let exe = path.join("Contents/MacOS/App");
+            fs::write(&exe, [0xcf, 0xfa, 0xed, 0xfe]).unwrap();
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn one_repair_copy_blocks_repetition_and_is_discovered_from_disk() {
+        use crate::RepairDisposition;
+        for exchanged in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("App.app");
+            let staged = dir.path().join("candidate");
+            let second = dir.path().join("second");
+            bundle(&target, true);
+            bundle(&staged, true);
+            bundle(&second, true);
+            let neighbor = dir.path().join(".hedgerow-repair-not-ours");
+            fs::write(&neighbor, b"neighbor").unwrap();
+            let original = RepairTarget::open(&target, "fixture.app").unwrap();
+            let result = exchange_repair(
+                &staged,
+                &target,
+                &original,
+                |_| Ok(()),
+                |from, to| {
+                    if !exchanged {
+                        return Err(PlatformError::NotSupported);
+                    }
+                    let temporary = dir.path().join("exchange");
+                    fs::rename(to, &temporary)?;
+                    fs::rename(from, to)?;
+                    fs::rename(temporary, from)?;
+                    Ok(())
+                },
+                |_| Ok(()),
+            );
+            assert_eq!(result.is_ok(), exchanged);
+            let saved = repair_records::discover(dir.path(), "fixture.app", "App.app").unwrap();
+            assert_eq!(
+                saved.disposition,
+                if exchanged {
+                    RepairDisposition::OriginalRetained
+                } else {
+                    RepairDisposition::CandidateRetained
+                }
+            );
+            let holder = saved.location.unwrap();
+            assert!(holder.join("bundle/Contents/MacOS/App").is_file());
+            let current = RepairTarget::open(&target, "fixture.app").unwrap();
+            let repeated = exchange_repair(
+                &second,
+                &target,
+                &current,
+                |_| Ok(()),
+                |_, _| panic!("another copy must not be exchanged"),
+                |_| Ok(()),
+            );
+            assert_eq!(repeated, Err(PlatformError::RepairCopyPresent));
+            assert!(second.is_dir());
+            fs::rename(holder, dir.path().join("reviewed-copy")).unwrap();
+            assert!(repair_records::discover(dir.path(), "fixture.app", "App.app").is_none());
+            let retried = Cell::new(false);
+            assert!(exchange_repair(
+                &second,
+                &target,
+                &current,
+                |_| Ok(()),
+                |_, _| {
+                    retried.set(true);
+                    Err(PlatformError::NotSupported)
+                },
+                |_| Ok(()),
+            )
+            .is_err());
+            assert!(retried.get());
+            assert_eq!(fs::read(neighbor).unwrap(), b"neighbor");
+        }
+    }
+
+    #[test]
+    fn cannot_claim_success_if_the_outcome_cannot_be_published() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("App.app");
+        let staged = dir.path().join("candidate");
+        bundle(&target, true);
+        bundle(&staged, true);
+        let original = RepairTarget::open(&target, "fixture.app").unwrap();
+        let slot = repair_records::slot(dir.path(), "fixture.app");
+        let result = exchange_repair(
+            &staged,
+            &target,
+            &original,
+            |_| Ok(()),
+            |from, to| {
+                let temporary = dir.path().join("exchange");
+                fs::rename(to, &temporary)?;
+                fs::rename(from, to)?;
+                fs::rename(temporary, from)?;
+                Ok(())
+            },
+            |_| {
+                fs::write(slot.join("outcome.json"), b"incomplete record")?;
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            repair_identity(&slot.join("bundle")).unwrap(),
+            original.identity
+        );
+        let saved = repair_records::discover(dir.path(), "fixture.app", "App.app").unwrap();
+        assert_eq!(saved.disposition, crate::RepairDisposition::Uncertain);
+        assert_eq!(saved.location, Some(slot));
+    }
+
+    #[test]
+    fn insufficient_destination_space_refuses_the_expanded_copy() {
+        assert!(repair_records::budget(Some(64), 65).is_err());
+        assert!(repair_records::budget(None, 65).is_err());
+        assert!(repair_records::budget(Some(65), 65).is_ok());
+    }
+
+    #[test]
+    fn substituted_target_after_staged_check_is_never_exchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("new");
+        let target = dir.path().join("old");
+        let removed = dir.path().join("original");
+        bundle(&staged, true);
+        bundle(&target, true);
+        let original = RepairTarget::open(&target, "fixture.app").unwrap();
+        fs::rename(&target, &removed).unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("sentinel"), b"unrelated").unwrap();
+        let result = exchange_repair(
+            &staged,
+            &target,
+            &original,
+            |_| Ok(()),
+            |_, _| panic!("changed target must never be exchanged"),
+            |_| Ok(()),
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(target.join("sentinel")).unwrap(), b"unrelated");
+        assert!(original.check(&removed).is_ok());
+    }
+
+    #[test]
+    fn independently_updated_bundle_with_the_same_root_identity_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        let staged = dir.path().join("staged");
+        bundle(&target, true);
+        bundle(&staged, true);
+        let version = target.join("release");
+        fs::write(&version, "old").unwrap();
+        let original = RepairTarget::open(&target, "fixture.app").unwrap();
+        fs::write(&version, "newer").unwrap();
+        assert!(original.check(&target).is_ok());
+        let result = exchange_repair(
+            &staged,
+            &target,
+            &original,
+            |path| {
+                if fs::read(path.join("release"))? != b"old" {
+                    return Err(PlatformError::NotManagedByLauncher);
+                }
+                Ok(())
+            },
+            |_, _| panic!("updated bundle must not be exchanged"),
+            |_| Ok(()),
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(version).unwrap(), b"newer");
+    }
+
+    #[test]
+    fn missing_executable_leaves_original_and_data_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("new");
+        let target = dir.path().join("old");
+        bundle(&staged, false);
+        bundle(&target, true);
+        fs::write(dir.path().join("data"), b"user").unwrap();
+        let before = repair_identity(&target).unwrap();
+        let original = RepairTarget::open(&target, "fixture.app").unwrap();
+        assert!(exchange_repair(
+            &staged,
+            &target,
+            &original,
+            |_| Ok(()),
+            |_, _| panic!("unexpected exchange"),
+            |_| Ok(())
+        )
+        .is_err());
+        assert_eq!(repair_identity(&target).unwrap(), before);
+        assert_eq!(fs::read(dir.path().join("data")).unwrap(), b"user");
+    }
+
+    #[test]
+    fn interrupted_final_check_leaves_the_original_outside_disposable_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("staged");
+        let target = dir.path().join("target");
+        bundle(&staged, true);
+        bundle(&target, true);
+        let before = repair_identity(&target).unwrap();
+        let original = RepairTarget::open(&target, "fixture.app").unwrap();
+        let swap = |from: &Path, to: &Path| {
+            let temporary = dir.path().join("exchange");
+            fs::rename(to, &temporary)?;
+            fs::rename(from, to)?;
+            fs::rename(temporary, from)?;
+            Ok(())
+        };
+        let interrupted = std::panic::catch_unwind(|| {
+            let _ = exchange_repair(
+                &staged,
+                &target,
+                &original,
+                |_| Ok(()),
+                swap,
+                |_| panic!("synthetic interruption"),
+            );
+        });
+        assert!(interrupted.is_err());
+        let rescue = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".hedgerow-repair-")
+            })
+            .unwrap();
+        assert_eq!(
+            repair_identity(&rescue.path().join("bundle")).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn last_parked_check_cannot_discard_the_original_or_exchange_an_unrelated_target() {
+        for placed_verified in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let staged = dir.path().join("staged");
+            let target = dir.path().join("target");
+            let moved = dir.path().join("moved");
+            bundle(&staged, true);
+            bundle(&target, true);
+            let original = RepairTarget::open(&target, "fixture.app").unwrap();
+            let exchanges = Cell::new(0);
+            let result = exchange_repair(
+                &staged,
+                &target,
+                &original,
+                |path| {
+                    if path != target {
+                        fs::rename(&target, &moved)?;
+                        fs::create_dir(&target)?;
+                        fs::write(target.join("marker"), b"leave this target alone")?;
+                    }
+                    Ok(())
+                },
+                |from, to| {
+                    exchanges.set(exchanges.get() + 1);
+                    let temporary = dir.path().join("exchange");
+                    fs::rename(to, &temporary)?;
+                    fs::rename(from, to)?;
+                    fs::rename(temporary, from)?;
+                    Ok(())
+                },
+                |_| {
+                    if placed_verified {
+                        Ok(())
+                    } else {
+                        Err(PlatformError::Io(
+                            "fixture final verification failure".into(),
+                        ))
+                    }
+                },
+            );
+            assert!(result.is_err());
+            assert_eq!(exchanges.get(), 1);
+            assert_eq!(
+                fs::read(target.join("marker")).unwrap(),
+                b"leave this target alone"
+            );
+            let rescue = fs::read_dir(dir.path())
+                .unwrap()
+                .flatten()
+                .find(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".hedgerow-repair-")
+                })
+                .unwrap();
+            assert!(original.check(&rescue.path().join("bundle")).is_ok());
+            assert!(moved.join("Contents/MacOS/App").is_file());
+        }
+    }
+
+    #[test]
+    fn successful_exchange_retains_the_original_for_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("staged");
+        let target = dir.path().join("target");
+        bundle(&staged, true);
+        bundle(&target, true);
+        let original = RepairTarget::open(&target, "fixture.app").unwrap();
+        exchange_repair(
+            &staged,
+            &target,
+            &original,
+            |_| Ok(()),
+            |from, to| {
+                let temporary = dir.path().join("exchange");
+                fs::rename(to, &temporary)?;
+                fs::rename(from, to)?;
+                fs::rename(temporary, from)?;
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+        let rescue = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".hedgerow-repair-")
+            })
+            .unwrap();
+        assert!(original.check(&rescue.path().join("bundle")).is_ok());
+        assert!(target.join("Contents/MacOS/App").is_file());
+    }
+
+    #[test]
+    fn final_read_failure_restores_or_retains_the_original() {
+        for fail_rollback in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let staged = dir.path().join("new");
+            let target = dir.path().join("old");
+            bundle(&staged, true);
+            bundle(&target, true);
+            let before = repair_identity(&target).unwrap();
+            let original = RepairTarget::open(&target, "fixture.app").unwrap();
+            let exchange_count = Cell::new(0);
+            let swap = |from: &Path, to: &Path| {
+                if exchange_count.replace(exchange_count.get() + 1) == 1 && fail_rollback {
+                    return Err(PlatformError::Io("synthetic rollback failure".into()));
+                }
+                let temporary = dir.path().join("exchange");
+                fs::rename(to, &temporary)?;
+                fs::rename(from, to)?;
+                fs::rename(temporary, from)?;
+                Ok(())
+            };
+            assert!(exchange_repair(
+                &staged,
+                &target,
+                &original,
+                |_| Ok(()),
+                swap,
+                |_| Err(PlatformError::Io("synthetic final read failure".into()))
+            )
+            .is_err());
+            if fail_rollback {
+                let recovery = fs::read_dir(dir.path())
+                    .unwrap()
+                    .flatten()
+                    .find(|entry| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with(".hedgerow-repair-")
+                    })
+                    .unwrap();
+                assert_eq!(
+                    repair_identity(&recovery.path().join("bundle")).unwrap(),
+                    before
+                );
+            } else {
+                assert_eq!(repair_identity(&target).unwrap(), before);
+                let notice = repair_records::discover(dir.path(), "fixture.app", "old").unwrap();
+                assert_eq!(
+                    notice.disposition,
+                    crate::RepairDisposition::OriginalRestored
+                );
+            }
         }
     }
 }

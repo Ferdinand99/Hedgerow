@@ -171,7 +171,12 @@ impl RootView {
         self.search_changed(window, cx);
     }
 
-    pub(super) fn search_changed(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn search_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page == super::root::Page::QuickLaunch
+            && self.query.text() != self.quick_selection_text
+        {
+            self.reset_quick_selection(cx);
+        }
         window.notify_text_input_changed(&self.search_focus);
         cx.notify();
     }
@@ -188,6 +193,17 @@ impl RootView {
         }
         let key = event.keystroke.key.as_str();
         let m = event.keystroke.modifiers;
+        if self.page == super::root::Page::QuickLaunch
+            && !m.platform
+            && !m.control
+            && !m.alt
+            && !m.shift
+            && self.quick_key(key, cx)
+        {
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         let mac = cfg!(target_os = "macos");
         let shortcut = if mac { m.platform } else { m.control };
         let step = if mac && m.platform {

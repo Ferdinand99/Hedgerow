@@ -21,9 +21,10 @@ impl RootView {
     ) -> Vec<AnyElement> {
         let menu_card = self.menu_card(cx);
         let sheet_open = self.model.read(cx).sheet.is_some();
-        // The release notes are a third stop of the keyboard (they scroll).
+        // Long notes and batch selections have a separate keyboard stop for scrolling.
         let sheet_stops = match self.model.read(cx).sheet {
             Some(Sheet::SelfUpdateNotes { .. }) if self.self_install_enabled(cx) => 3,
+            Some(Sheet::ConfirmInstalls { .. }) => 3,
             _ => 2,
         };
         // Whatever is on top has the keyboard: a sheet before a menu.
@@ -66,6 +67,55 @@ impl RootView {
         let target = model.state.as_ref().and_then(|s| s.target);
         let mut card = card_model_for(source, target, self.locale, model.activity(&open.id));
         model.restrict_app_card(&mut card);
+        if source.install_location.is_some() {
+            use hedgerow_ui_model::{MenuAction, MenuItem};
+            let mut push = |action, key| {
+                card.menu.push(MenuItem {
+                    action,
+                    label: t(self.locale, key).into(),
+                    danger: false,
+                })
+            };
+            push(MenuAction::CheckUpdates, "updates.check_now");
+            if !model.open_or_uninstall_blocked(&open.id) {
+                if source.view.actions.open
+                    && card.primary.as_ref().is_some_and(|button| {
+                        button.action == hedgerow_ui_model::PrimaryAction::Open
+                    })
+                {
+                    push(MenuAction::Open, "action.open");
+                }
+                if source
+                    .install_location
+                    .as_ref()
+                    .is_some_and(|path| !path.as_os_str().is_empty())
+                    && (target != Some(hedgerow_core::Target::MacUniversal)
+                        || source.view.actions.uninstall)
+                    && !matches!(
+                        source.view.status,
+                        hedgerow_core::AppStatus::Installed {
+                            managed: hedgerow_core::Managed::ByStore,
+                            ..
+                        }
+                    )
+                {
+                    push(MenuAction::Reveal, "menu.reveal");
+                }
+                if self.repair_candidate(&open.id, cx).is_some() {
+                    push(
+                        MenuAction::Repair,
+                        if target == Some(hedgerow_core::Target::WindowsX64) {
+                            "repair.check_bundle"
+                        } else {
+                            "menu.repair"
+                        },
+                    );
+                }
+                if self.can_check_repair_recovery(&open.id, cx) {
+                    push(MenuAction::RepairRecovery, "repair.check_interrupted");
+                }
+            }
+        }
         if matches!(&self.page, super::root::Page::App(id) if id == &open.id) {
             card.menu
                 .retain(|item| item.action != hedgerow_ui_model::MenuAction::Details);
@@ -338,6 +388,119 @@ impl RootView {
                 (
                     tf(locale, "sheet.uninstall.title", &[("app", &name)]),
                     t(locale, "sheet.uninstall.text").to_string(),
+                    vec![
+                        track(cancel, &safe).into_any_element(),
+                        track(confirm, &other).into_any_element(),
+                    ],
+                )
+            }
+            Sheet::ConfirmRepair(app) => {
+                let name = self.model.read(cx).app_name(&app.id);
+                let version = app.version.to_string();
+                let cancel = button(
+                    "sheet-cancel",
+                    t(locale, "common.cancel"),
+                    ButtonKind::Plain,
+                    true,
+                    40.0,
+                    &th,
+                )
+                .on_click(cx.listener(|root, _, _, cx| root.close_sheet(cx)));
+                let confirm = button(
+                    "sheet-repair",
+                    t(locale, "menu.repair"),
+                    ButtonKind::Primary,
+                    true,
+                    40.0,
+                    &th,
+                )
+                .on_click(cx.listener(move |root, _, _, cx| root.on_repair_confirmed(&app, cx)));
+                (
+                    tf(
+                        locale,
+                        "repair.title",
+                        &[("app", &name), ("version", &version)],
+                    ),
+                    if self
+                        .model
+                        .read(cx)
+                        .state
+                        .as_ref()
+                        .and_then(|state| state.target)
+                        == Some(hedgerow_core::Target::MacUniversal)
+                    {
+                        format!(
+                            "{} {}",
+                            t(locale, "repair.explain"),
+                            t(locale, "repair.mac_space")
+                        )
+                    } else {
+                        t(locale, "repair.explain").into()
+                    },
+                    vec![
+                        track(cancel, &safe).into_any_element(),
+                        track(confirm, &other).into_any_element(),
+                    ],
+                )
+            }
+            Sheet::ConfirmInstalls { apps, size } => {
+                let model = self.model.read(cx);
+                let list = apps
+                    .iter()
+                    .map(|app| {
+                        div().child(format!(
+                            "{} {}",
+                            model.app_name(&app.update.id),
+                            app.update.version
+                        ))
+                    })
+                    .collect::<Vec<_>>();
+                let ring = th.brand;
+                body = Some(
+                    div()
+                        .id("sheet-batch-apps")
+                        .role(Role::Group)
+                        .aria_label(t(locale, "install_queue.review"))
+                        .when_some(handles.get(2), |panel, handle| panel.track_focus(handle))
+                        .on_key_down(cx.listener(|root, event, _, cx| root.on_notes_key(event, cx)))
+                        .track_scroll(&self.notes_scroll)
+                        .max_h(px(230.0))
+                        .overflow_y_scroll()
+                        .p(px(4.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(gpui::rgba(0x00000000))
+                        .focus_visible(move |style| style.border_color(ring))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .children(list)
+                        .into_any_element(),
+                );
+                let cancel = button(
+                    "sheet-cancel",
+                    t(locale, "common.cancel"),
+                    ButtonKind::Plain,
+                    true,
+                    40.0,
+                    &th,
+                )
+                .on_click(cx.listener(|root, _, _, cx| root.close_sheet(cx)));
+                let confirm = button(
+                    "sheet-install-apps",
+                    t(locale, "install_queue.confirm"),
+                    ButtonKind::Primary,
+                    true,
+                    40.0,
+                    &th,
+                )
+                .debug_selector(|| "sheet-install-apps".into())
+                .on_click(
+                    cx.listener(move |root, _, _, cx| root.apply_install_selection(&apps, cx)),
+                );
+                (
+                    t(locale, "install_queue.review").into(),
+                    tf(locale, "install_queue.confirm_text", &[("size", &size)]),
                     vec![
                         track(cancel, &safe).into_any_element(),
                         track(confirm, &other).into_any_element(),

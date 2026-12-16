@@ -721,6 +721,17 @@ impl WindowsPlatform {
         existing: Option<&Installation>,
         run: Runner<'_>,
     ) -> Result<Installation, PlatformError> {
+        self.install_checked(app, artifact, existing, run, false)
+    }
+
+    fn install_checked(
+        &self,
+        app: &AppEntry,
+        artifact: VerifiedArtifact,
+        existing: Option<&Installation>,
+        run: Runner<'_>,
+        new_only: bool,
+    ) -> Result<Installation, PlatformError> {
         let t = Self::target(app)?;
         if artifact.kind() != ArtifactKind::NsisSetup {
             return Err(PlatformError::NotSupported);
@@ -730,6 +741,18 @@ impl WindowsPlatform {
         // name that the signature gave it, and be the installer of this app (`<product>_...`).
         check_installer_path(artifact.path(), artifact.file_name(), &t.display_name)?;
         let present = self.managed_now(t, existing)?;
+        #[cfg(windows)]
+        if present
+            .as_ref()
+            .is_some_and(|found| crate::winrepair::native::pending(&found.installation.location))
+        {
+            return Err(PlatformError::Io(
+                "an interrupted repair must be settled first".into(),
+            ));
+        }
+        if new_only && present.is_some() {
+            return Err(PlatformError::NotManagedByLauncher);
+        }
         if let Some(found) = &present {
             let location = &found.installation.location;
             check_plain_dir(location)?;
@@ -977,6 +1000,35 @@ fn start_target(target: OpenTarget) -> Result<(), PlatformError> {
 }
 
 #[cfg(windows)]
+impl WindowsPlatform {
+    fn check_repair_target(
+        &self,
+        target: &WindowsTarget,
+        existing: &Installation,
+    ) -> Result<(), PlatformError> {
+        let entries = self.registry.uninstall_entries();
+        if entries
+            .iter()
+            .filter(|entry| entry.display_name == target.display_name)
+            .count()
+            != 1
+        {
+            return Err(PlatformError::NotManagedByLauncher);
+        }
+        let found = self
+            .managed_now(target, Some(existing))?
+            .ok_or(PlatformError::NotSupported)?;
+        if &found.installation != existing {
+            return Err(PlatformError::NotManagedByLauncher);
+        }
+        if !processes_under(&existing.location).is_empty() {
+            return Err(PlatformError::AppRunning);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
 impl crate::types::Platform for WindowsPlatform {
     fn detect(&self, app: &AppEntry) -> Result<Option<Installation>, PlatformError> {
         self.detect_impl(app)
@@ -996,10 +1048,87 @@ impl crate::types::Platform for WindowsPlatform {
     }
 
     fn uninstall(&self, app: &AppEntry, inst: &Installation) -> Result<(), PlatformError> {
+        if crate::winrepair::native::pending(&inst.location) {
+            return Err(PlatformError::Io(
+                "an interrupted repair must be settled first".into(),
+            ));
+        }
         self.uninstall_impl(app, inst, &run_and_wait)
     }
 
+    fn install_new(
+        &self,
+        app: &AppEntry,
+        artifact: VerifiedArtifact,
+    ) -> Result<Installation, PlatformError> {
+        self.install_checked(app, artifact, None, &run_and_wait, true)
+    }
+
+    fn prepare_repair(&self, app: &AppEntry, existing: &Installation) -> Result<(), PlatformError> {
+        let target = Self::target(app)?;
+        self.check_repair_target(target, existing)?;
+        crate::winrepair::native::prepare(app, existing)
+    }
+
+    fn repair_notice(
+        &self,
+        app: &AppEntry,
+        installed: Option<&Installation>,
+    ) -> Result<Option<crate::RepairNotice>, PlatformError> {
+        match installed {
+            Some(existing) => crate::winrepair::native::notice(app, existing),
+            None => Ok(None),
+        }
+    }
+
+    fn repair_windows(
+        &self,
+        app: &AppEntry,
+        artifact: VerifiedArtifact,
+        signature: &str,
+        existing: &Installation,
+    ) -> Result<Installation, PlatformError> {
+        let target = Self::target(app)?;
+        crate::winrepair::native::repair(app, artifact, signature, existing, || {
+            self.check_repair_target(target, existing)
+        })
+    }
+
+    fn recover_windows_repair(
+        &self,
+        app: &AppEntry,
+        existing: &Installation,
+    ) -> Result<(), PlatformError> {
+        let target = Self::target(app)?;
+        crate::winrepair::native::recover_installation(app, existing, || {
+            self.check_repair_target(target, existing)
+        })
+    }
+
+    fn reveal(&self, app: &AppEntry, inst: &Installation) -> Result<(), PlatformError> {
+        let detected = self
+            .detect_impl(app)?
+            .filter(|current| current == inst)
+            .ok_or(PlatformError::NotSupported)?;
+        if detected.kind == InstallKind::Msix {
+            return Err(PlatformError::NotSupported);
+        }
+        exe_path(&detected, Self::target(app)?)?;
+        let root = std::env::var_os("SystemRoot")
+            .filter(|root| Path::new(root).is_absolute())
+            .ok_or_else(|| PlatformError::Io("SystemRoot is not available".into()))?;
+        std::process::Command::new(Path::new(&root).join("explorer.exe"))
+            .arg(&detected.location)
+            .spawn()?;
+        Ok(())
+    }
+
     fn open(&self, app: &AppEntry, inst: &Installation) -> Result<(), PlatformError> {
+        if inst.kind == InstallKind::NsisUser && crate::winrepair::native::pending(&inst.location) {
+            return Err(PlatformError::Io(
+                "an interrupted repair must be settled first".into(),
+            ));
+        }
         self.open_impl(app, inst, start_target)
     }
 }

@@ -773,3 +773,27 @@ fn two_extended_headers_in_a_row_are_refused() {
     assert!(r.result.is_err(), "{:?}", r.result);
     assert!(!r.staging.join(APP).exists());
 }
+
+#[test]
+fn estimates_expanded_space_without_using_the_compressed_length() {
+    let contents = vec![0u8; 1024 * 1024];
+    let archive = tar_gz(&[
+        E::Dir("Fake.app/"),
+        E::File("Fake.app/file", contents.clone(), 0o644),
+    ]);
+    assert!(archive.len() < contents.len());
+    assert!(
+        hedgerow_core::app_bundle_space(archive.as_slice(), ExtractLimits::default()).unwrap()
+            > contents.len() as u64
+    );
+    assert_eq!(
+        hedgerow_core::app_bundle_space(
+            archive.as_slice(),
+            ExtractLimits {
+                max_total_bytes: 1024,
+                max_entries: 2
+            }
+        ),
+        Err(ArchiveError::TooLarge)
+    );
+}

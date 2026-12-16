@@ -63,6 +63,9 @@ impl From<OpErrorKind> for FailureReason {
             | Kind::VersionRejected
             | Kind::HostNotAllowed => Self::Verification,
             Kind::NotAvailable
+            | Kind::RepairUnavailable
+            | Kind::RepairCopyPresent
+            | Kind::NoInterruptedRepair
             | Kind::ManagedElsewhere
             | Kind::LauncherTooOld
             | Kind::LicenseRequired

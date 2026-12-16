@@ -39,6 +39,8 @@ pub use catalog_store::CatalogStore;
 pub use deps::UrlMap;
 pub use deps::{default_data_dir, AppDeps};
 pub use errors::{OpError, OpErrorKind};
+pub use hedgerow_platform::winrepair::repository as windows_repair_repository;
+pub use hedgerow_platform::{RepairDisposition, RepairNotice};
 pub use images::{is_acceptable_png, png_size, ImageCache, MAX_IMAGE_BYTES, MAX_IMAGE_SIDE};
 pub use instance::{acquire_instance_lock, acquire_instance_lock_waiting, InstanceLock};
 pub use ops::is_homepage_url;
@@ -66,7 +68,7 @@ pub use fsutil::{read_limited, write_atomic};
 
 pub use hedgerow_catalog::AppId;
 mod update_queue;
-pub use update_queue::{AppUpdate, QueueItem, QueueItemStatus, UpdateQueue};
+pub use update_queue::{AppUpdate, InstallApproval, QueueItem, QueueItemStatus, UpdateQueue};
 use url::Url;
 
 /// The user's automatic catalog check cadence. A manual check is always available.
@@ -103,12 +105,25 @@ pub enum Command {
     Update(AppUpdate),
     /// Process this exact sequence of versions with one app install at a time.
     StartUpdates(Vec<AppUpdate>),
+    /// Process only fresh installations at the approved catalog versions.
+    StartInstalls(Vec<InstallApproval>),
     /// Allow the current operation to settle, then leave the remaining items waiting for a retry.
     StopUpdates,
     /// Try the remaining eligible items again, keeping their previously approved versions.
     RetryUpdates,
+    Repair(AppUpdate),
+    RecoverWindowsRepair(AppId),
+    /// Discover recovery status when entering app details. May wait for an app writer.
+    ObserveRepairNotice(AppId),
+    CheckRepairNotice(AppId),
+    RevealRepairNotice(AppId),
+    Reveal(AppId),
     Uninstall(AppId),
     Open(AppId),
+    QuickOpen {
+        id: AppId,
+        request: u64,
+    },
     /// Open the page of the app on `hedgerow.tools` in the browser.
     OpenHomepage(AppId),
     /// Open an address from the news of the catalog in the browser. Only a link that the current
@@ -199,6 +214,18 @@ pub enum Event {
         state: SelfUpdateState,
     },
     AppOfferChanged(AppId),
+    RepairRecoveryAbsent(AppId),
+    RepairNoticeCleared(AppId),
+    RepairNotice {
+        id: AppId,
+        result: Result<Option<RepairNotice>, OpError>,
+    },
+    AppOpened(AppId),
+    QuickOpenFinished {
+        request: u64,
+        id: AppId,
+        result: Result<(), OpError>,
+    },
     UpdateQueue(UpdateQueue),
     UpdateQueueRejected(OpErrorKind),
 }

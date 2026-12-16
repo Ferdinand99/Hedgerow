@@ -80,6 +80,8 @@ pub enum NetError {
     Tls(String),
     /// The disk is full.
     DiskFull,
+    /// The shared download directory could not be written.
+    DownloadStorage(String),
     /// Anything else: the connection broke, the body ended early, a file could not be written.
     Io(String),
 }
@@ -98,7 +100,7 @@ impl fmt::Display for NetError {
             NetError::Timeout => write!(f, "the server did not answer in time"),
             NetError::Tls(why) => write!(f, "the secure connection failed: {why}"),
             NetError::DiskFull => write!(f, "the disk is full"),
-            NetError::Io(why) => write!(f, "{why}"),
+            NetError::Io(why) | NetError::DownloadStorage(why) => write!(f, "{why}"),
         }
     }
 }
@@ -525,12 +527,12 @@ impl Drop for PartialFile {
 }
 
 /// What an error of the file system is, in the terms of the network code: a full disk is told
-/// apart, everything else is [`NetError::Io`].
+/// apart, and any other destination failure is classified as shared download storage.
 pub fn net_error_from_io(e: &io::Error) -> NetError {
     if e.kind() == io::ErrorKind::StorageFull {
         NetError::DiskFull
     } else {
-        NetError::Io(e.to_string())
+        NetError::DownloadStorage(e.to_string())
     }
 }
 

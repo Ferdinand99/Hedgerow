@@ -52,10 +52,21 @@ pub enum Sheet {
         retry: Option<Command>,
     },
     /// Asks before an app is removed ("Your data is kept").
-    ConfirmUninstall { id: AppId, name: String },
+    ConfirmUninstall {
+        id: AppId,
+        name: String,
+    },
+    ConfirmRepair(hedgerow_backend::AppUpdate),
+    ConfirmInstalls {
+        apps: Vec<hedgerow_backend::InstallApproval>,
+        size: String,
+    },
     /// What is new in the version of Hedgerow that is on offer: the notes of the release, as plain
     /// text.
-    SelfUpdateNotes { version: String, notes: String },
+    SelfUpdateNotes {
+        version: String,
+        notes: String,
+    },
 }
 
 /// A picture that is ready to be drawn.
@@ -84,6 +95,8 @@ pub struct LauncherModel {
     /// Apps that are being removed.
     pub uninstalling: HashSet<AppId>,
     pub update_queue: UpdateQueue,
+    pub repair_notice_errors: HashSet<AppId>,
+    pub repair_notices: HashMap<AppId, hedgerow_backend::RepairNotice>,
     queue_requested: Option<HashSet<AppId>>,
     pub restart_requested: bool,
     pub toasts: Vec<Toast>,
@@ -97,6 +110,7 @@ pub struct LauncherModel {
     pub self_update: SelfUpdateTracker,
     /// The window is to close: the new program has been started.
     pub quit_requested: bool,
+    pub quick_open_finished: Option<(u64, bool)>,
     /// The user has asked for "Update and restart": the new version is started when it is in place
     /// and no app is being installed or removed (it waits for the last one to end).
     restart_when_ready: bool,
@@ -120,6 +134,17 @@ impl LauncherModel {
                 .state
                 .as_ref()
                 .is_some_and(|state| state.update_check.status == UpdateCheckStatus::Checking)
+    }
+
+    pub(crate) fn catalog_is_current(&self) -> bool {
+        self.state
+            .as_ref()
+            .and_then(|state| state.catalog.as_ref())
+            .is_some_and(|catalog| {
+                catalog.freshness == hedgerow_catalog::Freshness::Fresh
+                    && catalog.expires_at > (self.clock)()
+                    && catalog.last_error.is_none()
+            })
     }
 
     pub fn app_updates(&self) -> UpdatesModel<'_> {
@@ -147,6 +172,8 @@ impl LauncherModel {
             requested_updates: HashMap::new(),
             uninstalling: HashSet::new(),
             update_queue: UpdateQueue::default(),
+            repair_notice_errors: HashSet::new(),
+            repair_notices: HashMap::new(),
             queue_requested: None,
             restart_requested: false,
             toasts: Vec::new(),
@@ -155,6 +182,7 @@ impl LauncherModel {
             startup_error: None,
             self_update: SelfUpdateTracker::new(),
             quit_requested: false,
+            quick_open_finished: None,
             restart_when_ready: false,
             restart_due: false,
             self_generation: 0,
@@ -348,7 +376,9 @@ impl LauncherModel {
     /// Notes that a command is about to be sent, so that the window shows what it will cause.
     pub fn sent(&mut self, command: &Command, cx: &mut Context<Self>) {
         match command {
-            Command::Install(id) | Command::Update(hedgerow_backend::AppUpdate { id, .. }) => {
+            Command::Install(id)
+            | Command::Update(hedgerow_backend::AppUpdate { id, .. })
+            | Command::Repair(hedgerow_backend::AppUpdate { id, .. }) => {
                 if matches!(command, Command::Update(_)) {
                     let installed = self.installed_version(id);
                     self.requested_updates.insert(id.clone(), installed);
@@ -365,6 +395,10 @@ impl LauncherModel {
                     started: Instant::now(),
                 });
             }
+            Command::RecoverWindowsRepair(id) => {
+                self.last_command.insert(id.clone(), command.clone());
+                self.progress.insert(id.clone(), OpEvent::Verifying);
+            }
             Command::Uninstall(id) => {
                 self.last_command.insert(id.clone(), command.clone());
                 self.uninstalling.insert(id.clone());
@@ -373,6 +407,9 @@ impl LauncherModel {
             Command::StartUpdates(updates) => {
                 self.queue_requested =
                     Some(updates.iter().map(|update| update.id.clone()).collect());
+            }
+            Command::StartInstalls(apps) => {
+                self.queue_requested = Some(apps.iter().map(|app| app.update.id.clone()).collect());
             }
             Command::RetryUpdates => {
                 self.queue_requested = Some(
@@ -472,6 +509,45 @@ impl LauncherModel {
                 };
                 self.record_individual_result(&id, outcome, None, cx);
                 self.finish(&id);
+                self.restart_if_free();
+            }
+            Event::QuickOpenFinished {
+                request,
+                id,
+                result,
+            } => {
+                self.quick_open_finished = Some((request, result.is_ok()));
+                if let Err(error) = result {
+                    let name = self.app_name(&id);
+                    self.push_toast(message_for(&error, Some(&name), self.locale), cx);
+                }
+            }
+            Event::AppOpened(id) => crate::personal_home::opened(id, cx),
+            Event::RepairNoticeCleared(id) => {
+                self.repair_notices.remove(&id);
+                self.repair_notice_errors.remove(&id);
+            }
+            Event::RepairNotice { id, result } => {
+                self.repair_notices.remove(&id);
+                self.repair_notice_errors.remove(&id);
+                match result {
+                    Ok(Some(notice)) => {
+                        self.repair_notices.insert(id, notice);
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        self.repair_notice_errors.insert(id);
+                    }
+                }
+            }
+            Event::RepairRecoveryAbsent(id) => {
+                self.finish(&id);
+                let key = if self.repair_notices.contains_key(&id) {
+                    "repair.no_active_with_leftovers"
+                } else {
+                    "repair.no_interruption"
+                };
+                self.push_toast(t(self.locale, key).into(), cx);
                 self.restart_if_free();
             }
             Event::AppOfferChanged(id) => {
@@ -663,6 +739,9 @@ impl LauncherModel {
     }
 
     fn record_queue_results(&self, queue: &UpdateQueue, cx: &mut App) {
+        if queue.new_installs {
+            return;
+        }
         use crate::history::Outcome;
         use hedgerow_backend::QueueItemStatus as Status;
         for row in &queue.items {

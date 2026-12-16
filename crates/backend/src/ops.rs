@@ -58,7 +58,13 @@ pub(crate) enum InstallOutcome {
 fn queued_position(
     installed: Option<&Installation>,
     approved: &Version,
+    new_install: bool,
 ) -> Result<Option<InstallOutcome>, OpError> {
+    if new_install {
+        // The confirmation is for a fresh install. A copy that appeared independently
+        // needs a new decision, even when already at the requested version.
+        return Ok(installed.map(|_| InstallOutcome::OfferChanged));
+    }
     let inst = installed
         .ok_or_else(|| OpError::new(OpErrorKind::NotAvailable, "the app is no longer installed"))?;
     if inst.managed != Managed::ByLauncher {
@@ -177,6 +183,8 @@ impl Ctx {
         guard: Arc<OpGuard>,
         cancel: watch::Receiver<bool>,
         approved: Option<&Version>,
+        install_approval: Option<&crate::InstallApproval>,
+        repair: bool,
     ) -> Result<InstallOutcome, OpError> {
         // The folders were checked at the start; a failed check stays failed, and they are
         // looked at again now, since they are what everything below is written to.
@@ -187,19 +195,37 @@ impl Ctx {
             ));
         }
         ensure_private_dir(&self.data_dir)?;
+        let new_install = install_approval.is_some();
         let (app, freshness) = self.app_entry_for_install(id, approved.is_some())?;
+        if let Some(plan) = install_approval {
+            let shared = self.lock_shared();
+            if !plan.matches(&app, self.target, shared.manifests.get(id)) {
+                return Ok(InstallOutcome::OfferChanged);
+            }
+        }
         if freshness != Freshness::Fresh {
             return Err(outdated(freshness));
         }
         let target = self.target.ok_or_else(|| {
             OpError::new(OpErrorKind::NotAvailable, "this system is not supported")
         })?;
+        if repair && target == Target::WindowsX64 {
+            let approved = approved.ok_or_else(repair_unavailable)?;
+            return self.repair_windows(app, approved, guard, cancel).await;
+        }
         let existing = self.detect_one(&app).await?;
-        if let Some(approved) = approved {
-            if let Some(outcome) = queued_position(existing.as_ref(), approved)? {
+        if repair {
+            if !repair_matches(existing.as_ref(), approved) || approved != Some(&app.latest_version)
+            {
+                return Ok(InstallOutcome::OfferChanged);
+            }
+        } else if let Some(approved) = approved {
+            if let Some(outcome) = queued_position(existing.as_ref(), approved, new_install)? {
                 return Ok(outcome);
             }
-            if approved.cmp_precedence(&app.latest_version).is_lt() {
+            if (new_install && approved != &app.latest_version)
+                || approved.cmp_precedence(&app.latest_version).is_lt()
+            {
                 return Ok(InstallOutcome::OfferChanged);
             }
         }
@@ -250,6 +276,11 @@ impl Ctx {
             }
         }
 
+        if repair {
+            let installation = existing.as_ref().cloned().ok_or_else(repair_unavailable)?;
+            self.prepare_repair(&app, &installation, &guard).await?;
+        }
+
         // A catalog rejection during preflight must stop the queued app before it contacts
         // the release server.
         if approved.is_some() {
@@ -270,7 +301,11 @@ impl Ctx {
             return Ok(InstallOutcome::OfferChanged);
         }
         let installed_version = existing.as_ref().and_then(|i| i.version.as_ref());
-        let version = match check_offer(&manifest, &app.min_version, installed_version)? {
+        let version = match check_offer(
+            &manifest,
+            &app.min_version,
+            if repair { None } else { installed_version },
+        )? {
             Offer::UpToDate => {
                 let installed =
                     installed_version.expect("an up-to-date offer has an installed version");
@@ -295,12 +330,12 @@ impl Ctx {
             )
         })?;
         let downloads = self.downloads_dir();
-        ensure_private_dir(&downloads)?;
+        ensure_private_dir(&downloads).map_err(shared_download_error)?;
         let op_dir = downloads.join(format!("{id}-{version}"));
         let _ = std::fs::remove_dir_all(&op_dir);
         // Declared before anything is put in the folder, so it is removed last of all.
         let cleanup = CleanupDir(op_dir.clone());
-        ensure_private_dir(&op_dir)?;
+        ensure_private_dir(&op_dir).map_err(shared_download_error)?;
         let path = op_dir.join(&file_name);
 
         let download_bytes = if version == app.latest_version && measured_asset(target, asset_key) {
@@ -319,15 +354,43 @@ impl Ctx {
         } else {
             None
         };
+        if install_approval.is_some_and(|plan| {
+            plan.download_bytes.is_some() && plan.download_bytes != download_bytes
+        }) {
+            return Ok(InstallOutcome::OfferChanged);
+        }
+        if let Some(bytes) = download_bytes.filter(|_| new_install || repair) {
+            self.blocking(OPEN_TIMEOUT, move || {
+                let available = hedgerow_platform::available_bytes(&downloads)
+                    .map_err(|error| shared_download_error(error.into()))?;
+                if available.is_some_and(|available| bytes > available) {
+                    Err(OpError::new(
+                        OpErrorKind::DiskFull,
+                        "there is not enough space for the confirmed download",
+                    ))
+                } else {
+                    Ok(())
+                }
+            })
+            .await
+            .map_err(shared_download_error)??;
+        }
         {
             let mut busy = self.lock_busy();
             let shared = self.lock_shared();
             // The manifest request may have been pending while a catalog rejection stopped the
             // queue. Admit the transfer at this boundary, with no network I/O under either lock.
-            let (_, fresh) =
+            let (current, fresh) =
                 self.install_entry_locked(&mut busy, &shared, id, approved.is_some())?;
             if fresh != Freshness::Fresh {
                 return Err(outdated(fresh));
+            }
+            if install_approval
+                .is_some_and(|plan| !plan.matches(&current, self.target, shared.manifests.get(id)))
+                || ((new_install || repair)
+                    && (current.latest_version != version || !same_install_entry(&current, &app)))
+            {
+                return Ok(InstallOutcome::OfferChanged);
             }
             self.send(Event::InstallSelected {
                 id: id.clone(),
@@ -338,7 +401,17 @@ impl Ctx {
                 },
             });
         }
-        self.download(id, &asset.url, &path, cancel).await?;
+        // The UI may show an unknown estimate. A signed byte count is binding only when
+        // it refers to this exact selected release and asset.
+        self.download_limited(
+            id,
+            &asset.url,
+            &path,
+            cancel,
+            MAX_ARTIFACT_BYTES,
+            install_approval.and(download_bytes),
+        )
+        .await?;
 
         self.send(Event::Progress {
             id: id.clone(),
@@ -367,7 +440,12 @@ impl Ctx {
         // only approved for an existing, managed installation that still needs this version.
         let existing = if let Some(approved) = approved {
             let observed = self.detect_one(&app).await?;
-            if let Some(outcome) = queued_position(observed.as_ref(), approved)? {
+            if repair {
+                if observed != existing || !repair_matches(observed.as_ref(), Some(approved)) {
+                    return Ok(InstallOutcome::OfferChanged);
+                }
+            } else if let Some(outcome) = queued_position(observed.as_ref(), approved, new_install)?
+            {
                 return Ok(outcome);
             }
             observed
@@ -406,7 +484,11 @@ impl Ctx {
                     "the catalog changed while the file was downloaded; nothing was installed, try again",
                 ));
             }
-            if approved.is_some() && version.cmp_precedence(&current.latest_version).is_lt() {
+            if install_approval
+                .is_some_and(|plan| !plan.matches(&current, self.target, shared.manifests.get(id)))
+                || ((new_install || repair) && version != current.latest_version)
+                || (approved.is_some() && version.cmp_precedence(&current.latest_version).is_lt())
+            {
                 return Ok(InstallOutcome::OfferChanged);
             }
             shared.reserve_mutation(&app, self.target)?
@@ -427,9 +509,14 @@ impl Ctx {
                 // The artifact is closed before the folder is removed.
                 let _guard = platform_guard;
                 let _cleanup = cleanup;
-                platform
-                    .install(&entry, verified, existing.as_ref())
-                    .map(|_| ())
+                if repair {
+                    let installed = existing.as_ref().ok_or(hedgerow_platform::PlatformError::NotSupported)?;
+                    platform.repair(&entry, verified, installed).map(|_| ())
+                } else if new_install {
+                    platform.install_new(&entry, verified).map(|_| ())
+                } else {
+                    platform.install(&entry, verified, existing.as_ref()).map(|_| ())
+                }
             },
             |installed| {
                 let actual = installed.and_then(|inst| inst.version);
@@ -448,14 +535,268 @@ impl Ctx {
         Ok(InstallOutcome::Installed(version))
     }
 
+    async fn prepare_repair(
+        &self,
+        app: &hedgerow_catalog::AppEntry,
+        existing: &Installation,
+        guard: &Arc<OpGuard>,
+    ) -> Result<(), OpError> {
+        let platform = self.platform.clone();
+        let entry = app.clone();
+        let installation = existing.clone();
+        let guard = Arc::clone(guard);
+        self.blocking(OPEN_TIMEOUT, move || {
+            let _guard = guard;
+            platform.prepare_repair(&entry, &installation)
+        })
+        .await??;
+        Ok(())
+    }
+
+    async fn repair_windows(
+        self: &Arc<Self>,
+        app: hedgerow_catalog::AppEntry,
+        approved: &Version,
+        guard: Arc<OpGuard>,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<InstallOutcome, OpError> {
+        let repo = hedgerow_platform::winrepair::repository(&app).ok_or_else(repair_unavailable)?;
+        if approved != &app.latest_version
+            || !approved.pre.is_empty()
+            || !approved.build.is_empty()
+            || app.license != hedgerow_catalog::License::Free
+            || app
+                .min_launcher_version
+                .cmp_precedence(&self.launcher_version)
+                .is_gt()
+            || approved.cmp_precedence(&app.min_version).is_lt()
+        {
+            return Err(repair_unavailable());
+        }
+        let existing = self
+            .detect_one(&app)
+            .await?
+            .filter(|installed| {
+                installed.kind == hedgerow_core::InstallKind::NsisUser
+                    && installed.managed == Managed::ByLauncher
+                    && installed.version.as_ref() == Some(approved)
+            })
+            .ok_or_else(repair_unavailable)?;
+        if self.is_running(&existing).await {
+            return Err(app_running());
+        }
+        self.prepare_repair(&app, &existing, &guard).await?;
+        // Preflight can block on local resources. Recheck the approved catalog entry
+        // before any repair request, and keep the checks before download and mutation.
+        let (current, fresh) = self.app_entry_for_install(&app.id, true)?;
+        if fresh != Freshness::Fresh {
+            return Err(outdated(fresh));
+        }
+        if current.latest_version != *approved || !same_install_entry(&current, &app) {
+            return Ok(InstallOutcome::OfferChanged);
+        }
+        use hedgerow_platform::winrepair::ASSET;
+        let release =
+            format!("https://github.com/Ferdinand99/{repo}/releases/download/v{approved}");
+        let file = Url::parse(&format!("{release}/{ASSET}")).map_err(|_| repair_unavailable())?;
+        let sig =
+            Url::parse(&format!("{release}/{ASSET}.sig")).map_err(|_| repair_unavailable())?;
+        let signature = self
+            .net_releases
+            .get_small(&self.map_url(&sig), 4096)
+            .await
+            .map_err(OpError::from_release_net)
+            .map_err(as_repair_error)?;
+        let signature = std::str::from_utf8(&signature)
+            .map_err(|_| {
+                OpError::new(
+                    OpErrorKind::SignatureInvalid,
+                    "invalid repair signature text",
+                )
+            })?
+            .trim()
+            .to_owned();
+        let kind = hedgerow_core::ArtifactKind::WindowsRepair;
+        check_artifact_metadata(&signature, approved, kind)?;
+        if signed_file_name_hint(&signature, kind).as_deref() != Some(ASSET) {
+            return Err(OpError::new(
+                OpErrorKind::SignatureInvalid,
+                "the repair signature names a different file",
+            ));
+        }
+        let downloads = self.downloads_dir();
+        ensure_private_dir(&downloads)?;
+        let directory = tempfile::Builder::new()
+            .prefix("repair-")
+            .tempdir_in(downloads)?;
+        let (current, fresh) = self.app_entry_for_install(&app.id, true)?;
+        if fresh != Freshness::Fresh {
+            return Err(outdated(fresh));
+        }
+        if current.latest_version != *approved || !same_install_entry(&current, &app) {
+            return Ok(InstallOutcome::OfferChanged);
+        }
+        let path = directory.path().join(ASSET);
+        self.send(Event::InstallSelected {
+            id: app.id.clone(),
+            release: InstallSelection {
+                installed: Some(approved.clone()),
+                version: approved.clone(),
+                download_bytes: None,
+            },
+        });
+        self.download_limited(
+            &app.id,
+            &self.map_url(&file),
+            &path,
+            cancel,
+            hedgerow_platform::winrepair::MAX_BYTES,
+            None,
+        )
+        .await
+        .map_err(as_repair_error)?;
+        self.send(Event::Progress {
+            id: app.id.clone(),
+            ev: OpEvent::Verifying,
+        });
+        let version = approved.clone();
+        let key = app.update_pubkey.clone();
+        let verification_signature = signature.clone();
+        let verified = self
+            .blocking(VERIFY_TIMEOUT, move || {
+                verify_artifact(&path, &verification_signature, &key, &version, kind)
+            })
+            .await??;
+
+        if verified.file_name() != ASSET {
+            return Err(OpError::new(
+                OpErrorKind::SignatureInvalid,
+                "the verified repair has another file name",
+            ));
+        }
+        if self.detect_one(&app).await?.as_ref() != Some(&existing) {
+            return Ok(InstallOutcome::OfferChanged);
+        }
+        if self.is_running(&existing).await {
+            return Err(app_running());
+        }
+        let revision = {
+            let mut busy = self.lock_busy();
+            let mut shared = self.lock_shared();
+            let (current, fresh) = self.install_entry_locked(&mut busy, &shared, &app.id, true)?;
+            if fresh != Freshness::Fresh {
+                return Err(outdated(fresh));
+            }
+            if current.latest_version != *approved || !same_install_entry(&current, &app) {
+                return Ok(InstallOutcome::OfferChanged);
+            }
+            shared.reserve_mutation(&app, self.target)?
+        };
+        self.send(Event::Progress {
+            id: app.id.clone(),
+            ev: OpEvent::Installing,
+        });
+        let expected = existing.clone();
+        let platform = self.platform.clone();
+        let entry = app.clone();
+        self.mutate_app(
+            &app,
+            revision,
+            INSTALL_TIMEOUT,
+            move || {
+                let _guard = guard;
+                let _directory = directory;
+                platform
+                    .repair_windows(&entry, verified, &signature, &existing)
+                    .map(|_| ())
+            },
+            |current| {
+                if current.as_ref() == Some(&expected) {
+                    Ok(())
+                } else {
+                    Err(OpError::new(
+                        OpErrorKind::VersionRejected,
+                        "the repaired installation changed",
+                    ))
+                }
+            },
+        )
+        .await?;
+        Ok(InstallOutcome::Installed(approved.clone()))
+    }
+
+    pub(crate) async fn recover_windows_repair(
+        self: &Arc<Self>,
+        id: &AppId,
+        guard: Arc<OpGuard>,
+    ) -> Result<(), OpError> {
+        if self.target != Some(Target::WindowsX64) {
+            return Err(repair_unavailable());
+        }
+        // The catalog store has already cryptographically authenticated this entry. A stale
+        // but authenticated entry may identify the original app and key for local recovery.
+        // The normal catalog, version and download gates still apply to any new repair.
+        let (app, _) = self.app_entry(id)?;
+        if hedgerow_platform::winrepair::repository(&app).is_none() {
+            return Err(repair_unavailable());
+        }
+        let existing = self
+            .detect_one(&app)
+            .await?
+            .filter(|inst| {
+                inst.kind == hedgerow_core::InstallKind::NsisUser
+                    && inst.managed == Managed::ByLauncher
+                    && inst.version.is_some()
+            })
+            .ok_or_else(repair_unavailable)?;
+        let revision = {
+            let mut busy = self.lock_busy();
+            let mut shared = self.lock_shared();
+            let (current, _) = self.install_entry_locked(&mut busy, &shared, id, false)?;
+            if !same_install_entry(&current, &app) {
+                return Err(repair_unavailable());
+            }
+            shared.reserve_mutation(&app, self.target)?
+        };
+        self.send(Event::Progress {
+            id: id.clone(),
+            ev: OpEvent::Installing,
+        });
+        let entry = app.clone();
+        let expected = existing.clone();
+        let platform = self.platform.clone();
+        self.mutate_app(
+            &app,
+            revision,
+            INSTALL_TIMEOUT,
+            move || {
+                let _guard = guard;
+                platform.recover_windows_repair(&entry, &existing)
+            },
+            |detected| {
+                if detected.as_ref() == Some(&expected) {
+                    Ok(())
+                } else {
+                    Err(OpError::new(
+                        OpErrorKind::VersionRejected,
+                        "the recovered installation changed",
+                    ))
+                }
+            },
+        )
+        .await
+    }
+
     /// Downloads `url` to `path`, with progress events, a time limit and the possibility to
     /// cancel. Nothing is left under `path` unless the whole file arrived.
-    async fn download(
+    async fn download_limited(
         self: &Arc<Self>,
         id: &AppId,
         url: &Url,
         path: &Path,
         cancel: watch::Receiver<bool>,
+        limit: u64,
+        expected_bytes: Option<u64>,
     ) -> Result<(), OpError> {
         let events = self.events.clone();
         let progress_id = id.clone();
@@ -472,12 +813,18 @@ impl Ctx {
                 ev: OpEvent::Downloading { received, total },
             });
         };
-        let download = self
-            .net_releases
-            .download_to(url, path, MAX_ARTIFACT_BYTES, &mut progress);
+        let download = self.net_releases.download_to(
+            url,
+            path,
+            expected_bytes.map_or(limit, |size| size.min(limit)),
+            &mut progress,
+        );
         let written = tokio::select! {
             result = tokio::time::timeout(DOWNLOAD_DEADLINE, download) => match result {
                 Ok(Ok(written)) => written,
+                Ok(Err(hedgerow_core::NetError::TooLarge)) if expected_bytes.is_some() => {
+                    return Err(wrong_download_length());
+                }
                 Ok(Err(e)) => return Err(OpError::from_release_net(e)),
                 Err(_) => {
                     return Err(OpError::new(
@@ -493,6 +840,9 @@ impl Ctx {
                 ));
             }
         };
+        if expected_bytes.is_some_and(|expected| expected != written) {
+            return Err(wrong_download_length());
+        }
         // The last piece may have been left out above: the window should see the end.
         self.send(Event::Progress {
             id: id.clone(),
@@ -569,6 +919,25 @@ impl Ctx {
         .map_err(OpError::from)
     }
 
+    pub(crate) async fn reveal(
+        self: &Arc<Self>,
+        id: &AppId,
+        guard: Arc<OpGuard>,
+    ) -> Result<(), OpError> {
+        let (app, _) = self.app_entry(id)?;
+        let installed = self
+            .detect_one(&app)
+            .await?
+            .ok_or_else(|| OpError::new(OpErrorKind::NotAvailable, "the app is not installed"))?;
+        let platform = self.platform.clone();
+        self.blocking(OPEN_TIMEOUT, move || {
+            let _guard = guard;
+            platform.reveal(&app, &installed)
+        })
+        .await?
+        .map_err(OpError::from)
+    }
+
     /// Opens an address that the catalog names (a news link or the page of an app) in the
     /// browser. Anything else is refused: the window can not make the launcher open an address of
     /// its own choosing.
@@ -618,9 +987,120 @@ fn same_install_entry(a: &hedgerow_catalog::AppEntry, b: &hedgerow_catalog::AppE
         && a.license == b.license
 }
 
+fn wrong_download_length() -> OpError {
+    OpError::new(
+        OpErrorKind::SignatureInvalid,
+        "download size differs from the approved signed measurement",
+    )
+}
+
+fn shared_download_error(error: OpError) -> OpError {
+    match error.kind {
+        OpErrorKind::PermissionDenied | OpErrorKind::Other => {
+            OpError::new(OpErrorKind::NotWritable, error.detail)
+        }
+        _ => error,
+    }
+}
+
+fn repair_unavailable() -> OpError {
+    OpError::new(
+        OpErrorKind::RepairUnavailable,
+        "no compatible signed repair bundle",
+    )
+}
+
+fn as_repair_error(error: OpError) -> OpError {
+    if error.kind == OpErrorKind::NotAvailable {
+        repair_unavailable()
+    } else {
+        error
+    }
+}
+
+fn repair_matches(installed: Option<&Installation>, version: Option<&Version>) -> bool {
+    installed.is_some_and(|installed| {
+        installed.managed == Managed::ByLauncher
+            && installed
+                .version
+                .as_ref()
+                .zip(version)
+                .is_some_and(|(installed, approved)| installed.cmp_precedence(approved).is_eq())
+    })
+}
+
 fn app_running() -> OpError {
     OpError::new(
         OpErrorKind::AppRunning,
         "the app is running: close it and try again",
     )
+}
+
+#[cfg(test)]
+mod install_position_tests {
+    use super::*;
+    use hedgerow_core::InstallKind;
+
+    #[test]
+    fn shared_volume_errors_stop_admission_without_claiming_an_identity_failure() {
+        let error = shared_download_error(
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied).into(),
+        );
+        assert_eq!(error.kind, OpErrorKind::NotWritable);
+        assert_eq!(wrong_download_length().kind, OpErrorKind::SignatureInvalid);
+        assert_eq!(
+            shared_download_error(OpError::new(OpErrorKind::DiskFull, "fixture")).kind,
+            OpErrorKind::DiskFull
+        );
+    }
+
+    #[test]
+    fn repair_requires_the_installed_release_and_launcher_management() {
+        let mut installed = Installation {
+            kind: InstallKind::MacApp,
+            managed: Managed::ByLauncher,
+            version: Some(Version::parse("1.2.3+installed").unwrap()),
+            location: PathBuf::from("App.app"),
+        };
+        assert!(repair_matches(
+            Some(&installed),
+            Some(&Version::new(1, 2, 3))
+        ));
+        assert!(!repair_matches(
+            Some(&installed),
+            Some(&Version::new(1, 2, 2))
+        ));
+        assert!(!repair_matches(
+            Some(&installed),
+            Some(&Version::new(1, 2, 4))
+        ));
+        installed.managed = Managed::ByApp;
+        assert!(!repair_matches(
+            Some(&installed),
+            Some(&Version::new(1, 2, 3))
+        ));
+        installed.managed = Managed::ByLauncher;
+        installed.version = None;
+        assert!(!repair_matches(
+            Some(&installed),
+            Some(&Version::new(1, 2, 3))
+        ));
+    }
+
+    #[test]
+    fn a_new_install_does_not_repurpose_an_existing_copy() {
+        let version = Version::new(1, 2, 3);
+        let existing = Installation {
+            kind: InstallKind::NsisUser,
+            managed: Managed::ByLauncher,
+            version: Some(version.clone()),
+            location: PathBuf::from("app"),
+        };
+        assert!(matches!(
+            queued_position(Some(&existing), &version, true),
+            Ok(Some(InstallOutcome::OfferChanged))
+        ));
+        assert!(matches!(queued_position(None, &version, true), Ok(None)));
+        assert!(queued_position(None, &version, false).is_err());
+    }
 }

@@ -255,3 +255,60 @@ version is out. Publish a newer version; a launcher never goes back to an older 
 | "Hedgerow can't replace itself in the folder it runs from (for example Program Files). Install it again for your own user." (nb: "Hedgerow kan ikke bytte ut seg selv i mappen den kjører fra (for eksempel Program Files). Installer den på nytt for din egen bruker.") | Windows: the folder of the program is not writable for the user, as with a per-machine install. | Install again with the installer (per user). |
 | "Hedgerow is up to date." (nb: "Hedgerow er oppdatert.") | Nothing newer is published. | None. |
 | (nothing) | An automatic check could not reach GitHub. | It tries again in six hours; *Check for updates* tells why. |
+
+### Windows repair
+
+Hedgerow discovers the exact release's `hedgerow-repair-windows-x64-v1.hrp` and `.sig` only for
+the known Newt and Partridge catalog entries. The normal Tauri installer offer and Hedgerow's
+self-update remain separate. The app update key authenticates the complete payload, including its
+file name and release version. Its header also binds the app ID and the fixed per-app inventory
+with file lengths and SHA-256 digests. Required license files must match, and replacement binaries
+must have x64 PE headers. An arbitrary installer or another version cannot supply repair files.
+
+Repair is limited to one detected per-user NSIS installation below local app data. Before moving
+any file Hedgerow checks the registered version and target, ordinary paths, existing file identities,
+running processes, available space and applicable DACLs. Partridge's helpers and PDFium also require
+the app's narrow AppContainer access. The stage and journal are on the install volume. No move
+overwrites an occupied name. The original files remain in the journal directory through the last
+content, permission and registration checks. **Check for and recover an interrupted repair** settles a retained journal using the locally saved payload
+and signature. It checks the registered original version and verifies the bundle with the app
+key in the cryptographically verified catalog. It works offline with that catalog, including
+after it advances to a newer release with the same trusted key and target definition. If trusted
+catalog evidence or the retained signed package is unavailable, recovery preserves the files. Foreign or ambiguous paths remain
+unmodified. This recovery covers process interruption. Storage failure, individually modified
+permissions and ambiguous filesystem state can require inspecting a retained recovery directory.
+
+For the unsigned producer-to-reader check, export a fixture from either app's
+`--check-installer` command and supply the expected app ID and release independently:
+
+```sh
+HEDGEROW_REPAIR_PACKAGE=/absolute/path/fixture.hrp \
+HEDGEROW_REPAIR_APP=patient-partridge HEDGEROW_REPAIR_VERSION=1.2.3 \
+cargo test --locked -p hedgerow-platform reads_external_unsigned_repair_package -- --ignored
+```
+
+The test uses the production package reader and performs no repair or signature operation.
+Repeat with `nimble-newt` and the appropriate release. The reader pins all 18 PDFium
+8125 notices for Partridge in exact case and order and never replaces those files.
+Shared signed-comment vectors cover the tab-delimited metadata, exact values, limits
+and rejection of duplicate fields in the draft verifier and launcher.
+
+### Retained macOS copies and Windows cleanup notices
+
+The macOS confirmation warns that the destination volume must fit an unpacked bundle and
+that a repair keeps one full copy. After signature verification and before any extraction,
+Hedgerow measures the expanded archive with bounded reads and checks the destination volume
+with an allocation allowance. Filesystem allocation can still change after this check.
+
+A reserved private directory beside the app prevents a second retained copy even after a
+restart. A small local record binds the app and both bundle identities. The app's details page
+shows whether the original was saved, the candidate was retained before exchange, the original
+was restored, or the outcome is uncertain. Finder opens only a checked recovery location.
+Hedgerow does not recursively delete recovery copies. Keep an uncertain copy for inspection.
+
+On Windows, exact stage and retirement slots carry a record binding their directory identity
+to the detected installation and app. A known residual slot is reported without scanning or
+deleting neighboring files. When live files, permissions and registration still verify after
+a cleanup failure, the operation reports confirmed placement and the details show that cleanup
+remains. Unconfirmed placement remains an error. A foreign entry or failed identity check
+prevents cleanup from erasing the evidence.

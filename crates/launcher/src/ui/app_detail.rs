@@ -5,6 +5,7 @@ use gpui::{
     div, prelude::*, px, AnyElement, Context, ElementId, FontWeight, IntoElement, Role,
     SharedString, Window,
 };
+use hedgerow_backend::Command;
 use hedgerow_catalog::AppId;
 use hedgerow_ui_model::{detail_model_for, t, tf, Activity};
 
@@ -20,6 +21,108 @@ const ASIDE_WIDTH: f32 = 300.0;
 const SHOT_HEIGHT: f32 = 250.0;
 
 impl RootView {
+    fn render_repair_notice(&self, id: &AppId, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use hedgerow_backend::RepairDisposition as Kind;
+        let model = self.model.read(cx);
+        let notice = model.repair_notices.get(id).cloned();
+        let mac = model.state.as_ref().and_then(|state| state.target)
+            == Some(hedgerow_core::Target::MacUniversal);
+        let key = match notice.as_ref().map(|notice| notice.disposition) {
+            None if model.repair_notice_errors.contains(id) => "repair.check_failed",
+            None => return None,
+            Some(Kind::OriginalRetained) => "repair.original_retained",
+            Some(Kind::CandidateRetained) => "repair.candidate_retained",
+            Some(Kind::OriginalRestored) => "repair.original_restored",
+            Some(Kind::Uncertain) => "repair.outcome_uncertain",
+            Some(Kind::PlacementConfirmedRecoveryRequired) => "repair.placed_cleanup",
+            Some(Kind::UnfinishedStaging) => "repair.staging_cleanup",
+            Some(Kind::RetiredResidue) => "repair.retired_cleanup",
+        };
+        let location = notice.as_ref().and_then(|notice| notice.location.as_ref());
+        let confirmed = notice.as_ref().is_some_and(|notice| {
+            matches!(
+                notice.disposition,
+                Kind::OriginalRetained | Kind::OriginalRestored | Kind::CandidateRetained
+            )
+        });
+        let check = id.clone();
+        let reveal = id.clone();
+        Some(
+            div()
+                .id("repair-notice")
+                .role(Role::Group)
+                .aria_label(t(self.locale, key))
+                .mx(px(PAD))
+                .mt(px(12.0))
+                .p(px(12.0))
+                .rounded(px(10.0))
+                .bg(self.theme.card)
+                .border_1()
+                .border_color(self.theme.line)
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(t(self.locale, key))
+                .when(mac && confirmed, |panel| {
+                    panel.child(
+                        div()
+                            .id("repair-move-folder")
+                            .debug_selector(|| "repair-move-folder".into())
+                            .child(t(self.locale, "repair.move_folder")),
+                    )
+                })
+                .when_some(location, |panel, path| {
+                    panel.child(
+                        div()
+                            .text_color(self.theme.text_secondary)
+                            .truncate()
+                            .child(path.display().to_string()),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .when(mac && location.is_some(), |row| {
+                            row.child(
+                                button(
+                                    "repair-reveal",
+                                    t(self.locale, "repair.finder"),
+                                    ButtonKind::Plain,
+                                    true,
+                                    36.0,
+                                    &self.theme,
+                                )
+                                .debug_selector(|| "repair-reveal".into())
+                                .on_click(cx.listener(
+                                    move |root, _, _, cx| {
+                                        root.send(Command::RevealRepairNotice(reveal.clone()), cx)
+                                    },
+                                )),
+                            )
+                        })
+                        .child(
+                            button(
+                                "repair-check",
+                                t(self.locale, "repair.check_copy"),
+                                ButtonKind::Plain,
+                                true,
+                                36.0,
+                                &self.theme,
+                            )
+                            .debug_selector(|| "repair-check".into())
+                            .on_click(cx.listener(
+                                move |root, _, _, cx| {
+                                    root.send(Command::CheckRepairNotice(check.clone()), cx)
+                                },
+                            )),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     pub(crate) fn render_app_page(
         &mut self,
         id: &AppId,
@@ -45,6 +148,18 @@ impl RootView {
                     .map(|s| s.news.as_slice())
                     .unwrap_or(&[]);
                 let mut detail = detail_model_for(card, target, locale, dark, activity, news);
+                if target == Some(hedgerow_core::Target::WindowsX64)
+                    && hedgerow_backend::windows_repair_repository(&card.entry).is_some()
+                    && matches!(
+                        &card.view.status,
+                        hedgerow_core::AppStatus::UpdateAvailable { .. }
+                    )
+                {
+                    detail.info_rows.push((
+                        t(locale, "menu.repair").into(),
+                        t(locale, "repair.older_offer").into(),
+                    ));
+                }
                 if model.progress.contains_key(id) || model.install_release(id).is_some() {
                     detail.show_active_install(model.install_release(id), news, locale);
                 }
@@ -476,6 +591,7 @@ impl RootView {
             .flex_col()
             .overflow_y_scroll()
             .child(header)
+            .children(self.render_repair_notice(id, cx))
             .when_some(crate::favorites::contains(id, cx), |page, favorite| {
                 let id = id.clone();
                 page.child(

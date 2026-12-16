@@ -5,6 +5,7 @@
 //! - `overview`: the Updates page with two offers, download sizes, and an externally managed app
 //! - `queue`: two offers to queue, with the second app needing a retry the first time
 //! - `queue-partial`: one app updated and one waiting for a retry, ready to photograph
+//! - `repair-confirmed`, `repair-uncertain`: macOS recovery details with two verification outcomes
 //! - `installing`: an update downloading at 62 %, with the bar at the bottom
 //! - `carousel`: eight news slides
 //! - `empty`: nothing installed and no news (the welcome banner)
@@ -29,7 +30,7 @@ use std::time::{Duration, Instant};
 use hedgerow_backend::{
     AppCard, AppUpdate, BackendHandle, CatalogInfo, CatalogSource, Command, Event,
     InstallSelection, LauncherState, OpError, OpErrorKind, OpEvent, QueueItem, QueueItemStatus,
-    SelfUpdateState, UpdateQueue, HEDGEROW_ILLUSTRATION_URL,
+    RepairDisposition, RepairNotice, SelfUpdateState, UpdateQueue, HEDGEROW_ILLUSTRATION_URL,
 };
 use hedgerow_catalog::{AppEntry, AppId, Freshness, NewsItem};
 use hedgerow_core::{app_view, AppStatus, InstallKind, Installation, Managed, Offer, Target};
@@ -66,9 +67,10 @@ pub fn requested() -> Option<DemoRequest> {
     let page = std::env::var("HEDGEROW_DEMO_PAGE")
         .ok()
         .filter(|s| !s.is_empty())
-        .or_else(|| {
-            matches!(scenario.as_str(), "overview" | "queue" | "queue-partial")
-                .then(|| "updates".to_string())
+        .or_else(|| match scenario.as_str() {
+            "overview" | "queue" | "queue-partial" => Some("updates".into()),
+            "repair-confirmed" | "repair-uncertain" => Some("app:nimble-newt".into()),
+            _ => None,
         });
     Some(DemoRequest {
         scenario,
@@ -338,6 +340,34 @@ fn target() -> Option<Target> {
     hedgerow_core::current_target().or(Some(Target::WindowsX64))
 }
 
+fn demo_installation(demo: &Demo, entry: &AppEntry, scenario: &str) -> Option<Installation> {
+    if scenario == "empty" {
+        return None;
+    }
+    let (installed_version, managed) = demo.installed?;
+    let (kind, location) = if demo_repair_disposition(scenario).is_some() {
+        let mac = entry.platforms.darwin_universal.as_ref()?;
+        // This is a macOS display path even on a Windows screenshot runner.
+        (
+            InstallKind::MacApp,
+            PathBuf::from(format!("/Applications/{}", mac.app_name)),
+        )
+    } else {
+        let kind = if managed == Managed::ByApp {
+            InstallKind::Msi
+        } else {
+            InstallKind::NsisUser
+        };
+        (kind, PathBuf::from("C:/Apps"))
+    };
+    Some(Installation {
+        kind,
+        managed,
+        version: Some(version(installed_version)),
+        location,
+    })
+}
+
 fn app_cards(target: Option<Target>, fresh: Freshness, scenario: &str) -> Vec<AppCard> {
     let launcher = version("1.0.0");
     APPS.iter()
@@ -366,20 +396,7 @@ fn app_cards(target: Option<Target>, fresh: Freshness, scenario: &str) -> Vec<Ap
                 }
                 entry = serde_json::from_value(shown).expect("an entry");
             }
-            let installed = match (scenario, demo.installed) {
-                ("empty", _) => None,
-                (_, installed) => installed,
-            };
-            let inst = installed.map(|(v, managed)| Installation {
-                kind: if managed == Managed::ByApp {
-                    InstallKind::Msi
-                } else {
-                    InstallKind::NsisUser
-                },
-                managed,
-                version: Some(version(v)),
-                location: PathBuf::from("C:/Apps"),
-            });
+            let inst = demo_installation(demo, &entry, scenario);
             if matches!(scenario, "overview" | "queue") {
                 let sizes = match demo.id {
                     "nimble-newt" => {
@@ -558,8 +575,27 @@ pub(crate) fn clock() -> Timestamp {
     "2026-12-14T14:05:00Z".parse().expect("a demo time")
 }
 
+fn demo_repair_disposition(scenario: &str) -> Option<RepairDisposition> {
+    match scenario {
+        "repair-confirmed" => Some(RepairDisposition::OriginalRetained),
+        "repair-uncertain" => Some(RepairDisposition::Uncertain),
+        _ => None,
+    }
+}
+
+fn demo_repair_notice(scenario: &str) -> Option<RepairNotice> {
+    Some(RepairNotice {
+        disposition: demo_repair_disposition(scenario)?,
+        location: Some("/Applications/.hedgerow-repair-demo".into()),
+    })
+}
+
 fn state(scenario: &str, checked_at: Timestamp) -> LauncherState {
-    let target = target();
+    let target = if demo_repair_disposition(scenario).is_some() {
+        Some(Target::MacUniversal)
+    } else {
+        target()
+    };
     let (freshness, source, last_error) = match scenario {
         "expired" => (
             Freshness::Expired,
@@ -668,6 +704,16 @@ pub fn start(scenario: &str) -> BackendHandle {
             send_pictures(&dir, &event_tx, APPS);
             let pp = hedgerow_catalog::AppId::new("patient-partridge").expect("an id");
             let nn = hedgerow_catalog::AppId::new("nimble-newt").expect("an id");
+            let recovery = demo_repair_notice(&scenario);
+            let send_recovery = || {
+                let _ = event_tx.try_send(Event::RepairNotice {
+                    id: nn.clone(),
+                    result: Ok(recovery.clone()),
+                });
+            };
+            if recovery.is_some() {
+                send_recovery();
+            }
             let mut launcher_state = SelfUpdateState::Idle;
             let self_events = |launcher_state: &mut SelfUpdateState, state: SelfUpdateState| {
                 *launcher_state = state.clone();
@@ -683,7 +729,7 @@ pub fn start(scenario: &str) -> BackendHandle {
                 }
                 "running" => {
                     let _ = event_tx.try_send(Event::Failed {
-                        id: Some(nn),
+                        id: Some(nn.clone()),
                         err: OpError::new(OpErrorKind::AppRunning, "demo"),
                     });
                 }
@@ -732,6 +778,59 @@ pub fn start(scenario: &str) -> BackendHandle {
                     continue;
                 }
                 match &command {
+                    Command::QuickOpen { id, request } => {
+                        let result = if current
+                            .apps
+                            .iter()
+                            .any(|app| app.entry.id == *id && app.view.actions.open)
+                        {
+                            let _ = event_tx.try_send(Event::AppOpened(id.clone()));
+                            Ok(())
+                        } else {
+                            Err(OpError::new(
+                                OpErrorKind::NotAvailable,
+                                "the demo app is not installed",
+                            ))
+                        };
+                        let _ = event_tx.try_send(Event::QuickOpenFinished {
+                            id: id.clone(),
+                            request: *request,
+                            result,
+                        });
+                        continue;
+                    }
+                    Command::Open(id) => {
+                        if current
+                            .apps
+                            .iter()
+                            .any(|app| app.entry.id == *id && app.view.actions.open)
+                        {
+                            let _ = event_tx.try_send(Event::AppOpened(id.clone()));
+                        }
+                        continue;
+                    }
+                    Command::ObserveRepairNotice(id)
+                    | Command::CheckRepairNotice(id)
+                    | Command::RevealRepairNotice(id)
+                        if id == &nn && recovery.is_some() =>
+                    {
+                        send_recovery();
+                        continue;
+                    }
+                    Command::RecoverWindowsRepair(id) => {
+                        let _ = event_tx.try_send(Event::RepairRecoveryAbsent(id.clone()));
+                        continue;
+                    }
+                    Command::Repair(update) => {
+                        let _ = event_tx.try_send(Event::Failed {
+                            id: Some(update.id.clone()),
+                            err: OpError::new(
+                                OpErrorKind::RepairUnavailable,
+                                "the demo has no signed repair payload",
+                            ),
+                        });
+                        continue;
+                    }
                     Command::Refresh => {
                         current.update_check.generation += 1;
                         let mut checking = current.clone();
@@ -856,14 +955,24 @@ impl DemoQueue {
     fn command(&mut self, command: &Command, tx: &async_channel::Sender<Event>) -> bool {
         use QueueItemStatus as Status;
         match command {
-            Command::StartUpdates(_) | Command::RetryUpdates if self.state.active => {
+            Command::StartUpdates(_) | Command::StartInstalls(_) | Command::RetryUpdates
+                if self.state.active =>
+            {
                 let _ = tx.try_send(Event::UpdateQueueRejected(OpErrorKind::Busy));
                 return true;
             }
-            Command::StartUpdates(updates) => {
+            Command::StartUpdates(_) | Command::StartInstalls(_) => {
+                let updates = match command {
+                    Command::StartUpdates(updates) => updates.clone(),
+                    Command::StartInstalls(apps) => apps
+                        .iter()
+                        .map(|approval| approval.update.clone())
+                        .collect(),
+                    _ => unreachable!(),
+                };
+                self.state.new_installs = matches!(command, Command::StartInstalls(_));
                 self.state.items = updates
-                    .iter()
-                    .cloned()
+                    .into_iter()
                     .map(|update: AppUpdate| QueueItem {
                         update,
                         status: Status::Waiting,
@@ -889,7 +998,16 @@ impl DemoQueue {
                 }
                 return true;
             }
+            Command::QuickOpen { id, request } if self.state.active => {
+                let _ = tx.try_send(Event::QuickOpenFinished {
+                    id: id.clone(),
+                    request: *request,
+                    result: Err(OpError::new(OpErrorKind::Busy, "the demo queue is running")),
+                });
+                return true;
+            }
             Command::Install(id)
+            | Command::Repair(AppUpdate { id, .. })
             | Command::Update(AppUpdate { id, .. })
             | Command::Uninstall(id)
             | Command::Open(id)
@@ -927,11 +1045,32 @@ impl DemoQueue {
                 .iter_mut()
                 .find(|row| row.status == Status::Running)
             {
-                if row.update.id.as_str() == "patient-partridge" && !self.partridge_failed {
+                if !self.state.new_installs
+                    && row.update.id.as_str() == "patient-partridge"
+                    && !self.partridge_failed
+                {
                     self.partridge_failed = true;
                     row.status = Status::Failed(OpErrorKind::AppRunning);
                 } else {
-                    complete_overview_update(state, &row.update.id);
+                    if self.state.new_installs {
+                        if let Some(card) = state
+                            .apps
+                            .iter_mut()
+                            .find(|card| card.entry.id == row.update.id)
+                        {
+                            card.view.status = AppStatus::Installed {
+                                version: Some(row.update.version.clone()),
+                                managed: Managed::ByLauncher,
+                            };
+                            card.install_location =
+                                Some(std::path::PathBuf::from(format!("demo/{}", card.entry.id)));
+                            card.view.actions.install = false;
+                            card.view.actions.open = true;
+                            card.view.actions.uninstall = true;
+                        }
+                    } else {
+                        complete_overview_update(state, &row.update.id);
+                    }
                     let _ = tx.try_send(Event::State(state.clone()));
                     row.status = Status::Updated;
                 }
@@ -1024,6 +1163,50 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 Err(err) => panic!("the demo stopped: {err}"),
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_demo_returns_both_outcomes_without_accessing_a_real_folder() {
+        for (scenario, disposition) in [
+            ("repair-confirmed", RepairDisposition::OriginalRetained),
+            ("repair-uncertain", RepairDisposition::Uncertain),
+        ] {
+            let handle = start(scenario);
+            let state = next_state(&handle.events);
+            assert_eq!(state.target, Some(Target::MacUniversal));
+            let app = AppId::new("nimble-newt").unwrap();
+            let card = state.apps.iter().find(|card| card.entry.id == app).unwrap();
+            let demo = APPS.iter().find(|demo| demo.id == app.as_str()).unwrap();
+            let installed = demo_installation(demo, &card.entry, scenario).unwrap();
+            assert_eq!(installed.kind, InstallKind::MacApp);
+            assert_eq!(
+                card.install_location.as_deref().and_then(Path::to_str),
+                Some("/Applications/Nimble Newt.app")
+            );
+            let windows = demo_installation(demo, &card.entry, "catalog").unwrap();
+            assert_eq!(windows.kind, InstallKind::NsisUser);
+            assert_eq!(windows.location.as_path(), Path::new("C:/Apps"));
+            let assert_notice = || loop {
+                if let Event::RepairNotice { id, result } = next_event(&handle.events) {
+                    assert_eq!(id, app);
+                    let notice = result.unwrap().unwrap();
+                    assert_eq!(notice.disposition, disposition);
+                    assert_eq!(
+                        notice.location,
+                        Some("/Applications/.hedgerow-repair-demo".into())
+                    );
+                    break;
+                }
+            };
+            assert_notice();
+            for command in [
+                Command::ObserveRepairNotice(app.clone()),
+                Command::RevealRepairNotice(app.clone()),
+            ] {
+                handle.commands.try_send(command).unwrap();
+                assert_notice();
             }
         }
     }

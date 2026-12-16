@@ -146,7 +146,7 @@ jobs:
           key: platform-macos
       - run: cargo clippy --locked -p hedgerow-platform -p hedgerow-core --all-targets -- -D warnings
       - run: cargo test --locked -p hedgerow-platform
-      - name: Real install of Nimble Newt (ignored test)
+      - name: Real install and repair of Nimble Newt (ignored test)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -159,8 +159,8 @@ jobs:
           id="$(jq -r '.platforms["darwin-universal"].url' "$dir/latest.json" | sed 's|.*/||')"
           [[ "$id" =~ ^[0-9]+$ ]]
           gh api -H "Accept: application/octet-stream" "repos/Ferdinand99/Nimble-Newt/releases/assets/$id" > "$dir/artifact"
-          HEDGEROW_REAL_NN_ARTIFACT="$dir/artifact" \
-            cargo test --locked -p hedgerow-platform --test macos_real -- --ignored --nocapture
+          HEDGEROW_REAL_NN_ARTIFACT="$dir/artifact" HEDGEROW_REAL_NN_MANIFEST="$dir/latest.json" \
+            cargo test --locked -p hedgerow-platform --test macos_real -- --ignored --skip macos_repair_restart_probe --nocapture
 
 
   # The Windows install: the logic is tested on Linux in the first job, and here it runs on

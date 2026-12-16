@@ -29,6 +29,51 @@ Move Hedgerow to the Applications folder before you start it for the first time,
 
 How the signing works, and what is checked, is in [docs/signing.md](docs/signing.md); how the launcher updates itself is in [docs/updates.md](docs/updates.md).
 
+## Finding and installing apps
+
+Home brings together recently opened apps, ordered favorites, unread news for installed apps, and
+suggestions available for your device. Successful app launches, including launches from the system
+status menu, update the local recent list. Viewing an app's details marks its news read. Use the
+earlier and later buttons on Home to reorder favorites.
+
+Enable **Quick launcher** in Settings to use **Ctrl+Alt+K** on Windows or **Command+Option+K** on
+macOS while Hedgerow is running. The shortcut is off by default. It opens a compact search view
+even when background mode has hidden the window. Use the arrow keys to select an installed app,
+Enter to open it, or Escape to go back. The view links to Details and Updates. If the system rejects
+the shortcut, turn it off or retry after the other registration is removed.
+
+Under **All apps**, select apps to install together and review the versions before confirming.
+Total download size is shown only when every selection has a matching measured size. Hedgerow
+installs these versions in order and stops the sequence after a trust, storage, or disk-space failure.
+**Stop after this app** keeps the current installation running. Retry uses the remaining approved
+versions. A changed offer needs a new confirmation.
+
+The app menu opens the app, checks for updates, shows its installation in Finder or File Explorer,
+or removes a launcher-managed copy with confirmation. Repair uses the same signed release and
+requires the app and its helpers to be closed. macOS checks the replacement bundle before and after
+the exchange. Windows repair supports per-user Nimble Newt and Patient Partridge releases that
+provide a separate signed repair payload. It replaces the listed app files without running setup
+or uninstall, and preserves the existing file permissions. Older releases without the package
+remain unavailable for repair. App data stays in place.
+
+If Windows repair is interrupted, choose **Check for and recover an interrupted repair** from the app menu.
+Hedgerow verifies the saved signed payload and journal for the original release before settling
+the operation. Recovery can work offline and after the catalog offers a newer app version, when
+the locally verified catalog can still authenticate the original app key and installation. It retains recovery
+files if the original or the replacement cannot be identified. On macOS the repair confirmation explains the extra storage. Hedgerow checks space for the
+unpacked archive on the app volume and retains one full copy per app. Open the app details to see
+whether the saved copy is the original or the staged candidate, whether the original was restored,
+or whether the result is uncertain. The Finder button selects the checked recovery folder, including
+after reopening Hedgerow. To make another repair possible after reviewing a confirmed result, move
+the entire recovery folder to a safe location, including the bundle and repair records. Moving the
+bundle alone leaves the repair blocked. Leave uncertain recovery files in place.
+
+Windows app details show when the repaired files were verified but an active transaction still
+blocks using the app. Run interrupted repair recovery to settle it. A retired folder records an
+earlier repair and does not verify the current installation. A blocked staging folder is reported
+before downloading another repair. If Windows interrupted preparation, keep unidentified files in
+place. Hedgerow leaves unrelated lookalike folders untouched.
+
 ## Updating apps
 
 Open **Updates**, choose **Check now**, and review the offered versions. Choose **Update** for one app or **Update all** to install the listed updates one at a time. Hedgerow checks each app again before installing its approved version. If the version offered has changed, review the new offer before updating.

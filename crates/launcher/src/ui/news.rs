@@ -9,7 +9,7 @@ use hedgerow_backend::Command;
 use hedgerow_ui_model::{news_slides, t, tf, welcome_slide, NewsAction, NewsSlide};
 
 use super::components::icon;
-use super::root::{Page, RootView};
+use super::root::RootView;
 use crate::theme::{paper, with_alpha};
 
 /// The height of the banner.
@@ -67,6 +67,7 @@ impl RootView {
         let cta = slide.cta.clone().map(|(label, action)| {
             div()
                 .id("news-cta")
+                .debug_selector(|| "news-cta".into())
                 .role(Role::Link)
                 .aria_label(label.clone())
                 .focusable()
@@ -85,7 +86,7 @@ impl RootView {
                 .child(label)
                 .child(icon("icons/arrow-right.svg", 15.0, p.accent))
                 .on_click(cx.listener(move |this, _, _, cx| match &action {
-                    NewsAction::OpenApp(id) => this.go(Page::App(id.clone()), cx),
+                    NewsAction::OpenApp(id) => this.on_open_detail(id, cx),
                     NewsAction::OpenLink(url) => this.send(Command::OpenLink(url.clone()), cx),
                 }))
         });

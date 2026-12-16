@@ -28,6 +28,9 @@ pub fn message_key(kind: OpErrorKind) -> &'static str {
         OpErrorKind::Busy => "error.busy",
         OpErrorKind::NotWritable => "error.not_writable",
         OpErrorKind::Other => "error.other",
+        OpErrorKind::RepairUnavailable => "repair.bundle_missing",
+        OpErrorKind::NoInterruptedRepair => "repair.no_interruption",
+        OpErrorKind::RepairCopyPresent => "repair.previous_copy",
     }
 }
 
@@ -54,6 +57,9 @@ pub fn global_message_key(kind: OpErrorKind) -> &'static str {
         OpErrorKind::NameTaken => "error.global.name_taken",
         OpErrorKind::Busy => "error.global.busy",
         OpErrorKind::Other => "error.global.other",
+        OpErrorKind::RepairUnavailable => "repair.bundle_missing",
+        OpErrorKind::NoInterruptedRepair => "repair.no_interruption",
+        OpErrorKind::RepairCopyPresent => "repair.previous_copy",
     }
 }
 
