@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0](https://github.com/Ferdinand99/Hedgerow/compare/v0.4.0...v0.5.0) (2026-12-16)
+
+
+### Features
+
+* add quick launch, installation queues and verified app repair ([#36](https://github.com/Ferdinand99/Hedgerow/issues/36)) ([2f1693c](https://github.com/Ferdinand99/Hedgerow/commit/2f1693cefbb0b8242f91980830ca7f6c90c4ae62))
+
 ## [0.4.0](https://github.com/Ferdinand99/Hedgerow/compare/v0.3.0...v0.4.0) (2026-12-15)
 
 
