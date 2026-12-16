@@ -340,6 +340,34 @@ fn target() -> Option<Target> {
     hedgerow_core::current_target().or(Some(Target::WindowsX64))
 }
 
+fn demo_installation(demo: &Demo, entry: &AppEntry, scenario: &str) -> Option<Installation> {
+    if scenario == "empty" {
+        return None;
+    }
+    let (installed_version, managed) = demo.installed?;
+    let (kind, location) = if demo_repair_disposition(scenario).is_some() {
+        let mac = entry.platforms.darwin_universal.as_ref()?;
+        // This is a macOS display path even on a Windows screenshot runner.
+        (
+            InstallKind::MacApp,
+            PathBuf::from(format!("/Applications/{}", mac.app_name)),
+        )
+    } else {
+        let kind = if managed == Managed::ByApp {
+            InstallKind::Msi
+        } else {
+            InstallKind::NsisUser
+        };
+        (kind, PathBuf::from("C:/Apps"))
+    };
+    Some(Installation {
+        kind,
+        managed,
+        version: Some(version(installed_version)),
+        location,
+    })
+}
+
 fn app_cards(target: Option<Target>, fresh: Freshness, scenario: &str) -> Vec<AppCard> {
     let launcher = version("1.0.0");
     APPS.iter()
@@ -368,20 +396,7 @@ fn app_cards(target: Option<Target>, fresh: Freshness, scenario: &str) -> Vec<Ap
                 }
                 entry = serde_json::from_value(shown).expect("an entry");
             }
-            let installed = match (scenario, demo.installed) {
-                ("empty", _) => None,
-                (_, installed) => installed,
-            };
-            let inst = installed.map(|(v, managed)| Installation {
-                kind: if managed == Managed::ByApp {
-                    InstallKind::Msi
-                } else {
-                    InstallKind::NsisUser
-                },
-                managed,
-                version: Some(version(v)),
-                location: PathBuf::from("C:/Apps"),
-            });
+            let inst = demo_installation(demo, &entry, scenario);
             if matches!(scenario, "overview" | "queue") {
                 let sizes = match demo.id {
                     "nimble-newt" => {
@@ -560,20 +575,23 @@ pub(crate) fn clock() -> Timestamp {
     "2026-12-14T14:05:00Z".parse().expect("a demo time")
 }
 
+fn demo_repair_disposition(scenario: &str) -> Option<RepairDisposition> {
+    match scenario {
+        "repair-confirmed" => Some(RepairDisposition::OriginalRetained),
+        "repair-uncertain" => Some(RepairDisposition::Uncertain),
+        _ => None,
+    }
+}
+
 fn demo_repair_notice(scenario: &str) -> Option<RepairNotice> {
-    let disposition = match scenario {
-        "repair-confirmed" => RepairDisposition::OriginalRetained,
-        "repair-uncertain" => RepairDisposition::Uncertain,
-        _ => return None,
-    };
     Some(RepairNotice {
-        disposition,
+        disposition: demo_repair_disposition(scenario)?,
         location: Some("/Applications/.hedgerow-repair-demo".into()),
     })
 }
 
 fn state(scenario: &str, checked_at: Timestamp) -> LauncherState {
-    let target = if demo_repair_notice(scenario).is_some() {
+    let target = if demo_repair_disposition(scenario).is_some() {
         Some(Target::MacUniversal)
     } else {
         target()
@@ -711,7 +729,7 @@ pub fn start(scenario: &str) -> BackendHandle {
                 }
                 "running" => {
                     let _ = event_tx.try_send(Event::Failed {
-                        id: Some(nn),
+                        id: Some(nn.clone()),
                         err: OpError::new(OpErrorKind::AppRunning, "demo"),
                     });
                 }
@@ -1156,11 +1174,20 @@ mod tests {
             ("repair-uncertain", RepairDisposition::Uncertain),
         ] {
             let handle = start(scenario);
-            assert_eq!(
-                next_state(&handle.events).target,
-                Some(Target::MacUniversal)
-            );
+            let state = next_state(&handle.events);
+            assert_eq!(state.target, Some(Target::MacUniversal));
             let app = AppId::new("nimble-newt").unwrap();
+            let card = state.apps.iter().find(|card| card.entry.id == app).unwrap();
+            let demo = APPS.iter().find(|demo| demo.id == app.as_str()).unwrap();
+            let installed = demo_installation(demo, &card.entry, scenario).unwrap();
+            assert_eq!(installed.kind, InstallKind::MacApp);
+            assert_eq!(
+                card.install_location.as_deref().and_then(Path::to_str),
+                Some("/Applications/Nimble Newt.app")
+            );
+            let windows = demo_installation(demo, &card.entry, "catalog").unwrap();
+            assert_eq!(windows.kind, InstallKind::NsisUser);
+            assert_eq!(windows.location.as_path(), Path::new("C:/Apps"));
             let assert_notice = || loop {
                 if let Event::RepairNotice { id, result } = next_event(&handle.events) {
                     assert_eq!(id, app);
