@@ -9,7 +9,7 @@ use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle};
 use std::path::{Component, Path, PathBuf};
 use std::ptr;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{GetLastError, ERROR_INSUFFICIENT_BUFFER, HANDLE};
+use windows::Win32::Foundation::{GetLastError, ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE};
 use windows::Win32::Security::{
     GetFileSecurityW, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
     GetSecurityDescriptorGroup, GetSecurityDescriptorOwner, SetFileSecurityW, ACL,
@@ -18,7 +18,8 @@ use windows::Win32::Security::{
 };
 use windows::Win32::Storage::FileSystem::{
     FileIdInfo, FileRenameInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-    SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO, FILE_RENAME_INFO,
+    SetFileInformationByHandle, SetFileTime, BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO,
+    FILE_RENAME_INFO,
 };
 
 use hedgerow_catalog::AppEntry;
@@ -262,6 +263,30 @@ fn identity(file: &File, directory: bool) -> io::Result<Identity> {
         created: (u64::from(info.ftCreationTime.dwHighDateTime) << 32)
             | u64::from(info.ftCreationTime.dwLowDateTime),
     })
+}
+
+fn set_creation_time(file: &File, created: u64) -> io::Result<()> {
+    let time = FILETIME {
+        dwLowDateTime: created as u32,
+        dwHighDateTime: (created >> 32) as u32,
+    };
+    // The handle belongs to the new staged file, and the timestamp lives through the call.
+    unsafe { SetFileTime(handle(file), Some(&time), None, None) }.map_err(sys)
+}
+
+fn verify_file_identity(file: &File, expected: &Identity) -> Result<(), PlatformError> {
+    let actual = identity(file, false)?;
+    if actual.volume != expected.volume || actual.index != expected.index {
+        return Err(PlatformError::Io(
+            "repair file ID changed; recovery files were retained".into(),
+        ));
+    }
+    if actual.created != expected.created {
+        return Err(PlatformError::Io(
+            "repair file creation time changed; recovery files were retained".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn pin_directory(path: &Path) -> io::Result<File> {
@@ -532,11 +557,16 @@ impl Slots {
 
 fn checked(path: &Path, id: &Identity, expected: &str, dacl: &str) -> Result<File, PlatformError> {
     let mut file = open_slot(path, true)?.ok_or_else(uncertain)?;
-    if &identity(&file, false)? != id
-        || hash(&mut file)? != expected
-        || Access::read(path)?.hash != dacl
-    {
-        return Err(uncertain());
+    verify_file_identity(&file, id)?;
+    if hash(&mut file)? != expected {
+        return Err(PlatformError::Io(
+            "repair file contents changed; recovery files were retained".into(),
+        ));
+    }
+    if Access::read(path)?.hash != dacl {
+        return Err(PlatformError::Io(
+            "repair file security descriptor changed; recovery files were retained".into(),
+        ));
     }
     Ok(file)
 }
@@ -851,7 +881,20 @@ fn recover(root: &Path, work: &Path, journal: &Journal) -> Result<(), PlatformEr
                     &item.dacl,
                 )?;
             }
-            _ => return Err(uncertain()),
+            Some(id)
+                if [&item.original, &item.candidate]
+                    .iter()
+                    .any(|expected| id.volume == expected.volume && id.index == expected.index) =>
+            {
+                return Err(PlatformError::Io(
+                    "repair file creation time changed; recovery files were retained".into(),
+                ))
+            }
+            Some(_) => {
+                return Err(PlatformError::Io(
+                    "repair file ID changed; recovery files were retained".into(),
+                ))
+            }
         }
     }
     verify_directory_access(root, journal)?;
@@ -1049,6 +1092,31 @@ impl StagedFiles {
         Ok(())
     }
 
+    fn write_candidate(
+        &mut self,
+        path: PathBuf,
+        bytes: &[u8],
+        original: &Identity,
+    ) -> Result<(), PlatformError> {
+        let mut file = self.create(path)?;
+        // NTFS may transfer the old name's creation time when the candidate takes
+        // its place. Give both files that time before journalling either identity.
+        // Their independent volume/file IDs, hashes and security checks remain binding.
+        let timestamp_result = set_creation_time(&file, original.created);
+        let candidate = identity(&file, false)?;
+        let (_, tracked) = self.0.last_mut().ok_or_else(uncertain)?;
+        *tracked = candidate;
+        timestamp_result?;
+        if tracked.created != original.created {
+            return Err(PlatformError::Io(
+                "repair could not preserve the original creation time".into(),
+            ));
+        }
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    }
+
     fn discard(self, path: &Path, directory: &File) -> Result<(), PlatformError> {
         // Retain the whole stage, including its stamp, if any entry cannot be attributed.
         let entries = fs::read_dir(path)?.collect::<io::Result<Vec<_>>>()?;
@@ -1177,7 +1245,8 @@ pub(crate) fn repair(
             if partridge && file.name != recipe.executable && !access.partridge {
                 return Err(PlatformError::NotManagedByLauncher);
             }
-            staged.write(slots.candidate.clone(), bytes)?;
+            let original = identity(&source, false)?;
+            staged.write_candidate(slots.candidate.clone(), bytes, &original)?;
             let mut candidate = open_slot(&slots.candidate, true)?.ok_or_else(uncertain)?;
             let candidate_id = identity(&candidate, false)?;
             if !staged
@@ -1191,7 +1260,7 @@ pub(crate) fn repair(
             access.copy_to(&slots.candidate)?;
             journal.items.push(Item {
                 name: file.name.clone(),
-                original: identity(&source, false)?,
+                original,
                 candidate: candidate_id,
                 original_hash: hash(&mut source)?,
                 expected: file.expected.clone(),
@@ -1239,6 +1308,7 @@ pub(crate) fn repair(
             rename(candidate, &slots.live)?;
         }
         for ((slots, _, candidate), item) in staged.iter_mut().zip(&journal.items) {
+            verify_file_identity(candidate, &item.candidate)?;
             if hash(candidate)? != item.expected || Access::read(&slots.live)?.hash != item.dacl {
                 return Err(uncertain());
             }
@@ -1424,7 +1494,14 @@ mod tests {
                     let pinned = lock_directory(&work, true).unwrap();
                     let slots = Slots::new(root, &work, "fixture.exe");
                     write_new(&slots.live, b"original").unwrap();
-                    write_new(&slots.candidate, b"candidate").unwrap();
+                    let original_writer = OpenOptions::new().write(true).open(&slots.live).unwrap();
+                    set_creation_time(&original_writer, 132_000_000_000_000_000).unwrap();
+                    drop(original_writer);
+                    let original_id = live_id(&slots.live).unwrap().unwrap();
+                    let mut stage = StagedFiles(Vec::new());
+                    stage
+                        .write_candidate(slots.candidate.clone(), b"candidate", &original_id)
+                        .unwrap();
                     let mut access = Access::read(&slots.live).unwrap();
                     access.copy_to(&slots.candidate).unwrap();
                     let mut original = open_slot(&slots.live, true).unwrap().unwrap();
@@ -1437,6 +1514,8 @@ mod tests {
                         expected: hash(&mut candidate).unwrap(),
                         dacl: access.hash,
                     };
+                    assert_eq!(item.original.created, item.candidate.created);
+                    assert_ne!(item.original.index, item.candidate.index);
                     rename(&original, &slots.original).unwrap();
                     rename(&candidate, &slots.live).unwrap();
                     drop(original);
@@ -1583,6 +1662,13 @@ mod tests {
             drop(candidate);
             if foreign {
                 write_new(&slots.live, b"independent").unwrap();
+                let unrelated = OpenOptions::new().write(true).open(&slots.live).unwrap();
+                let recorded = &journal.items[0].original;
+                set_creation_time(&unrelated, recorded.created).unwrap();
+                drop(unrelated);
+                let actual = live_id(&slots.live).unwrap().unwrap();
+                assert_eq!(actual.created, recorded.created);
+                assert_ne!(actual.index, recorded.index);
                 assert!(recover(root, &work, &journal).is_err());
                 assert_eq!(fs::read(&slots.original).unwrap(), b"original");
                 assert_eq!(fs::read(&slots.live).unwrap(), b"independent");

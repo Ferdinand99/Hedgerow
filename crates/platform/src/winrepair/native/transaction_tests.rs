@@ -113,6 +113,9 @@ fn native_repair_recovers_after_process_stop_and_preserves_identity_acl_and_data
         write_new(&data, USER_DATA).unwrap();
         let live = root.join(FILE);
         write_new(&live, ORIGINAL).unwrap();
+        let original_writer = OpenOptions::new().write(true).open(&live).unwrap();
+        set_creation_time(&original_writer, 132_000_000_000_000_000).unwrap();
+        drop(original_writer);
         write_new(&root.join("LICENSE"), LICENSE).unwrap();
         write_new(&root.join("THIRD-PARTY-NOTICES"), NOTICES).unwrap();
         prepare_package(fixture.path());
@@ -130,6 +133,7 @@ fn native_repair_recovers_after_process_stop_and_preserves_identity_acl_and_data
             assert_eq!(fs::read(&live).unwrap(), candidate());
             assert_eq!(live_id(&slots.original).unwrap(), Some(original.clone()));
             assert_ne!(file_identity(), original);
+            assert_eq!(file_identity().created, original.created);
         } else {
             assert_eq!(fs::read(&live).unwrap(), ORIGINAL);
             assert_eq!(file_identity(), original);
