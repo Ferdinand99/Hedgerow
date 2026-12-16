@@ -274,7 +274,9 @@ pub struct FakeInner {
     pub uninstalls: AtomicUsize,
     pub opens: AtomicUsize,
     pub repairs_recovered: Mutex<Vec<Version>>,
+    pub repair_notice: Mutex<Option<hedgerow_backend::RepairNotice>>,
     pub repair_pending: AtomicBool,
+    pub repair_stage_blocked: AtomicBool,
     pub fail_install: AtomicBool,
     pub keep_after_uninstall: AtomicBool,
     pub sweeps: Mutex<Vec<Vec<(String, String)>>>,
@@ -398,6 +400,26 @@ impl Platform for Fake {
             Some(hook) => hook(app, found),
             None => Ok(found),
         }
+    }
+
+    fn prepare_repair(
+        &self,
+        _app: &hedgerow_catalog::AppEntry,
+        _installed: &Installation,
+    ) -> Result<(), PlatformError> {
+        if self.0.repair_stage_blocked.load(Ordering::SeqCst) {
+            Err(PlatformError::RepairCopyPresent)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn repair_notice(
+        &self,
+        _app: &hedgerow_catalog::AppEntry,
+        installed: Option<&Installation>,
+    ) -> Result<Option<hedgerow_backend::RepairNotice>, PlatformError> {
+        Ok(installed.and_then(|_| self.0.repair_notice.lock().unwrap().clone()))
     }
 
     fn is_running(&self, inst: &Installation) -> bool {

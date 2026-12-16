@@ -4219,17 +4219,22 @@ fn repair_notice_is_rediscovered_without_sending_a_path_to_finder(cx: &mut TestA
     let mut h = Harness::new(cx, Locale::Nb);
     let mut installed = state();
     installed.target = Some(Target::MacUniversal);
-    h.push(Event::State(installed));
     let app = id("patient-partridge");
-    h.root(|root, cx| root.on_open_detail(&app, cx));
+    installed.news.truncate(1);
+    installed.news[0].app_id = Some(app.clone());
+    h.push(Event::State(installed));
+    h.draw();
+    let cta = h.cx.debug_bounds("news-cta").unwrap();
+    h.cx.simulate_click(cta.center(), gpui::Modifiers::default());
+    h.cx.run_until_parked();
     assert_eq!(h.sent(), [Command::CheckRepairNotice(app.clone())]);
-    let copy = PathBuf::from("/Applications/.hedgerow-repair-fixture/bundle");
+    let copy = PathBuf::from("/Applications/.hedgerow-repair-fixture");
     h.push(Event::RepairNotice {
         id: app.clone(),
-        notice: Some(hedgerow_backend::RepairNotice {
+        result: Ok(Some(hedgerow_backend::RepairNotice {
             disposition: hedgerow_backend::RepairDisposition::OriginalRetained,
             location: Some(copy.clone()),
-        }),
+        })),
     });
     h.draw();
     assert_eq!(
@@ -4240,5 +4245,21 @@ fn repair_notice_is_rediscovered_without_sending_a_path_to_finder(cx: &mut TestA
     let button = h.cx.debug_bounds("repair-reveal").unwrap();
     h.cx.simulate_click(button.center(), gpui::Modifiers::default());
     h.cx.run_until_parked();
-    assert_eq!(h.sent(), [Command::RevealRepairNotice(app)]);
+    assert_eq!(h.sent(), [Command::RevealRepairNotice(app.clone())]);
+
+    h.push(Event::RepairNoticeCleared(app.clone()));
+    h.push(Event::RepairNotice {
+        id: app.clone(),
+        result: Err(OpError::new(OpErrorKind::Other, "unreadable fixture")),
+    });
+    h.draw();
+    assert!(h.cx.debug_bounds("repair-reveal").is_none());
+    h.model.read_with(h.cx, |model, _| {
+        assert!(!model.repair_notices.contains_key(&app));
+        assert!(model.repair_notice_errors.contains(&app));
+    });
+    let check = h.cx.debug_bounds("repair-check").unwrap();
+    h.cx.simulate_click(check.center(), gpui::Modifiers::default());
+    h.cx.run_until_parked();
+    assert_eq!(h.sent(), [Command::CheckRepairNotice(app)]);
 }

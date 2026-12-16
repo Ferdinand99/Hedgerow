@@ -323,6 +323,100 @@ async fn a_late_scan_cannot_overwrite_an_install_or_resurrect_a_removed_app() {
     assert_scan_loses_to_operation(Command::Install(id(NN)), false, true).await;
 }
 
+#[tokio::test]
+async fn a_late_repair_notice_cannot_publish_after_uninstall_or_replace_a_newer_notice() {
+    for uninstall in [true, false] {
+        let w = World::start(Options {
+            installed: Some(nsis_user("1.2.2")),
+            ..Options::default()
+        })
+        .await;
+        w.ready().await;
+        let first = AtomicBool::new(true);
+        let captured = Arc::new(tokio::sync::Notify::new());
+        let finished = Arc::new(tokio::sync::Notify::new());
+        let (release, held) = mpsc::channel();
+        let held = Mutex::new(held);
+        *w.fake.0.detect_hook.lock().unwrap() = Some(Arc::new({
+            let captured = Arc::clone(&captured);
+            let finished = Arc::clone(&finished);
+            move |_, found| {
+                if first.swap(false, Ordering::SeqCst) {
+                    captured.notify_one();
+                    held.lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(15))
+                        .unwrap();
+                    finished.notify_one();
+                    // The old check cannot observe a notice produced by the newer check.
+                    return Ok(if uninstall { found } else { None });
+                }
+                Ok(found)
+            }
+        }));
+
+        w.send(Command::CheckRepairNotice(id(NN)));
+        wait_for_signal(&captured).await;
+        let notice = hedgerow_backend::RepairNotice {
+            disposition: hedgerow_backend::RepairDisposition::RetiredResidue,
+            location: None,
+        };
+        *w.fake.0.repair_notice.lock().unwrap() = Some(notice.clone());
+        let events = if uninstall {
+            w.send(Command::Uninstall(id(NN)));
+            let operation = w.until_end(NN).await;
+            assert_eq!(
+                terminal_state(&operation).apps[0].view.status,
+                AppStatus::NotInstalled
+            );
+            w.send(Command::CheckRepairNotice(id(NN)));
+            collect_until(&w.handle, |event| {
+                matches!(event, Event::RepairNotice { .. })
+            })
+            .await
+        } else {
+            w.fake.0.repair_pending.store(true, Ordering::SeqCst);
+            w.send(Command::RecoverWindowsRepair(id(NN)));
+            let events = w.until_end(NN).await;
+            assert!(matches!(events.last(), Some(Event::Done { .. })));
+            assert_eq!(*w.fake.0.repairs_recovered.lock().unwrap(), [ver("1.2.2")]);
+            events
+        };
+        let expected = (!uninstall).then_some(notice);
+        assert!(events.iter().any(|event| {
+            matches!(event, Event::RepairNotice { result: Ok(notice), .. } if notice == &expected)
+        }));
+
+        release.send(()).unwrap();
+        wait_for_signal(&finished).await;
+        // No delayed notice may appear while the backend is otherwise idle. The gate
+        // below times out only when there is no older publication.
+        assert!(tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if matches!(
+                    w.handle.events.recv().await.unwrap(),
+                    Event::RepairNotice { .. }
+                ) {
+                    return;
+                }
+            }
+        })
+        .await
+        .is_err());
+
+        w.fake.0.fail_detect.store(true, Ordering::SeqCst);
+        w.send(Command::CheckRepairNotice(id(NN)));
+        let events = collect_until(&w.handle, |event| {
+            matches!(event, Event::RepairNotice { .. })
+        })
+        .await;
+        assert!(matches!(
+            events.last(),
+            Some(Event::RepairNotice { result: Err(_), .. })
+        ));
+    }
+}
+
 async fn assert_scan_loses_to_operation(command: Command, late_failure: bool, post_failure: bool) {
     let w = World::start(Options {
         installed: Some(nsis_user("1.2.2")),
@@ -2101,6 +2195,36 @@ async fn recovery_command_uses_the_installed_release_even_when_the_catalog_is_ex
     );
     assert_eq!(*w.fake.0.repairs_recovered.lock().unwrap(), [ver("1.2.2")]);
     assert!(w.fake.installed_versions().is_empty());
+}
+
+#[tokio::test]
+async fn a_blocking_repair_stage_is_reported_before_release_requests() {
+    let w = World::start(Options {
+        installed: Some(nsis_user("1.2.3")),
+        ..Options::default()
+    })
+    .await;
+    wait_state(&w.handle, |state| {
+        state.update_check.status == UpdateCheckStatus::Complete
+    })
+    .await;
+    w.fake.0.repair_stage_blocked.store(true, Ordering::SeqCst);
+    let release_requests = || {
+        w.server
+            .requests()
+            .iter()
+            .filter(|request| {
+                request.path.contains("/releases/") && request.path.contains("Nimble-Newt")
+            })
+            .count()
+    };
+    let before = release_requests();
+    w.send(Command::Repair(hedgerow_backend::AppUpdate {
+        id: id(NN),
+        version: ver("1.2.3"),
+    }));
+    w.expect_error(NN, OpErrorKind::RepairCopyPresent).await;
+    assert_eq!(release_requests(), before);
 }
 
 #[tokio::test]

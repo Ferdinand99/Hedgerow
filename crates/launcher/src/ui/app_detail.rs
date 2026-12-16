@@ -5,6 +5,7 @@ use gpui::{
     div, prelude::*, px, AnyElement, Context, ElementId, FontWeight, IntoElement, Role,
     SharedString, Window,
 };
+use hedgerow_backend::Command;
 use hedgerow_catalog::AppId;
 use hedgerow_ui_model::{detail_model_for, t, tf, Activity};
 
@@ -23,18 +24,27 @@ impl RootView {
     fn render_repair_notice(&self, id: &AppId, cx: &mut Context<Self>) -> Option<AnyElement> {
         use hedgerow_backend::RepairDisposition as Kind;
         let model = self.model.read(cx);
-        let notice = model.repair_notices.get(id)?.clone();
+        let notice = model.repair_notices.get(id).cloned();
         let mac = model.state.as_ref().and_then(|state| state.target)
             == Some(hedgerow_core::Target::MacUniversal);
-        let key = match notice.disposition {
-            Kind::OriginalRetained => "repair.original_retained",
-            Kind::CandidateRetained => "repair.candidate_retained",
-            Kind::OriginalRestored => "repair.original_restored",
-            Kind::Uncertain => "repair.outcome_uncertain",
-            Kind::PlacementConfirmedCleanupPending => "repair.placed_cleanup",
-            Kind::UnfinishedStaging => "repair.staging_cleanup",
-            Kind::RetiredResidue => "repair.retired_cleanup",
+        let key = match notice.as_ref().map(|notice| notice.disposition) {
+            None if model.repair_notice_errors.contains(id) => "repair.check_failed",
+            None => return None,
+            Some(Kind::OriginalRetained) => "repair.original_retained",
+            Some(Kind::CandidateRetained) => "repair.candidate_retained",
+            Some(Kind::OriginalRestored) => "repair.original_restored",
+            Some(Kind::Uncertain) => "repair.outcome_uncertain",
+            Some(Kind::PlacementConfirmedRecoveryRequired) => "repair.placed_cleanup",
+            Some(Kind::UnfinishedStaging) => "repair.staging_cleanup",
+            Some(Kind::RetiredResidue) => "repair.retired_cleanup",
         };
+        let location = notice.as_ref().and_then(|notice| notice.location.as_ref());
+        let confirmed = notice.as_ref().is_some_and(|notice| {
+            matches!(
+                notice.disposition,
+                Kind::OriginalRetained | Kind::OriginalRestored | Kind::CandidateRetained
+            )
+        });
         let check = id.clone();
         let reveal = id.clone();
         Some(
@@ -53,7 +63,10 @@ impl RootView {
                 .flex_col()
                 .gap(px(8.0))
                 .child(t(self.locale, key))
-                .when_some(notice.location.as_ref(), |panel, path| {
+                .when(mac && confirmed, |panel| {
+                    panel.child(t(self.locale, "repair.move_folder"))
+                })
+                .when_some(location, |panel, path| {
                     panel.child(
                         div()
                             .text_color(self.theme.text_secondary)
@@ -66,7 +79,7 @@ impl RootView {
                         .flex()
                         .flex_wrap()
                         .gap(px(8.0))
-                        .when(mac && notice.location.is_some(), |row| {
+                        .when(mac && location.is_some(), |row| {
                             row.child(
                                 button(
                                     "repair-reveal",
@@ -93,6 +106,7 @@ impl RootView {
                                 36.0,
                                 &self.theme,
                             )
+                            .debug_selector(|| "repair-check".into())
                             .on_click(cx.listener(
                                 move |root, _, _, cx| {
                                     root.send(Command::CheckRepairNotice(check.clone()), cx)

@@ -16,7 +16,7 @@ pub enum RepairDisposition {
     CandidateRetained,
     OriginalRestored,
     Uncertain,
-    PlacementConfirmedCleanupPending,
+    PlacementConfirmedRecoveryRequired,
     UnfinishedStaging,
     RetiredResidue,
 }

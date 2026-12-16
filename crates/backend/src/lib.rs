@@ -213,9 +213,10 @@ pub enum Event {
     },
     AppOfferChanged(AppId),
     RepairRecoveryAbsent(AppId),
+    RepairNoticeCleared(AppId),
     RepairNotice {
         id: AppId,
-        notice: Option<RepairNotice>,
+        result: Result<Option<RepairNotice>, OpError>,
     },
     AppOpened(AppId),
     QuickOpenFinished {

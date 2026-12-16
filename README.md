@@ -63,13 +63,16 @@ the locally verified catalog can still authenticate the original app key and ins
 files if the original or the replacement cannot be identified. On macOS the repair confirmation explains the extra storage. Hedgerow checks space for the
 unpacked archive on the app volume and retains one full copy per app. Open the app details to see
 whether the saved copy is the original or the staged candidate, whether the original was restored,
-or whether the result is uncertain. The Finder button shows the checked location, including after
-reopening Hedgerow. Review the files before manually removing any confirmed copy. Another repair
-stays blocked while a copy remains. Leave uncertain recovery files in place.
+or whether the result is uncertain. The Finder button selects the checked recovery folder, including
+after reopening Hedgerow. To make another repair possible after reviewing a confirmed result, move
+the entire recovery folder to a safe location, including the bundle and repair records. Moving the
+bundle alone leaves the repair blocked. Leave uncertain recovery files in place.
 
-Windows app details distinguish a verified placement with cleanup left over from an unsuccessful
-repair. A previously abandoned stage or retirement directory can also be listed when its local
-repair record identifies it. Hedgerow leaves unrelated lookalike folders untouched.
+Windows app details show when the repaired files were verified but an active transaction still
+blocks using the app. Run interrupted repair recovery to settle it. A retired folder records an
+earlier repair and does not verify the current installation. A blocked staging folder is reported
+before downloading another repair. If Windows interrupted preparation, keep unidentified files in
+place. Hedgerow leaves unrelated lookalike folders untouched.
 
 ## Updating apps
 

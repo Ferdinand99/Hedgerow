@@ -34,12 +34,15 @@ const STAGE: &str = ".hedgerow-repair-v1-stage";
 const SETTLED: &str = ".hedgerow-repair-v1-settled";
 const STAMP: &str = "repair-directory.json";
 const TERMINAL: &str = "terminal";
+const TERMINAL_PENDING: &str = "terminal.pending";
+const TERMINAL_LEGACY: &str = "terminal.interrupted";
 const JOURNAL: &str = "journal.json";
 const COMPLETE: &str = "complete";
 const COMPLETE_PENDING: &str = "complete.pending";
 const SIGNATURE: &str = "repair.sig";
 const COMPLETION: &[u8] = b"completed\n";
 const GENERIC_READ: u32 = 0x8000_0000;
+const GENERIC_WRITE: u32 = 0x4000_0000;
 const DELETE: u32 = 0x0001_0000;
 const SHARE_READ: u32 = 1;
 const SHARE_WRITE: u32 = 2;
@@ -149,15 +152,12 @@ pub(crate) fn notice(
                 location: None,
             }));
         }
-        let disposition = if (name == WORK
-            && committed_cleanup_notice(root, &path, &root_id, app, installed))
-            || (name == SETTLED
-                && read_small(&path.join(TERMINAL), 16).is_ok_and(|value| value == b"placed\n"))
-        {
-            Kind::PlacementConfirmedCleanupPending
-        } else {
-            kind
-        };
+        let disposition =
+            if name == WORK && committed_cleanup_notice(root, &path, &root_id, app, installed) {
+                Kind::PlacementConfirmedRecoveryRequired
+            } else {
+                kind
+            };
         return Ok(Some(crate::RepairNotice {
             disposition,
             location: Some(path),
@@ -221,7 +221,7 @@ fn committed_cleanup_notice(
         {
             return Err(uncertain());
         }
-        confirm_placement(root, work, &journal)
+        confirm_live(root, &journal, true)
     })();
     result.is_ok()
 }
@@ -605,6 +605,58 @@ fn check_pending_marker(work: &Path) -> Result<(), PlatformError> {
     Ok(())
 }
 
+// WORK still has its authenticated journal and completion evidence here. A partial
+// legacy terminal file is parked without overwriting it. A partial pending file
+// is resumed only if every existing byte agrees with the reverified outcome.
+fn publish_terminal(work: &Path, outcome: &[u8]) -> Result<Option<Vec<u8>>, PlatformError> {
+    let final_path = work.join(TERMINAL);
+    let legacy_path = work.join(TERMINAL_LEGACY);
+    let mut legacy = None;
+    if let Some(mut file) = open_slot(&legacy_path, false)? {
+        let mut bytes = Vec::new();
+        (&mut file).take(16).read_to_end(&mut bytes)?;
+        if bytes.len() >= outcome.len() || !outcome.starts_with(&bytes) {
+            return Err(uncertain());
+        }
+        legacy = Some(bytes);
+    }
+    if let Some(mut file) = open_slot(&final_path, true)? {
+        let mut bytes = Vec::new();
+        (&mut file).take(16).read_to_end(&mut bytes)?;
+        if bytes == outcome {
+            if present(&work.join(TERMINAL_PENDING)) {
+                return Err(uncertain());
+            }
+            return Ok(legacy);
+        }
+        if legacy.is_some() || !outcome.starts_with(&bytes) {
+            return Err(uncertain());
+        }
+        rename(&file, &legacy_path)?;
+        legacy = Some(bytes);
+    }
+
+    let mut pending = OpenOptions::new()
+        .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
+        .share_mode(SHARE_READ)
+        .custom_flags(OPEN_REPARSE_POINT)
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(work.join(TERMINAL_PENDING))?;
+    identity(&pending, false)?;
+    let mut bytes = Vec::new();
+    (&mut pending).take(16).read_to_end(&mut bytes)?;
+    let remainder = outcome
+        .strip_prefix(bytes.as_slice())
+        .ok_or_else(uncertain)?;
+    pending.write_all(remainder)?;
+    pending.sync_all()?;
+    rename(&pending, &final_path)?;
+    Ok(legacy)
+}
+
 /// Retire the active name before removing terminal records. A crash at this point
 /// cannot make a completed operation look uncommitted.
 fn retire(
@@ -613,7 +665,7 @@ fn retire(
     journal: &Journal,
     signature: &str,
     evidence_hash: &str,
-) -> Result<(), PlatformError> {
+) -> Result<Option<PlatformError>, PlatformError> {
     let archive = root.join(SETTLED);
     let work = root.join(WORK);
     let directory = identity(&pinned, true)?;
@@ -622,14 +674,7 @@ fn retire(
     } else {
         b"restored\n"
     };
-    let marker = work.join(TERMINAL);
-    if live_id(&marker)?.is_some() {
-        if read_small(&marker, 16)? != outcome {
-            return Err(uncertain());
-        }
-    } else {
-        write_new(&marker, outcome)?;
-    }
+    let legacy_terminal = publish_terminal(&work, outcome)?;
     let pending_marker = if live_id(&work.join(COMPLETE_PENDING))?.is_some() {
         let pending = read_small(&work.join(COMPLETE_PENDING), 16)?;
         if !COMPLETION.starts_with(&pending) {
@@ -640,12 +685,10 @@ fn retire(
         None
     };
 
-    rename(&pinned, &archive)?;
-    drop(pinned);
     let record = Stamp {
         app: journal.app.clone(),
         root: journal.directory.clone(),
-        directory: directory.clone(),
+        directory,
     };
     let stamp = serde_json::to_vec(&record).map_err(|_| uncertain())?;
     let journal_bytes = serde_json::to_vec(journal).map_err(|_| uncertain())?;
@@ -659,10 +702,24 @@ fn retire(
     if let Some(bytes) = pending_marker.as_ref() {
         records.push((COMPLETE_PENDING, bytes));
     }
+    if let Some(bytes) = legacy_terminal.as_ref() {
+        records.push((TERMINAL_LEGACY, bytes));
+    }
     records.push((TERMINAL, outcome));
     records.push((STAMP, stamp.as_slice()));
 
-    let names = fs::read_dir(&archive)?.collect::<io::Result<Vec<_>>>()?;
+    rename(&pinned, &archive)?;
+    let cleanup = discard_retired(&archive, &pinned, records, evidence_hash);
+    Ok(cleanup.err())
+}
+
+fn discard_retired(
+    archive: &Path,
+    pinned: &File,
+    records: Vec<(&str, &[u8])>,
+    evidence_hash: &str,
+) -> Result<(), PlatformError> {
+    let names = fs::read_dir(archive)?.collect::<io::Result<Vec<_>>>()?;
     if names.len() != records.len() + 1
         || names.iter().any(|entry| {
             let name = entry.file_name();
@@ -674,6 +731,9 @@ fn retire(
 
     // Pin each exact object and compare the bytes before marking anything for deletion.
     // The journal identity alone does not authorize deleting a substituted record.
+    let stamp = records
+        .iter()
+        .find_map(|(name, bytes)| (*name == STAMP).then_some(*bytes));
     let mut pending = Vec::new();
     for (name, expected) in records {
         let mut file = open_slot(&archive.join(name), true)?.ok_or_else(uncertain)?;
@@ -695,26 +755,32 @@ fn retire(
     for file in pending {
         remove_by_handle(&file)?;
     }
-    if let Err(error) = fs::remove_dir(&archive) {
-        if pin_directory(&archive)
-            .and_then(|dir| identity(&dir, true))
-            .is_ok_and(|id| id == directory)
-        {
-            let _ = write_new(&archive.join(STAMP), &stamp);
-            let _ = write_new(&archive.join(TERMINAL), outcome);
+    if let Err(error) = remove_by_handle(pinned) {
+        if let Some(stamp) = stamp {
+            let _ = write_new(&archive.join(STAMP), stamp);
         }
         return Err(error.into());
     }
     Ok(())
 }
 
-fn confirm_placement(root: &Path, work: &Path, journal: &Journal) -> Result<(), PlatformError> {
+fn confirm_live(root: &Path, journal: &Journal, committed: bool) -> Result<(), PlatformError> {
     verify_directory_access(root, journal)?;
-    for item in &journal.items {
-        let slots = Slots::new(root, work, &item.name);
-        let _ = checked(&slots.live, &item.candidate, &item.expected, &item.dacl)?;
-    }
-    verify_directory_access(root, journal)
+    let files = journal
+        .items
+        .iter()
+        .map(|item| {
+            let (id, digest) = if committed {
+                (&item.candidate, &item.expected)
+            } else {
+                (&item.original, &item.original_hash)
+            };
+            checked(&root.join(&item.name), id, digest, &item.dacl)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    verify_directory_access(root, journal)?;
+    drop(files);
+    Ok(())
 }
 
 fn remove_by_handle(file: &File) -> io::Result<()> {
@@ -834,7 +900,7 @@ fn pin_installation(root: &Path) -> Result<Vec<File>, PlatformError> {
         .ok_or(PlatformError::NotSupported)?;
     if !root.is_absolute()
         || !root.starts_with(&private)
-        || root == &private
+        || root == private.as_path()
         || root
             .components()
             .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
@@ -925,20 +991,84 @@ pub(crate) fn recover_installation(
     }
     let completed = live_id(&work.join(COMPLETE))?.is_some()
         && read_small(&work.join(COMPLETE), 16)? == COMPLETION;
-    let restored =
-        recover(root, &work, &journal).and_then(|()| verify_directory_access(root, &journal));
+    recover(root, &work, &journal)?;
+    verify_directory_access(root, &journal)?;
     drop(artifact);
     drop(evidence);
-    let result = restored.and_then(|()| retire(root, pinned, &journal, signature, &evidence_hash));
-    if let Err(error) = result {
-        if !completed {
-            return Err(error);
-        }
-        check_install()?;
-        confirm_placement(root, &work, &journal)?;
+    let residue = retire(root, pinned, &journal, signature, &evidence_hash)?;
+    if pending(root) {
+        return Err(uncertain());
+    }
+    check_install()?;
+    confirm_live(root, &journal, completed)?;
+    if let Some(error) = residue {
         eprintln!("hedgerow: confirmed Windows repair left cleanup work: {error}");
     }
     Ok(())
+}
+
+pub(crate) fn prepare(app: &AppEntry, installed: &Installation) -> Result<(), PlatformError> {
+    if recipe(app).is_none()
+        || installed.kind != InstallKind::NsisUser
+        || installed.managed != Managed::ByLauncher
+    {
+        return Err(PlatformError::NotSupported);
+    }
+    let root = &installed.location;
+    let _parents = pin_installation(root)?;
+    check_slots(root)
+}
+
+fn check_slots(root: &Path) -> Result<(), PlatformError> {
+    if [WORK, STAGE, SETTLED]
+        .iter()
+        .any(|name| present(&root.join(name)))
+    {
+        return Err(PlatformError::RepairCopyPresent);
+    }
+    Ok(())
+}
+
+struct StagedFiles(Vec<(PathBuf, Identity)>);
+
+impl StagedFiles {
+    fn create(&mut self, path: PathBuf) -> Result<File, PlatformError> {
+        let file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .custom_flags(OPEN_REPARSE_POINT)
+            .open(&path)?;
+        self.0.push((path, identity(&file, false)?));
+        Ok(file)
+    }
+
+    fn write(&mut self, path: PathBuf, bytes: &[u8]) -> Result<(), PlatformError> {
+        let mut file = self.create(path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    }
+
+    fn discard(self, path: &Path, directory: &File) -> Result<(), PlatformError> {
+        // Retain the whole stage, including its stamp, if any entry cannot be attributed.
+        let entries = fs::read_dir(path)?.collect::<io::Result<Vec<_>>>()?;
+        if entries.len() != self.0.len() {
+            return Err(uncertain());
+        }
+        let mut files = Vec::new();
+        for (path, expected) in self.0 {
+            let file = open_slot(&path, true)?.ok_or_else(uncertain)?;
+            if identity(&file, false)? != expected {
+                return Err(uncertain());
+            }
+            files.push(file);
+        }
+        for file in files {
+            remove_by_handle(&file)?;
+        }
+        remove_by_handle(directory)?;
+        Ok(())
+    }
 }
 
 pub(crate) fn repair(
@@ -965,11 +1095,7 @@ pub(crate) fn repair(
     let files = payload::read(artifact.reader()?, app_id, &version, recipe)?;
     let work = root.join(WORK);
     check_install()?;
-    if pending(root) {
-        return Err(PlatformError::Io(
-            "settle the interrupted repair before starting a new repair".into(),
-        ));
-    }
+    check_slots(root)?;
     // PDFium notices are verified in place and are never replaced. Pin the only
     // permitted subdirectory rather than following a junction during these reads.
     let _notices = if app_id == "patient-partridge" {
@@ -1014,26 +1140,22 @@ pub(crate) fn repair(
     // Use an exact stage name and identify it by its directory and installation IDs.
     // A crash can leave the stage, but later checks never sweep neighboring names.
     let staging_path = root.join(STAGE);
-    if present(&root.join(SETTLED)) {
-        return Err(PlatformError::RepairCopyPresent);
+    // Acquire a handle to a freshly reserved unpredictable empty directory before
+    // publishing the fixed staging name. There is no recursive cleanup on this path.
+    let unpublished = tempfile::Builder::new()
+        .prefix(".hedgerow-stage-")
+        .tempdir_in(root)?
+        .keep();
+    let pinned = lock_directory(&unpublished, true)?;
+    if let Err(error) = rename(&pinned, &staging_path) {
+        let _ = remove_by_handle(&pinned);
+        return Err(error.into());
     }
-    fs::create_dir(&staging_path).map_err(|error| {
-        if error.kind() == io::ErrorKind::AlreadyExists {
-            PlatformError::RepairCopyPresent
-        } else {
-            error.into()
-        }
-    })?;
-    let pinned = lock_directory(&staging_path, true)?;
     let stamp = Stamp {
         app: app_id.into(),
         root: directory.clone(),
         directory: identity(&pinned, true)?,
     };
-    write_new(
-        &staging_path.join(STAMP),
-        &serde_json::to_vec(&stamp).map_err(|_| uncertain())?,
-    )?;
     let mut journal = Journal {
         app: app_id.into(),
         version,
@@ -1041,44 +1163,61 @@ pub(crate) fn repair(
         directory_access,
         items: Vec::new(),
     };
-    for file in files.iter().take(recipe.replaced) {
-        let bytes = file.replacement.as_ref().ok_or_else(uncertain)?;
-        let slots = Slots::new(root, &staging_path, &file.name);
-        let mut source = open_slot(&slots.live, true)?.ok_or(PlatformError::NotSupported)?;
-        let mut access = Access::read(&slots.live)?;
-        if partridge && file.name != recipe.executable && !access.partridge {
-            return Err(PlatformError::NotManagedByLauncher);
+    let mut staged = StagedFiles(Vec::new());
+    let staging = (|| -> Result<(), PlatformError> {
+        staged.write(
+            staging_path.join(STAMP),
+            &serde_json::to_vec(&stamp).map_err(|_| uncertain())?,
+        )?;
+        for file in files.iter().take(recipe.replaced) {
+            let bytes = file.replacement.as_ref().ok_or_else(uncertain)?;
+            let slots = Slots::new(root, &staging_path, &file.name);
+            let mut source = open_slot(&slots.live, true)?.ok_or(PlatformError::NotSupported)?;
+            let mut access = Access::read(&slots.live)?;
+            if partridge && file.name != recipe.executable && !access.partridge {
+                return Err(PlatformError::NotManagedByLauncher);
+            }
+            staged.write(slots.candidate.clone(), bytes)?;
+            let mut candidate = open_slot(&slots.candidate, true)?.ok_or_else(uncertain)?;
+            let candidate_id = identity(&candidate, false)?;
+            if !staged
+                .0
+                .iter()
+                .any(|(path, id)| path == &slots.candidate && id == &candidate_id)
+                || hash(&mut candidate)? != file.expected
+            {
+                return Err(uncertain());
+            }
+            access.copy_to(&slots.candidate)?;
+            journal.items.push(Item {
+                name: file.name.clone(),
+                original: identity(&source, false)?,
+                candidate: candidate_id,
+                original_hash: hash(&mut source)?,
+                expected: file.expected.clone(),
+                dacl: access.hash,
+            });
         }
-        write_new(&slots.candidate, bytes)?;
-        access.copy_to(&slots.candidate)?;
-        let mut candidate = open_slot(&slots.candidate, true)?.ok_or_else(uncertain)?;
-        if hash(&mut candidate)? != file.expected {
+        staged.write(staging_path.join(SIGNATURE), signature.as_bytes())?;
+        let mut evidence = staged.create(staging_path.join(super::ASSET))?;
+        if io::copy(&mut artifact.reader()?.take(MAX_BYTES + 1), &mut evidence)? != evidence_len {
             return Err(uncertain());
         }
-        journal.items.push(Item {
-            name: file.name.clone(),
-            original: identity(&source, false)?,
-            candidate: identity(&candidate, false)?,
-            original_hash: hash(&mut source)?,
-            expected: file.expected.clone(),
-            dacl: access.hash,
-        });
+        evidence.sync_all()?;
+        drop(evidence);
+        staged.write(
+            staging_path.join(JOURNAL),
+            &serde_json::to_vec(&journal).map_err(|_| uncertain())?,
+        )?;
+        rename(&pinned, &work)?;
+        Ok(())
+    })();
+    if let Err(error) = staging {
+        if let Err(cleanup) = staged.discard(&staging_path, &pinned) {
+            eprintln!("hedgerow: could not clear the interrupted Windows repair stage: {cleanup}");
+        }
+        return Err(error);
     }
-    write_new(&staging_path.join(SIGNATURE), signature.as_bytes())?;
-    let mut evidence = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(staging_path.join(super::ASSET))?;
-    if io::copy(&mut artifact.reader()?.take(MAX_BYTES + 1), &mut evidence)? != evidence_len {
-        return Err(uncertain());
-    }
-    evidence.sync_all()?;
-    drop(evidence);
-    write_new(
-        &staging_path.join(JOURNAL),
-        &serde_json::to_vec(&journal).map_err(|_| uncertain())?,
-    )?;
-    rename(&pinned, &work)?;
     let result: Result<(), PlatformError> = (|| {
         check_install()?;
         let mut staged = Vec::new();
@@ -1113,18 +1252,19 @@ pub(crate) fn repair(
         check_install()?;
         recover(root, &work, &journal)?;
         verify_directory_access(root, &journal)?;
-        retire(root, pinned, &journal, signature, &evidence_hash)?;
+        let _ = retire(root, pinned, &journal, signature, &evidence_hash)?;
         return Err(error);
     }
-    confirm_placement(root, &work, &journal)?;
-    let cleanup_result = cleanup(root, &work, &journal, true)
-        .and_then(|()| verify_directory_access(root, &journal))
-        .and_then(|()| retire(root, pinned, &journal, signature, &evidence_hash));
-    if let Err(error) = cleanup_result {
-        // Placement already committed. Only report success when live files and access
-        // still verify. A separate durable notice identifies the leftover directory.
-        check_install()?;
-        confirm_placement(root, &work, &journal)?;
+    confirm_live(root, &journal, true)?;
+    cleanup(root, &work, &journal, true)?;
+    verify_directory_access(root, &journal)?;
+    let residue = retire(root, pinned, &journal, signature, &evidence_hash)?;
+    if pending(root) {
+        return Err(uncertain());
+    }
+    check_install()?;
+    confirm_live(root, &journal, true)?;
+    if let Some(error) = residue {
         eprintln!("hedgerow: verified Windows repair left cleanup work: {error}");
     }
     Ok(existing.clone())
@@ -1248,7 +1388,11 @@ mod tests {
         write_new(&work.join(SIGNATURE), b"fixture signature").unwrap();
         write_new(&work.join(super::super::ASSET), b"fixture payload").unwrap();
         let evidence_hash = lowercase_hex(&Sha256::digest(b"fixture payload"));
-        assert!(retire(root, pinned, &journal, "fixture signature", &evidence_hash).is_err());
+        assert!(
+            retire(root, pinned, &journal, "fixture signature", &evidence_hash)
+                .unwrap()
+                .is_some()
+        );
         assert!(!work.exists());
         let settled = root.join(SETTLED);
         assert!(stamped_directory(&settled, "fixture", &root_id));
@@ -1257,6 +1401,145 @@ mod tests {
             fs::read(settled.join("foreign-marker")).unwrap(),
             b"not part of repair"
         );
+    }
+
+    #[test]
+    fn retires_empty_and_torn_terminal_records_in_both_directions() {
+        for completed in [true, false] {
+            let outcome: &[u8] = if completed {
+                b"placed\n"
+            } else {
+                b"restored\n"
+            };
+            for name in [TERMINAL, TERMINAL_PENDING] {
+                for len in [0, 3, outcome.len()] {
+                    if name == TERMINAL && len == outcome.len() {
+                        continue;
+                    }
+                    let fixture = tempfile::tempdir().unwrap();
+                    let root = fixture.path();
+                    let work = root.join(WORK);
+                    fs::create_dir(&work).unwrap();
+                    let root_id = identity(&pin_directory(root).unwrap(), true).unwrap();
+                    let pinned = lock_directory(&work, true).unwrap();
+                    let slots = Slots::new(root, &work, "fixture.exe");
+                    write_new(&slots.live, b"original").unwrap();
+                    write_new(&slots.candidate, b"candidate").unwrap();
+                    let mut access = Access::read(&slots.live).unwrap();
+                    access.copy_to(&slots.candidate).unwrap();
+                    let mut original = open_slot(&slots.live, true).unwrap().unwrap();
+                    let mut candidate = open_slot(&slots.candidate, true).unwrap().unwrap();
+                    let item = Item {
+                        name: "fixture.exe".into(),
+                        original: identity(&original, false).unwrap(),
+                        candidate: identity(&candidate, false).unwrap(),
+                        original_hash: hash(&mut original).unwrap(),
+                        expected: hash(&mut candidate).unwrap(),
+                        dacl: access.hash,
+                    };
+                    rename(&original, &slots.original).unwrap();
+                    rename(&candidate, &slots.live).unwrap();
+                    drop(original);
+                    drop(candidate);
+                    let journal = Journal {
+                        app: "fixture".into(),
+                        version: "1.2.3".into(),
+                        directory: root_id.clone(),
+                        directory_access: None,
+                        items: vec![item],
+                    };
+                    let stamp = Stamp {
+                        app: "fixture".into(),
+                        root: root_id,
+                        directory: identity(&pinned, true).unwrap(),
+                    };
+                    write_new(&work.join(STAMP), &serde_json::to_vec(&stamp).unwrap()).unwrap();
+                    write_new(&work.join(JOURNAL), &serde_json::to_vec(&journal).unwrap()).unwrap();
+                    write_new(&work.join(SIGNATURE), b"fixture signature").unwrap();
+                    write_new(&work.join(super::super::ASSET), b"fixture payload").unwrap();
+                    if completed {
+                        write_new(&work.join(COMPLETE), COMPLETION).unwrap();
+                    }
+                    write_new(&work.join(name), &outcome[..len]).unwrap();
+
+                    // A competing retirement destination prevents retirement, even
+                    // though the files and terminal record have already been verified.
+                    fs::create_dir(root.join(SETTLED)).unwrap();
+                    let neighbor = root.join(SETTLED).join("unrelated");
+                    write_new(&neighbor, b"untouched").unwrap();
+                    let digest = lowercase_hex(&Sha256::digest(b"fixture payload"));
+                    recover(root, &work, &journal).unwrap();
+                    assert!(retire(root, pinned, &journal, "fixture signature", &digest).is_err());
+                    assert!(pending(root));
+                    assert_eq!(fs::read(work.join(TERMINAL)).unwrap(), outcome);
+                    assert_eq!(fs::read(&neighbor).unwrap(), b"untouched");
+                    fs::rename(root.join(SETTLED), root.join("neighbor")).unwrap();
+
+                    let reopened = lock_directory(&work, true).unwrap();
+                    recover(root, &work, &journal).unwrap();
+                    assert!(
+                        retire(root, reopened, &journal, "fixture signature", &digest)
+                            .unwrap()
+                            .is_none()
+                    );
+                    assert!(!pending(root));
+                    assert!(check_slots(root).is_ok());
+                    confirm_live(root, &journal, completed).unwrap();
+                    let expected: &[u8] = if completed { b"candidate" } else { b"original" };
+                    assert_eq!(fs::read(&slots.live).unwrap(), expected);
+                    assert_eq!(
+                        fs::read(root.join("neighbor/unrelated")).unwrap(),
+                        b"untouched"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_terminal_bytes_are_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [TERMINAL, TERMINAL_PENDING, TERMINAL_LEGACY] {
+            let work = dir.path().join(name);
+            fs::create_dir(&work).unwrap();
+            write_new(&work.join(name), b"unrelated").unwrap();
+            assert!(publish_terminal(&work, b"placed\n").is_err());
+            assert_eq!(fs::read(work.join(name)).unwrap(), b"unrelated");
+        }
+    }
+
+    #[test]
+    fn failed_pre_activation_writes_allow_retry_without_touching_neighbors() {
+        for fail_at_stamp in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let stage = root.join(STAGE);
+            let neighbor = root.join(".hedgerow-repair-v1-stage-unrelated");
+            write_new(&neighbor, b"untouched").unwrap();
+            fs::create_dir(&stage).unwrap();
+            let pinned = lock_directory(&stage, true).unwrap();
+            let mut tracked = StagedFiles(Vec::new());
+            let mut stamp = tracked.create(stage.join(STAMP)).unwrap();
+            stamp.write_all(b"part").unwrap();
+            drop(stamp);
+            if !fail_at_stamp {
+                let exe = root.join("fixture.exe");
+                write_new(&exe, b"original").unwrap();
+                let held = OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .open(&exe)
+                    .unwrap();
+                assert!(open_slot(&exe, true).is_err());
+                drop(held);
+                assert_eq!(fs::read(&exe).unwrap(), b"original");
+            }
+            assert!(check_slots(root).is_err());
+            tracked.discard(&stage, &pinned).unwrap();
+            drop(pinned);
+            assert!(check_slots(root).is_ok());
+            assert_eq!(fs::read(neighbor).unwrap(), b"untouched");
+        }
     }
 
     #[test]

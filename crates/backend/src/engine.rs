@@ -18,7 +18,7 @@ use hedgerow_catalog::{
 use hedgerow_core::{
     parse_latest, ArtifactError, Installation, LatestManifest, Net, Target, MAX_LATEST_BYTES,
 };
-use hedgerow_platform::{Platform, PlatformError};
+use hedgerow_platform::{Platform, PlatformError, RepairNotice};
 use jiff::Timestamp;
 use semver::Version;
 use tokio::sync::{watch, Semaphore};
@@ -61,6 +61,7 @@ pub(crate) struct Shared {
     pub source: CatalogSource,
     pub last_error: Option<OpErrorKind>,
     installations: Installations,
+    repair_notice_requests: HashMap<AppId, u64>,
     /// What `latest.json` of each app said when it was last fetched.
     pub manifests: HashMap<AppId, Result<LatestManifest, ArtifactError>>,
     pub checked_manifests: HashSet<AppId>,
@@ -109,16 +110,27 @@ impl Shared {
         Ok(revision)
     }
 
-    fn set_catalog(&mut self, verified: VerifiedCatalog, target: Option<Target>) {
+    fn set_catalog(&mut self, verified: VerifiedCatalog, target: Option<Target>) -> Vec<AppId> {
+        let mut changed = Vec::new();
         if let Some(previous) = &self.catalog {
             for old in &previous.catalog().apps {
                 let next = verified.catalog().apps.iter().find(|app| app.id == old.id);
-                if !next.is_some_and(|app| same_detection_target(old, app, target)) {
+                let same_target = next.is_some_and(|app| same_detection_target(old, app, target));
+                if !same_target {
                     self.installations.invalidate_target(&old.id);
+                }
+                if !same_target
+                    || next.is_some_and(|app| {
+                        old.update_pubkey != app.update_pubkey
+                            || old.latest_json_url != app.latest_json_url
+                    })
+                {
+                    changed.push(old.id.clone());
                 }
             }
         }
         self.catalog = Some(verified);
+        changed
     }
 }
 
@@ -354,6 +366,7 @@ impl Ctx {
                 source: CatalogSource::Cache,
                 last_error: None,
                 installations: Installations::default(),
+                repair_notice_requests: HashMap::new(),
                 manifests: HashMap::new(),
                 checked_manifests: HashSet::new(),
                 superseded_offers: HashMap::new(),
@@ -556,6 +569,12 @@ impl Ctx {
             busy.installing = Some(id.clone());
             self.send(Event::InstallSlot(Some(id.clone())));
         }
+        if matches!(kind, ReservationKind::Install | ReservationKind::Uninstall) {
+            let mut shared = self.lock_shared();
+            if shared.repair_notice_requests.contains_key(id) {
+                self.clear_repair_notice(&mut shared, id);
+            }
+        }
         busy.apps.insert(id.clone(), kind);
         let (tx, rx) = watch::channel(false);
         busy.cancels.insert(id.clone(), tx);
@@ -575,6 +594,114 @@ impl Ctx {
         self.blocking(DETECT_TIMEOUT, move || platform.detect(&entry))
             .await
             .and_then(|result| result.map_err(OpError::from))
+    }
+
+    fn clear_repair_notice(&self, shared: &mut Shared, id: &AppId) -> u64 {
+        let request = shared.repair_notice_requests.entry(id.clone()).or_default();
+        *request += 1;
+        self.send(Event::RepairNoticeCleared(id.clone()));
+        *request
+    }
+
+    fn begin_repair_notice(&self, id: &AppId) -> Option<(AppEntry, u64, u64)> {
+        let busy = self.lock_busy();
+        let mut shared = self.lock_shared();
+        let request = self.clear_repair_notice(&mut shared, id);
+        if busy
+            .apps
+            .get(id)
+            .is_some_and(|kind| *kind != ReservationKind::Open)
+        {
+            self.send(Event::RepairNotice {
+                id: id.clone(),
+                result: Err(OpError::new(
+                    OpErrorKind::Busy,
+                    "the repair status cannot be checked while the app is changing",
+                )),
+            });
+            return None;
+        }
+        let Some(app) = shared.current_app(id).cloned() else {
+            self.send(Event::RepairNotice {
+                id: id.clone(),
+                result: Err(changed_detection_target()),
+            });
+            return None;
+        };
+        let target = shared.installations.target_revision(id);
+        Some((app, target, request))
+    }
+
+    async fn read_repair_notice(&self, app: &AppEntry) -> Result<Option<RepairNotice>, OpError> {
+        // macOS finds the record by signed bundle ID, even if the live app is absent.
+        // Windows detection is read-only here; a notice can never publish installation state.
+        let installed = if self.target == Some(Target::MacUniversal) {
+            None
+        } else {
+            self.detect(app).await?
+        };
+        let platform = self.platform.clone();
+        let app = app.clone();
+        self.blocking(Duration::from_secs(30), move || {
+            platform.repair_notice(&app, installed.as_ref())
+        })
+        .await?
+        .map_err(OpError::from)
+    }
+
+    async fn repair_notice_action(self: &Arc<Self>, lookup: (AppEntry, u64, u64), reveal: bool) {
+        let (app, target, request) = lookup;
+        let current = |busy: &Busy, shared: &Shared| {
+            shared.detection_revision(&app, self.target) == Some(target)
+                && shared.repair_notice_requests.get(&app.id) == Some(&request)
+                && busy
+                    .apps
+                    .get(&app.id)
+                    .is_none_or(|kind| *kind == ReservationKind::Open)
+        };
+        let mut result = self.read_repair_notice(&app).await;
+        if reveal
+            && result.as_ref().is_ok_and(|notice| {
+                notice
+                    .as_ref()
+                    .is_none_or(|notice| notice.location.is_none())
+            })
+        {
+            result = Err(PlatformError::NotSupported.into());
+        }
+        if reveal && result.is_ok() {
+            {
+                let busy = self.lock_busy();
+                let shared = self.lock_shared();
+                if !current(&busy, &shared) {
+                    return;
+                }
+            }
+            if let Err(error) = self.reveal_checked_repair_folder(&app).await {
+                result = Err(error);
+            }
+        }
+        let busy = self.lock_busy();
+        let shared = self.lock_shared();
+        if current(&busy, &shared) {
+            self.send(Event::RepairNotice {
+                id: app.id.clone(),
+                result,
+            });
+        }
+    }
+
+    async fn reveal_checked_repair_folder(self: &Arc<Self>, app: &AppEntry) -> Result<(), OpError> {
+        let (guard, _) = self.acquire(&app.id, ReservationKind::Open, false)?;
+        let platform = self.platform.clone();
+        let entry = app.clone();
+        self.blocking(Duration::from_secs(30), move || {
+            let _guard = guard;
+            // The platform revalidates the folder using the app entry, with no caller path.
+            platform.reveal_repair(&entry, None)
+        })
+        .await?
+        .map_err(OpError::from)
     }
 
     /// Looks the app up on the system and records even an inconclusive result or timeout.
@@ -725,7 +852,9 @@ impl Ctx {
             .flatten();
         if let Some(verified) = cached {
             let mut shared = self.lock_shared();
-            shared.set_catalog(verified, self.target);
+            for id in shared.set_catalog(verified, self.target) {
+                self.clear_repair_notice(&mut shared, &id);
+            }
             shared.source = CatalogSource::Cache;
         }
         self.after_catalog_known().await;
@@ -879,7 +1008,9 @@ impl Ctx {
                 } else {
                     self.block_catalog_updates(&mut busy, OpErrorKind::CatalogOutdated);
                 }
-                shared.set_catalog(verified, self.target);
+                for id in shared.set_catalog(verified, self.target) {
+                    self.clear_repair_notice(&mut shared, &id);
+                }
                 shared.source = CatalogSource::Network;
                 shared.last_error = busy.catalog_block;
             }
@@ -1079,15 +1210,10 @@ impl Ctx {
             Command::RetryUpdates => ctx.start_updates(None),
             Command::StopUpdates => ctx.stop_updates(),
             Command::CheckRepairNotice(ref id) | Command::RevealRepairNotice(ref id) => {
-                let id = id.clone();
                 let reveal = matches!(command, Command::RevealRepairNotice(_));
-                tokio::spawn(async move {
-                    if let Err(err) = ctx.repair_notice_action(&id, reveal).await {
-                        if reveal {
-                            ctx.send(Event::AppActionRejected { id, err });
-                        }
-                    }
-                });
+                if let Some(lookup) = ctx.begin_repair_notice(id) {
+                    tokio::spawn(async move { ctx.repair_notice_action(lookup, reveal).await });
+                }
             }
             Command::Repair(app) => Self::run_op(ctx, app.id, Op::Repair(app.version)),
             Command::RecoverWindowsRepair(id) => Self::run_op(ctx, id, Op::RecoverWindowsRepair),
@@ -1220,8 +1346,9 @@ impl Ctx {
                     "the operation failed unexpectedly: {e}"
                 )))
             });
-            if repair {
-                let _ = ctx.repair_notice_action(&id, false).await;
+            let lookup = repair.then(|| ctx.begin_repair_notice(&id)).flatten();
+            if let Some(lookup) = lookup {
+                ctx.repair_notice_action(lookup, false).await;
             }
             if opening_link {
                 if let Err(err) = result {

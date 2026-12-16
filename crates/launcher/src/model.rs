@@ -95,6 +95,7 @@ pub struct LauncherModel {
     /// Apps that are being removed.
     pub uninstalling: HashSet<AppId>,
     pub update_queue: UpdateQueue,
+    pub repair_notice_errors: HashSet<AppId>,
     pub repair_notices: HashMap<AppId, hedgerow_backend::RepairNotice>,
     queue_requested: Option<HashSet<AppId>>,
     pub restart_requested: bool,
@@ -171,6 +172,7 @@ impl LauncherModel {
             requested_updates: HashMap::new(),
             uninstalling: HashSet::new(),
             update_queue: UpdateQueue::default(),
+            repair_notice_errors: HashSet::new(),
             repair_notices: HashMap::new(),
             queue_requested: None,
             restart_requested: false,
@@ -521,11 +523,21 @@ impl LauncherModel {
                 }
             }
             Event::AppOpened(id) => crate::personal_home::opened(id, cx),
-            Event::RepairNotice { id, notice } => {
-                if let Some(notice) = notice {
-                    self.repair_notices.insert(id, notice);
-                } else {
-                    self.repair_notices.remove(&id);
+            Event::RepairNoticeCleared(id) => {
+                self.repair_notices.remove(&id);
+                self.repair_notice_errors.remove(&id);
+            }
+            Event::RepairNotice { id, result } => {
+                self.repair_notices.remove(&id);
+                self.repair_notice_errors.remove(&id);
+                match result {
+                    Ok(Some(notice)) => {
+                        self.repair_notices.insert(id, notice);
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        self.repair_notice_errors.insert(id);
+                    }
                 }
             }
             Event::RepairRecoveryAbsent(id) => {

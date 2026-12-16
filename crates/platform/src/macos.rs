@@ -701,7 +701,17 @@ mod repair_records {
     }
 
     pub(super) fn mark(path: &Path, outcome: RepairDisposition) -> Result<(), PlatformError> {
-        persist(path, OUTCOME, &outcome)
+        use std::io::Write;
+        let mut pending = tempfile::NamedTempFile::new_in(path)?;
+        pending.write_all(&serde_json::to_vec(&outcome).map_err(json_error)?)?;
+        pending.as_file().sync_all()?;
+        // Publish only after all fallible preparatory checks. After a power loss,
+        // an absent outcome is rediscovered as uncertain.
+        fs::File::open(path)?.sync_all()?;
+        pending
+            .persist_noclobber(path.join(OUTCOME))
+            .map_err(|err| err.error)?;
+        Ok(())
     }
 
     fn present(path: &Path) -> bool {
@@ -738,7 +748,7 @@ mod repair_records {
                         && read_bundle_info(&parked).is_ok_and(|info| info.bundle_id == id))
                     .then_some(RepairNotice {
                         disposition: RepairDisposition::Uncertain,
-                        location: Some(parked),
+                        location: Some(holder),
                     })
                 });
         }
@@ -798,7 +808,7 @@ mod repair_records {
         };
         Some(RepairNotice {
             disposition,
-            location: Some(parked),
+            location: Some(slot),
         })
     }
 
@@ -981,6 +991,7 @@ fn exchange_repair(
     {
         return Err(retained(PlatformError::NotManagedByLauncher));
     }
+    repair_records::mark(&recovery, RepairDisposition::OriginalRetained).map_err(retained)?;
     // The kernel exchange has no compare-by-identity-and-remove operation. A separate
     // updater can replace even the last verified live name, so keep the good bundle.
     eprintln!(
@@ -1366,7 +1377,8 @@ mod repair_tests {
                     RepairDisposition::CandidateRetained
                 }
             );
-            assert!(saved.location.unwrap().join("Contents/MacOS/App").is_file());
+            let holder = saved.location.unwrap();
+            assert!(holder.join("bundle/Contents/MacOS/App").is_file());
             let current = RepairTarget::open(&target, "fixture.app").unwrap();
             let repeated = exchange_repair(
                 &second,
@@ -1378,8 +1390,60 @@ mod repair_tests {
             );
             assert_eq!(repeated, Err(PlatformError::RepairCopyPresent));
             assert!(second.is_dir());
+            fs::rename(holder, dir.path().join("reviewed-copy")).unwrap();
+            assert!(repair_records::discover(dir.path(), "fixture.app", "App.app").is_none());
+            let retried = Cell::new(false);
+            assert!(exchange_repair(
+                &second,
+                &target,
+                &current,
+                |_| Ok(()),
+                |_, _| {
+                    retried.set(true);
+                    Err(PlatformError::NotSupported)
+                },
+                |_| Ok(()),
+            )
+            .is_err());
+            assert!(retried.get());
             assert_eq!(fs::read(neighbor).unwrap(), b"neighbor");
         }
+    }
+
+    #[test]
+    fn cannot_claim_success_if_the_outcome_cannot_be_published() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("App.app");
+        let staged = dir.path().join("candidate");
+        bundle(&target, true);
+        bundle(&staged, true);
+        let original = RepairTarget::open(&target, "fixture.app").unwrap();
+        let slot = repair_records::slot(dir.path(), "fixture.app");
+        let result = exchange_repair(
+            &staged,
+            &target,
+            &original,
+            |_| Ok(()),
+            |from, to| {
+                let temporary = dir.path().join("exchange");
+                fs::rename(to, &temporary)?;
+                fs::rename(from, to)?;
+                fs::rename(temporary, from)?;
+                Ok(())
+            },
+            |_| {
+                fs::write(slot.join("outcome.json"), b"incomplete record")?;
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            repair_identity(&slot.join("bundle")).unwrap(),
+            original.identity
+        );
+        let saved = repair_records::discover(dir.path(), "fixture.app", "App.app").unwrap();
+        assert_eq!(saved.disposition, crate::RepairDisposition::Uncertain);
+        assert_eq!(saved.location, Some(slot));
     }
 
     #[test]

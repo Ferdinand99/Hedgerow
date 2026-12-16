@@ -898,35 +898,6 @@ impl Ctx {
         .map_err(OpError::from)
     }
 
-    pub(crate) async fn repair_notice_action(
-        self: &Arc<Self>,
-        id: &AppId,
-        reveal: bool,
-    ) -> Result<(), OpError> {
-        let (app, _) = self.app_entry(id)?;
-        let platform = self.platform.clone();
-        // macOS discovers the record from its signed application identifier and known
-        // application folders, even if the live bundle cannot currently be detected.
-        let installed = if self.target == Some(Target::MacUniversal) {
-            None
-        } else {
-            self.detect_one(&app).await?
-        };
-        let notice = self
-            .blocking(OPEN_TIMEOUT, move || {
-                if reveal {
-                    platform.reveal_repair(&app, installed.as_ref())?;
-                }
-                platform.repair_notice(&app, installed.as_ref())
-            })
-            .await??;
-        self.send(Event::RepairNotice {
-            id: id.clone(),
-            notice,
-        });
-        Ok(())
-    }
-
     pub(crate) async fn reveal(
         self: &Arc<Self>,
         id: &AppId,
