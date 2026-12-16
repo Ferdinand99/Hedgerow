@@ -20,6 +20,90 @@ const ASIDE_WIDTH: f32 = 300.0;
 const SHOT_HEIGHT: f32 = 250.0;
 
 impl RootView {
+    fn render_repair_notice(&self, id: &AppId, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use hedgerow_backend::RepairDisposition as Kind;
+        let model = self.model.read(cx);
+        let notice = model.repair_notices.get(id)?.clone();
+        let mac = model.state.as_ref().and_then(|state| state.target)
+            == Some(hedgerow_core::Target::MacUniversal);
+        let key = match notice.disposition {
+            Kind::OriginalRetained => "repair.original_retained",
+            Kind::CandidateRetained => "repair.candidate_retained",
+            Kind::OriginalRestored => "repair.original_restored",
+            Kind::Uncertain => "repair.outcome_uncertain",
+            Kind::PlacementConfirmedCleanupPending => "repair.placed_cleanup",
+            Kind::UnfinishedStaging => "repair.staging_cleanup",
+            Kind::RetiredResidue => "repair.retired_cleanup",
+        };
+        let check = id.clone();
+        let reveal = id.clone();
+        Some(
+            div()
+                .id("repair-notice")
+                .role(Role::Group)
+                .aria_label(t(self.locale, key))
+                .mx(px(PAD))
+                .mt(px(12.0))
+                .p(px(12.0))
+                .rounded(px(10.0))
+                .bg(self.theme.card)
+                .border_1()
+                .border_color(self.theme.line)
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(t(self.locale, key))
+                .when_some(notice.location.as_ref(), |panel, path| {
+                    panel.child(
+                        div()
+                            .text_color(self.theme.text_secondary)
+                            .truncate()
+                            .child(path.display().to_string()),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .when(mac && notice.location.is_some(), |row| {
+                            row.child(
+                                button(
+                                    "repair-reveal",
+                                    t(self.locale, "repair.finder"),
+                                    ButtonKind::Plain,
+                                    true,
+                                    36.0,
+                                    &self.theme,
+                                )
+                                .debug_selector(|| "repair-reveal".into())
+                                .on_click(cx.listener(
+                                    move |root, _, _, cx| {
+                                        root.send(Command::RevealRepairNotice(reveal.clone()), cx)
+                                    },
+                                )),
+                            )
+                        })
+                        .child(
+                            button(
+                                "repair-check",
+                                t(self.locale, "repair.check_copy"),
+                                ButtonKind::Plain,
+                                true,
+                                36.0,
+                                &self.theme,
+                            )
+                            .on_click(cx.listener(
+                                move |root, _, _, cx| {
+                                    root.send(Command::CheckRepairNotice(check.clone()), cx)
+                                },
+                            )),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     pub(crate) fn render_app_page(
         &mut self,
         id: &AppId,
@@ -488,6 +572,7 @@ impl RootView {
             .flex_col()
             .overflow_y_scroll()
             .child(header)
+            .children(self.render_repair_notice(id, cx))
             .when_some(crate::favorites::contains(id, cx), |page, favorite| {
                 let id = id.clone();
                 page.child(

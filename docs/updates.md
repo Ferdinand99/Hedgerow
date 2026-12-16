@@ -292,3 +292,23 @@ Repeat with `nimble-newt` and the appropriate release. The reader pins all 18 PD
 8125 notices for Partridge in exact case and order and never replaces those files.
 Shared signed-comment vectors cover the tab-delimited metadata, exact values, limits
 and rejection of duplicate fields in the draft verifier and launcher.
+
+### Retained macOS copies and Windows cleanup notices
+
+The macOS confirmation warns that the destination volume must fit an unpacked bundle and
+that a repair keeps one full copy. After signature verification and before any extraction,
+Hedgerow measures the expanded archive with bounded reads and checks the destination volume
+with an allocation allowance. Filesystem allocation can still change after this check.
+
+A reserved private directory beside the app prevents a second retained copy even after a
+restart. A small local record binds the app and both bundle identities. The app's details page
+shows whether the original was saved, the candidate was retained before exchange, the original
+was restored, or the outcome is uncertain. Finder opens only a checked recovery location.
+Hedgerow does not recursively delete recovery copies. Keep an uncertain copy for inspection.
+
+On Windows, exact stage and retirement slots carry a record binding their directory identity
+to the detected installation and app. A known residual slot is reported without scanning or
+deleting neighboring files. When live files, permissions and registration still verify after
+a cleanup failure, the operation reports confirmed placement and the details show that cleanup
+remains. Unconfirmed placement remains an error. A foreign entry or failed identity check
+prevents cleanup from erasing the evidence.

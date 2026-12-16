@@ -1064,6 +1064,17 @@ impl crate::types::Platform for WindowsPlatform {
         self.install_checked(app, artifact, None, &run_and_wait, true)
     }
 
+    fn repair_notice(
+        &self,
+        app: &AppEntry,
+        installed: Option<&Installation>,
+    ) -> Result<Option<crate::RepairNotice>, PlatformError> {
+        match installed {
+            Some(existing) => crate::winrepair::native::notice(app, existing),
+            None => Ok(None),
+        }
+    }
+
     fn repair_windows(
         &self,
         app: &AppEntry,

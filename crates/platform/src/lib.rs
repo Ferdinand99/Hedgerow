@@ -26,7 +26,9 @@ pub mod windows_msix;
 pub mod windows_registry;
 pub mod winrepair;
 
-pub use types::{InstallKind, Installation, Managed, Platform, PlatformError};
+pub use types::{
+    InstallKind, Installation, Managed, Platform, PlatformError, RepairDisposition, RepairNotice,
+};
 
 use hedgerow_catalog::AppEntry;
 use hedgerow_core::VerifiedArtifact;

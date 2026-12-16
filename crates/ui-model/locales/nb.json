@@ -379,5 +379,17 @@
   "repair.check_bundle": "Se etter signert reparasjon",
   "repair.check_interrupted": "Se etter og gjenopprett avbrutt reparasjon",
   "repair.older_offer": "Oppdater til versjonen i katalogen for å se etter en signert reparasjonspakke. En avbrutt reparasjon kan fortsatt gjenopprettes.",
-  "repair.no_interruption": "Fant ingen avbrutt reparasjon."
+  "repair.no_interruption": "Fant ingen avbrutt reparasjon.",
+  "repair.previous_copy": "Det finnes fortsatt en kopi fra forrige reparasjon. Se over gjenopprettingsinformasjonen før du prøver igjen.",
+  "repair.original_retained": "Reparasjonen er fullført. Den opprinnelige appen er beholdt som redningskopi.",
+  "repair.candidate_retained": "Erstatningen ble ikke installert. Den klargjorte kopien er beholdt.",
+  "repair.original_restored": "Reparasjonen mislyktes, og den opprinnelige appen er satt tilbake. Den klargjorte kopien er beholdt.",
+  "repair.outcome_uncertain": "Hedgerow kunne ikke bekrefte utfallet av reparasjonen. La gjenopprettingsfilene ligge.",
+  "repair.placed_cleanup": "Hedgerow har bekreftet den reparerte appen. Noen reparasjonsfiler må fortsatt ses over.",
+  "repair.staging_cleanup": "En klargjøringsmappe fra en avbrutt reparasjon ligger igjen. Klargjøringen endret ikke installasjonen.",
+  "repair.retired_cleanup": "En avsluttet reparasjon har etterlatt gjenopprettingsfiler som må ses over.",
+  "repair.finder": "Vis gjenopprettingsfilene i Finder",
+  "repair.check_copy": "Sjekk gjenopprettingsfilene igjen",
+  "repair.mac_space": "Appvolumet må ha plass til den utpakkede erstatningen. Hedgerow beholder én redningskopi og stopper nye reparasjoner så lenge kopien finnes.",
+  "repair.no_active_with_leftovers": "Fant ingen aktiv reparasjon. Se gjenopprettingsinformasjonen for filer som ligger igjen på enheten."
 }

@@ -40,6 +40,7 @@ pub use deps::UrlMap;
 pub use deps::{default_data_dir, AppDeps};
 pub use errors::{OpError, OpErrorKind};
 pub use hedgerow_platform::winrepair::repository as windows_repair_repository;
+pub use hedgerow_platform::{RepairDisposition, RepairNotice};
 pub use images::{is_acceptable_png, png_size, ImageCache, MAX_IMAGE_BYTES, MAX_IMAGE_SIDE};
 pub use instance::{acquire_instance_lock, acquire_instance_lock_waiting, InstanceLock};
 pub use ops::is_homepage_url;
@@ -112,6 +113,8 @@ pub enum Command {
     RetryUpdates,
     Repair(AppUpdate),
     RecoverWindowsRepair(AppId),
+    CheckRepairNotice(AppId),
+    RevealRepairNotice(AppId),
     Reveal(AppId),
     Uninstall(AppId),
     Open(AppId),
@@ -210,6 +213,10 @@ pub enum Event {
     },
     AppOfferChanged(AppId),
     RepairRecoveryAbsent(AppId),
+    RepairNotice {
+        id: AppId,
+        notice: Option<RepairNotice>,
+    },
     AppOpened(AppId),
     QuickOpenFinished {
         request: u64,

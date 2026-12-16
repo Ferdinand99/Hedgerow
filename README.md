@@ -60,8 +60,16 @@ If Windows repair is interrupted, choose **Check for and recover an interrupted 
 Hedgerow verifies the saved signed payload and journal for the original release before settling
 the operation. Recovery can work offline and after the catalog offers a newer app version, when
 the locally verified catalog can still authenticate the original app key and installation. It retains recovery
-files if the original or the replacement cannot be identified. macOS retains the original bundle in a recovery folder beside the app, including after a
-verified repair. Once the app is confirmed to work, the saved bundle can be removed manually.
+files if the original or the replacement cannot be identified. On macOS the repair confirmation explains the extra storage. Hedgerow checks space for the
+unpacked archive on the app volume and retains one full copy per app. Open the app details to see
+whether the saved copy is the original or the staged candidate, whether the original was restored,
+or whether the result is uncertain. The Finder button shows the checked location, including after
+reopening Hedgerow. Review the files before manually removing any confirmed copy. Another repair
+stays blocked while a copy remains. Leave uncertain recovery files in place.
+
+Windows app details distinguish a verified placement with cleanup left over from an unsuccessful
+repair. A previously abandoned stage or retirement directory can also be listed when its local
+repair record identifies it. Hedgerow leaves unrelated lookalike folders untouched.
 
 ## Updating apps
 

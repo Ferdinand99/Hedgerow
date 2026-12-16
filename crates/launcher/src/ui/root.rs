@@ -441,6 +441,16 @@ impl RootView {
             crate::personal_home::read(id.clone(), &news, cx);
         }
         self.go(Page::App(id.clone()), cx);
+        let model = self.model.read(cx);
+        let target = model.state.as_ref().and_then(|state| state.target);
+        if target == Some(hedgerow_core::Target::MacUniversal)
+            || (target == Some(hedgerow_core::Target::WindowsX64)
+                && model.card(id).is_some_and(|app| {
+                    hedgerow_backend::windows_repair_repository(&app.entry).is_some()
+                }))
+        {
+            self.send(Command::CheckRepairNotice(id.clone()), cx);
+        }
     }
 
     pub fn on_open_website(&mut self, id: &AppId, cx: &mut Context<Self>) {
@@ -558,6 +568,7 @@ impl RootView {
     pub(crate) fn on_repair_recovery_requested(&mut self, id: &AppId, cx: &mut Context<Self>) {
         self.menu = None;
         if self.can_check_repair_recovery(id, cx) {
+            self.go(Page::App(id.clone()), cx);
             self.send(Command::RecoverWindowsRepair(id.clone()), cx);
         }
         cx.notify();
@@ -566,6 +577,9 @@ impl RootView {
     pub(crate) fn on_repair_requested(&mut self, id: &AppId, cx: &mut Context<Self>) {
         self.menu = None;
         let app = self.repair_candidate(id, cx);
+        if app.is_some() {
+            self.go(Page::App(id.clone()), cx);
+        }
         self.model.update(cx, |model, cx| {
             if let Some(app) = app {
                 model.sheet = Some(Sheet::ConfirmRepair(app));

@@ -95,6 +95,7 @@ pub struct LauncherModel {
     /// Apps that are being removed.
     pub uninstalling: HashSet<AppId>,
     pub update_queue: UpdateQueue,
+    pub repair_notices: HashMap<AppId, hedgerow_backend::RepairNotice>,
     queue_requested: Option<HashSet<AppId>>,
     pub restart_requested: bool,
     pub toasts: Vec<Toast>,
@@ -170,6 +171,7 @@ impl LauncherModel {
             requested_updates: HashMap::new(),
             uninstalling: HashSet::new(),
             update_queue: UpdateQueue::default(),
+            repair_notices: HashMap::new(),
             queue_requested: None,
             restart_requested: false,
             toasts: Vec::new(),
@@ -519,9 +521,21 @@ impl LauncherModel {
                 }
             }
             Event::AppOpened(id) => crate::personal_home::opened(id, cx),
+            Event::RepairNotice { id, notice } => {
+                if let Some(notice) = notice {
+                    self.repair_notices.insert(id, notice);
+                } else {
+                    self.repair_notices.remove(&id);
+                }
+            }
             Event::RepairRecoveryAbsent(id) => {
                 self.finish(&id);
-                self.push_toast(t(self.locale, "repair.no_interruption").into(), cx);
+                let key = if self.repair_notices.contains_key(&id) {
+                    "repair.no_active_with_leftovers"
+                } else {
+                    "repair.no_interruption"
+                };
+                self.push_toast(t(self.locale, key).into(), cx);
                 self.restart_if_free();
             }
             Event::AppOfferChanged(id) => {

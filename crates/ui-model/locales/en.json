@@ -379,5 +379,17 @@
   "repair.check_bundle": "Check for signed repair",
   "repair.check_interrupted": "Check for and recover an interrupted repair",
   "repair.older_offer": "Update to the version shown in the catalog to check for a signed repair package. An interrupted repair can still be recovered.",
-  "repair.no_interruption": "No interrupted repair was found."
+  "repair.no_interruption": "No interrupted repair was found.",
+  "repair.previous_copy": "A previous repair copy still exists. Review the recovery details before repairing again.",
+  "repair.original_retained": "Repair completed. The original app is kept as a recovery copy.",
+  "repair.candidate_retained": "The replacement was not installed. The staged candidate was kept.",
+  "repair.original_restored": "Repair failed and the original app was restored. The staged candidate was kept.",
+  "repair.outcome_uncertain": "Hedgerow could not confirm the repair outcome. Keep the recovery files in place.",
+  "repair.placed_cleanup": "Hedgerow confirmed the repaired app. Some repair files still need attention.",
+  "repair.staging_cleanup": "An unfinished staging folder from a repair remains. The installation was not changed by that stage.",
+  "repair.retired_cleanup": "A settled repair left recovery files that need attention.",
+  "repair.finder": "Show recovery files in Finder",
+  "repair.check_copy": "Check recovery files again",
+  "repair.mac_space": "The app volume needs room for the unpacked replacement. Hedgerow keeps one recovery copy and stops further repairs while that copy exists.",
+  "repair.no_active_with_leftovers": "No active repair was found. See the recovery details for files left on this device."
 }

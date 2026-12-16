@@ -158,6 +158,46 @@ impl<R: Read> Read for LimitedRead<R> {
     }
 }
 
+/// Bounds and measures the expanded contents of an already verified bundle archive without
+/// writing it. The estimate includes per-entry allocation and a fixed metadata allowance.
+pub fn app_bundle_space<R: Read>(tar_gz: R, limits: ExtractLimits) -> Result<u64, ArchiveError> {
+    let tripped = Rc::new(Cell::new(false));
+    let stream = LimitedRead {
+        inner: GzDecoder::new(BufReader::with_capacity(64 * 1024, tar_gz)),
+        left: limits
+            .max_total_bytes
+            .saturating_add((limits.max_entries as u64).saturating_mul(STREAM_ALLOWANCE_PER_ENTRY))
+            .saturating_add(STREAM_ALLOWANCE_FIXED),
+        tripped: Rc::clone(&tripped),
+    };
+    let read_error = |error| {
+        if tripped.get() {
+            ArchiveError::TooLarge
+        } else {
+            io_err(error)
+        }
+    };
+    let mut archive = tar::Archive::new(stream);
+    let mut bytes = 0u64;
+    let mut count = 0u64;
+    for entry in archive.entries().map_err(read_error)? {
+        let entry = entry.map_err(read_error)?;
+        count += 1;
+        if count > limits.max_entries as u64 {
+            return Err(ArchiveError::TooManyEntries);
+        }
+        bytes = bytes
+            .checked_add(entry.size())
+            .ok_or(ArchiveError::TooLarge)?;
+        if bytes > limits.max_total_bytes {
+            return Err(ArchiveError::TooLarge);
+        }
+    }
+    Ok(bytes
+        .saturating_add(count.saturating_mul(STREAM_ALLOWANCE_PER_ENTRY))
+        .saturating_add(STREAM_ALLOWANCE_FIXED))
+}
+
 /// Unpacks the `.tar.gz` in `tar_gz` into `staging` and gives the path of the bundle,
 /// `staging/<app_name>`.
 ///

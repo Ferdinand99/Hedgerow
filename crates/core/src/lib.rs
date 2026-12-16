@@ -40,7 +40,7 @@ pub mod license;
 pub mod net;
 pub mod status;
 
-pub use archive::{extract_app_bundle, ArchiveError, ExtractLimits};
+pub use archive::{app_bundle_space, extract_app_bundle, ArchiveError, ExtractLimits};
 pub use artifact::{
     check_artifact_metadata, signed_file_name_hint, verify_artifact, ArtifactError, ArtifactKind,
     VerifiedArtifact, MAX_ARTIFACT_BYTES,

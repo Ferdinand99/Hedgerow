@@ -421,7 +421,22 @@ impl RootView {
                         "repair.title",
                         &[("app", &name), ("version", &version)],
                     ),
-                    t(locale, "repair.explain").into(),
+                    if self
+                        .model
+                        .read(cx)
+                        .state
+                        .as_ref()
+                        .and_then(|state| state.target)
+                        == Some(hedgerow_core::Target::MacUniversal)
+                    {
+                        format!(
+                            "{} {}",
+                            t(locale, "repair.explain"),
+                            t(locale, "repair.mac_space")
+                        )
+                    } else {
+                        t(locale, "repair.explain").into()
+                    },
                     vec![
                         track(cancel, &safe).into_any_element(),
                         track(confirm, &other).into_any_element(),

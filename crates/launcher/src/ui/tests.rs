@@ -4213,3 +4213,32 @@ fn caret_only_navigation_keeps_the_quick_launch_selection(cx: &mut TestAppContex
         matches!(commands.as_slice(), [Command::QuickOpen { id, .. }] if Some(id) == selected.as_ref())
     );
 }
+
+#[gpui::test]
+fn repair_notice_is_rediscovered_without_sending_a_path_to_finder(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Locale::Nb);
+    let mut installed = state();
+    installed.target = Some(Target::MacUniversal);
+    h.push(Event::State(installed));
+    let app = id("patient-partridge");
+    h.root(|root, cx| root.on_open_detail(&app, cx));
+    assert_eq!(h.sent(), [Command::CheckRepairNotice(app.clone())]);
+    let copy = PathBuf::from("/Applications/.hedgerow-repair-fixture/bundle");
+    h.push(Event::RepairNotice {
+        id: app.clone(),
+        notice: Some(hedgerow_backend::RepairNotice {
+            disposition: hedgerow_backend::RepairDisposition::OriginalRetained,
+            location: Some(copy.clone()),
+        }),
+    });
+    h.draw();
+    assert_eq!(
+        h.model
+            .read_with(h.cx, |model, _| model.repair_notices[&app].location.clone()),
+        Some(copy)
+    );
+    let button = h.cx.debug_bounds("repair-reveal").unwrap();
+    h.cx.simulate_click(button.center(), gpui::Modifiers::default());
+    h.cx.run_until_parked();
+    assert_eq!(h.sent(), [Command::RevealRepairNotice(app)]);
+}

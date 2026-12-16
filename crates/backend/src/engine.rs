@@ -1078,6 +1078,17 @@ impl Ctx {
             }
             Command::RetryUpdates => ctx.start_updates(None),
             Command::StopUpdates => ctx.stop_updates(),
+            Command::CheckRepairNotice(ref id) | Command::RevealRepairNotice(ref id) => {
+                let id = id.clone();
+                let reveal = matches!(command, Command::RevealRepairNotice(_));
+                tokio::spawn(async move {
+                    if let Err(err) = ctx.repair_notice_action(&id, reveal).await {
+                        if reveal {
+                            ctx.send(Event::AppActionRejected { id, err });
+                        }
+                    }
+                });
+            }
             Command::Repair(app) => Self::run_op(ctx, app.id, Op::Repair(app.version)),
             Command::RecoverWindowsRepair(id) => Self::run_op(ctx, id, Op::RecoverWindowsRepair),
             Command::Reveal(id) => Self::run_op(ctx, id, Op::Reveal),
@@ -1115,6 +1126,7 @@ impl Ctx {
         );
         let opening_link = matches!(op, Op::OpenHomepage);
         let recovery = matches!(op, Op::RecoverWindowsRepair);
+        let repair = recovery || matches!(op, Op::Repair(_));
         let opening_app = matches!(op, Op::Open | Op::QuickOpen(_));
         let request = match &op {
             Op::QuickOpen(request) => Some(*request),
@@ -1208,6 +1220,9 @@ impl Ctx {
                     "the operation failed unexpectedly: {e}"
                 )))
             });
+            if repair {
+                let _ = ctx.repair_notice_action(&id, false).await;
+            }
             if opening_link {
                 if let Err(err) = result {
                     ctx.send(Event::LinkFailed { id: Some(id), err });
