@@ -45,6 +45,8 @@ shoot updates-queue-en queue updates grid en
 shoot updates-queue-nb queue updates grid nb
 shoot updates-queue-partial-en queue-partial updates grid en
 shoot updates-queue-partial-nb queue-partial updates grid nb
+shoot repair-confirmed repair-confirmed app:nimble-newt grid en
+shoot repair-uncertain repair-uncertain app:nimble-newt grid en
 shoot app-page catalog app:patient-partridge grid en
 shoot app-page-nb catalog app:nimble-newt grid nb
 shoot app-page-managed catalog app:wise-wren grid en

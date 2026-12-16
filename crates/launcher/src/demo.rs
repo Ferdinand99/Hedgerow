@@ -5,6 +5,7 @@
 //! - `overview`: the Updates page with two offers, download sizes, and an externally managed app
 //! - `queue`: two offers to queue, with the second app needing a retry the first time
 //! - `queue-partial`: one app updated and one waiting for a retry, ready to photograph
+//! - `repair-confirmed`, `repair-uncertain`: macOS recovery details with two verification outcomes
 //! - `installing`: an update downloading at 62 %, with the bar at the bottom
 //! - `carousel`: eight news slides
 //! - `empty`: nothing installed and no news (the welcome banner)
@@ -29,7 +30,7 @@ use std::time::{Duration, Instant};
 use hedgerow_backend::{
     AppCard, AppUpdate, BackendHandle, CatalogInfo, CatalogSource, Command, Event,
     InstallSelection, LauncherState, OpError, OpErrorKind, OpEvent, QueueItem, QueueItemStatus,
-    SelfUpdateState, UpdateQueue, HEDGEROW_ILLUSTRATION_URL,
+    RepairDisposition, RepairNotice, SelfUpdateState, UpdateQueue, HEDGEROW_ILLUSTRATION_URL,
 };
 use hedgerow_catalog::{AppEntry, AppId, Freshness, NewsItem};
 use hedgerow_core::{app_view, AppStatus, InstallKind, Installation, Managed, Offer, Target};
@@ -66,9 +67,10 @@ pub fn requested() -> Option<DemoRequest> {
     let page = std::env::var("HEDGEROW_DEMO_PAGE")
         .ok()
         .filter(|s| !s.is_empty())
-        .or_else(|| {
-            matches!(scenario.as_str(), "overview" | "queue" | "queue-partial")
-                .then(|| "updates".to_string())
+        .or_else(|| match scenario.as_str() {
+            "overview" | "queue" | "queue-partial" => Some("updates".into()),
+            "repair-confirmed" | "repair-uncertain" => Some("app:nimble-newt".into()),
+            _ => None,
         });
     Some(DemoRequest {
         scenario,
@@ -558,8 +560,24 @@ pub(crate) fn clock() -> Timestamp {
     "2026-12-14T14:05:00Z".parse().expect("a demo time")
 }
 
+fn demo_repair_notice(scenario: &str) -> Option<RepairNotice> {
+    let disposition = match scenario {
+        "repair-confirmed" => RepairDisposition::OriginalRetained,
+        "repair-uncertain" => RepairDisposition::Uncertain,
+        _ => return None,
+    };
+    Some(RepairNotice {
+        disposition,
+        location: Some("/Applications/.hedgerow-repair-demo".into()),
+    })
+}
+
 fn state(scenario: &str, checked_at: Timestamp) -> LauncherState {
-    let target = target();
+    let target = if demo_repair_notice(scenario).is_some() {
+        Some(Target::MacUniversal)
+    } else {
+        target()
+    };
     let (freshness, source, last_error) = match scenario {
         "expired" => (
             Freshness::Expired,
@@ -668,6 +686,16 @@ pub fn start(scenario: &str) -> BackendHandle {
             send_pictures(&dir, &event_tx, APPS);
             let pp = hedgerow_catalog::AppId::new("patient-partridge").expect("an id");
             let nn = hedgerow_catalog::AppId::new("nimble-newt").expect("an id");
+            let recovery = demo_repair_notice(&scenario);
+            let send_recovery = || {
+                let _ = event_tx.try_send(Event::RepairNotice {
+                    id: nn.clone(),
+                    result: Ok(recovery.clone()),
+                });
+            };
+            if recovery.is_some() {
+                send_recovery();
+            }
             let mut launcher_state = SelfUpdateState::Idle;
             let self_events = |launcher_state: &mut SelfUpdateState, state: SelfUpdateState| {
                 *launcher_state = state.clone();
@@ -761,6 +789,14 @@ pub fn start(scenario: &str) -> BackendHandle {
                         {
                             let _ = event_tx.try_send(Event::AppOpened(id.clone()));
                         }
+                        continue;
+                    }
+                    Command::ObserveRepairNotice(id)
+                    | Command::CheckRepairNotice(id)
+                    | Command::RevealRepairNotice(id)
+                        if id == &nn && recovery.is_some() =>
+                    {
+                        send_recovery();
                         continue;
                     }
                     Command::RecoverWindowsRepair(id) => {
@@ -1109,6 +1145,41 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 Err(err) => panic!("the demo stopped: {err}"),
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_demo_returns_both_outcomes_without_accessing_a_real_folder() {
+        for (scenario, disposition) in [
+            ("repair-confirmed", RepairDisposition::OriginalRetained),
+            ("repair-uncertain", RepairDisposition::Uncertain),
+        ] {
+            let handle = start(scenario);
+            assert_eq!(
+                next_state(&handle.events).target,
+                Some(Target::MacUniversal)
+            );
+            let app = AppId::new("nimble-newt").unwrap();
+            let assert_notice = || loop {
+                if let Event::RepairNotice { id, result } = next_event(&handle.events) {
+                    assert_eq!(id, app);
+                    let notice = result.unwrap().unwrap();
+                    assert_eq!(notice.disposition, disposition);
+                    assert_eq!(
+                        notice.location,
+                        Some("/Applications/.hedgerow-repair-demo".into())
+                    );
+                    break;
+                }
+            };
+            assert_notice();
+            for command in [
+                Command::ObserveRepairNotice(app.clone()),
+                Command::RevealRepairNotice(app.clone()),
+            ] {
+                handle.commands.try_send(command).unwrap();
+                assert_notice();
             }
         }
     }
