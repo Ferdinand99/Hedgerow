@@ -331,7 +331,7 @@ impl Drop for OpGuard {
                 })
         };
         if let Some(lookup) = lookup {
-            self.ctx.spawn_repair_notice(lookup, false);
+            self.ctx.spawn_repair_notice(lookup, None);
         }
     }
 }
@@ -631,22 +631,28 @@ impl Ctx {
         *request
     }
 
-    fn begin_repair_notice(&self, id: &AppId) -> Option<(AppEntry, u64, u64)> {
+    fn begin_repair_notice(&self, id: &AppId, automatic: bool) -> Option<(AppEntry, u64, u64)> {
         let busy = self.lock_busy();
         let mut shared = self.lock_shared();
-        if busy
-            .apps
-            .get(id)
-            .is_some_and(|kind| *kind != ReservationKind::Open)
-        {
-            self.send(Event::AppActionRejected {
-                id: id.clone(),
-                err: OpError::new(
-                    OpErrorKind::Busy,
-                    "the repair status cannot be checked while the app is changing",
-                ),
-            });
-            return None;
+        match busy.apps.get(id) {
+            None | Some(ReservationKind::Open) => {}
+            Some(kind) if automatic => {
+                self.clear_repair_notice(&mut shared, id);
+                if *kind != ReservationKind::Repair {
+                    shared.deferred_repair_notices.insert(id.clone());
+                }
+                return None;
+            }
+            Some(_) => {
+                self.send(Event::AppActionRejected {
+                    id: id.clone(),
+                    err: OpError::new(
+                        OpErrorKind::Busy,
+                        "the repair status cannot be checked while the app is changing",
+                    ),
+                });
+                return None;
+            }
         }
         self.begin_repair_notice_locked(&mut shared, id)
     }
@@ -717,7 +723,11 @@ impl Ctx {
         self.begin_repair_notice_locked(&mut shared, id)
     }
 
-    fn spawn_repair_notice(self: &Arc<Self>, lookup: (AppEntry, u64, u64), reveal: bool) {
+    fn spawn_repair_notice(
+        self: &Arc<Self>,
+        lookup: (AppEntry, u64, u64),
+        reveal: Option<Arc<OpGuard>>,
+    ) {
         let ctx = self.clone();
         tokio::spawn(async move { ctx.repair_notice_action(lookup, reveal).await });
     }
@@ -739,7 +749,11 @@ impl Ctx {
         .map_err(OpError::from)
     }
 
-    async fn repair_notice_action(self: &Arc<Self>, lookup: (AppEntry, u64, u64), reveal: bool) {
+    async fn repair_notice_action(
+        self: &Arc<Self>,
+        lookup: (AppEntry, u64, u64),
+        reveal: Option<Arc<OpGuard>>,
+    ) {
         let (app, target, request) = lookup;
         let current = |busy: &Busy, shared: &Shared| {
             shared.detection_revision(&app, self.target) == Some(target)
@@ -749,27 +763,22 @@ impl Ctx {
                     .get(&app.id)
                     .is_none_or(|kind| *kind == ReservationKind::Open)
         };
-        let result = if reveal {
-            match self.acquire(&app.id, ReservationKind::Open, false) {
-                Ok((guard, _)) => {
-                    {
-                        let busy = self.lock_busy();
-                        let shared = self.lock_shared();
-                        if !current(&busy, &shared) {
-                            return;
-                        }
-                    }
-                    let platform = self.platform.clone();
-                    let entry = app.clone();
-                    self.blocking(Duration::from_secs(30), move || {
-                        let _guard = guard;
-                        platform.reveal_repair(&entry)
-                    })
-                    .await
-                    .and_then(|result| result.map(Some).map_err(OpError::from))
+        let result = if let Some(guard) = reveal {
+            {
+                let busy = self.lock_busy();
+                let shared = self.lock_shared();
+                if !current(&busy, &shared) {
+                    return;
                 }
-                Err(error) => Err(error.into()),
             }
+            let platform = self.platform.clone();
+            let entry = app.clone();
+            self.blocking(Duration::from_secs(30), move || {
+                let _guard = guard;
+                platform.reveal_repair(&entry)
+            })
+            .await
+            .and_then(|result| result.map(Some).map_err(OpError::from))
         } else {
             self.read_repair_notice(&app).await
         };
@@ -799,23 +808,14 @@ impl Ctx {
             if shared.detection_revision(app, self.target) != Some(revision) {
                 return Err(changed_detection_target());
             }
-            let observed = found.as_ref().cloned().map_err(|_| ());
-            let known = &shared.installations;
-            let changed = match &observed {
-                Ok(value) => {
-                    known.failed.contains(&app.id) || known.known.get(&app.id) != Some(value)
-                }
-                Err(()) => !known.failed.contains(&app.id),
-            };
-            shared.installations.record(&app.id, observed);
-            if changed {
-                self.observed_installation_locked(&busy, &mut shared, &app.id, found.is_ok())
-            } else {
-                None
-            }
+            shared
+                .installations
+                .record(&app.id, found.as_ref().cloned().map_err(|_| ()));
+            // Equal metadata cannot identify the directory a previous notice verified.
+            self.observed_installation_locked(&busy, &mut shared, &app.id, found.is_ok())
         };
         if let Some(lookup) = lookup {
-            self.spawn_repair_notice(lookup, false);
+            self.spawn_repair_notice(lookup, None);
         }
         found
     }
@@ -1029,7 +1029,7 @@ impl Ctx {
                 .collect::<Vec<_>>()
         };
         for lookup in lookups {
-            self.spawn_repair_notice(lookup, false);
+            self.spawn_repair_notice(lookup, None);
         }
     }
 
@@ -1327,12 +1327,27 @@ impl Ctx {
             }
             Command::RetryUpdates => ctx.start_updates(None),
             Command::StopUpdates => ctx.stop_updates(),
-            Command::CheckRepairNotice(ref id) | Command::RevealRepairNotice(ref id) => {
-                let reveal = matches!(command, Command::RevealRepairNotice(_));
-                if let Some(lookup) = ctx.begin_repair_notice(id) {
-                    ctx.spawn_repair_notice(lookup, reveal);
+            Command::ObserveRepairNotice(ref id) | Command::CheckRepairNotice(ref id) => {
+                let automatic = matches!(command, Command::ObserveRepairNotice(_));
+                if let Some(lookup) = ctx.begin_repair_notice(id, automatic) {
+                    ctx.spawn_repair_notice(lookup, None);
                 }
             }
+            Command::RevealRepairNotice(id) => match ctx.acquire(&id, ReservationKind::Open, false)
+            {
+                Ok((guard, _)) => {
+                    // Reserve before changing the notice. A refused Finder action
+                    // leaves the last verified status and never schedules a launch.
+                    let lookup = ctx.begin_repair_notice_locked(&mut ctx.lock_shared(), &id);
+                    if let Some(lookup) = lookup {
+                        ctx.spawn_repair_notice(lookup, Some(guard));
+                    }
+                }
+                Err(refusal) => ctx.send(Event::AppActionRejected {
+                    id,
+                    err: refusal.error,
+                }),
+            },
             Command::Repair(app) => Self::run_op(ctx, app.id, Op::Repair(app.version)),
             Command::RecoverWindowsRepair(id) => Self::run_op(ctx, id, Op::RecoverWindowsRepair),
             Command::Reveal(id) => Self::run_op(ctx, id, Op::Reveal),
@@ -1465,7 +1480,7 @@ impl Ctx {
             });
             let lookup = repair.then(|| ctx.repair_finished_notice(&id)).flatten();
             if let Some(lookup) = lookup {
-                ctx.repair_notice_action(lookup, false).await;
+                ctx.repair_notice_action(lookup, None).await;
             }
             if opening_link {
                 if let Err(err) = result {

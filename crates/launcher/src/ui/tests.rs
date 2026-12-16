@@ -4227,7 +4227,7 @@ fn repair_notice_is_rediscovered_without_sending_a_path_to_finder(cx: &mut TestA
     let cta = h.cx.debug_bounds("news-cta").unwrap();
     h.cx.simulate_click(cta.center(), gpui::Modifiers::default());
     h.cx.run_until_parked();
-    assert_eq!(h.sent(), [Command::CheckRepairNotice(app.clone())]);
+    assert_eq!(h.sent(), [Command::ObserveRepairNotice(app.clone())]);
     let copy = PathBuf::from("/Applications/.hedgerow-repair-fixture");
     h.push(Event::RepairNotice {
         id: app.clone(),
@@ -4247,6 +4247,14 @@ fn repair_notice_is_rediscovered_without_sending_a_path_to_finder(cx: &mut TestA
     h.cx.simulate_click(button.center(), gpui::Modifiers::default());
     h.cx.run_until_parked();
     assert_eq!(h.sent(), [Command::RevealRepairNotice(app.clone())]);
+
+    h.push(Event::AppActionRejected {
+        id: app.clone(),
+        err: OpError::new(OpErrorKind::Busy, "busy fixture"),
+    });
+    h.draw();
+    assert!(h.cx.debug_bounds("repair-move-folder").is_some());
+    assert!(h.cx.debug_bounds("repair-reveal").is_some());
 
     h.push(Event::RepairNotice {
         id: app.clone(),

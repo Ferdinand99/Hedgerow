@@ -449,7 +449,7 @@ impl RootView {
                     hedgerow_backend::windows_repair_repository(&app.entry).is_some()
                 }))
         {
-            self.send(Command::CheckRepairNotice(id.clone()), cx);
+            self.send(Command::ObserveRepairNotice(id.clone()), cx);
         }
     }
 

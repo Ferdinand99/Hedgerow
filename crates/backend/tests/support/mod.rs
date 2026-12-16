@@ -280,6 +280,7 @@ pub struct FakeInner {
     pub repair_notice: Mutex<Option<hedgerow_backend::RepairNotice>>,
     pub repair_notice_hook: Mutex<Option<Arc<RepairNoticeHook>>>,
     pub reveal_notice: Mutex<Option<hedgerow_backend::RepairNotice>>,
+    pub reveal_calls: AtomicUsize,
     pub repair_preflight_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     pub repair_pending: AtomicBool,
     pub repair_stage_blocked: AtomicBool,
@@ -440,6 +441,7 @@ impl Platform for Fake {
         &self,
         _app: &hedgerow_catalog::AppEntry,
     ) -> Result<hedgerow_backend::RepairNotice, PlatformError> {
+        self.0.reveal_calls.fetch_add(1, Ordering::SeqCst);
         self.0
             .reveal_notice
             .lock()

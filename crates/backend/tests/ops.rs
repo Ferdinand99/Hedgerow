@@ -603,6 +603,24 @@ async fn a_scan_supersedes_a_held_windows_repair_notice_after_disappearance_or_d
 
 #[tokio::test]
 async fn open_invalidates_visible_and_pending_notices_when_it_supersedes_a_scan() {
+    assert_action_invalidates_notice(Command::Open(id(NN)), true).await;
+}
+
+#[tokio::test]
+async fn open_quick_open_and_reveal_invalidate_notices_after_a_same_version_replacement() {
+    for command in [
+        Command::Open(id(NN)),
+        Command::QuickOpen {
+            id: id(NN),
+            request: 17,
+        },
+        Command::Reveal(id(NN)),
+    ] {
+        assert_action_invalidates_notice(command, false).await;
+    }
+}
+
+async fn assert_action_invalidates_notice(command: Command, removed: bool) {
     use hedgerow_backend::{RepairDisposition, RepairNotice};
 
     for pending in [false, true] {
@@ -615,6 +633,12 @@ async fn open_invalidates_visible_and_pending_notices_when_it_supersedes_a_scan(
             ..Options::default()
         })
         .await;
+        // This fixture needs a Mac offer after external removal. The default
+        // fixture publishes only Windows assets.
+        w.routes.set(
+            NEWT_LATEST,
+            Reply::Ok(target_manifest(&w, Target::MacUniversal)),
+        );
         wait_state(&w.handle, |state| {
             state.update_check.status != UpdateCheckStatus::Checking
                 && state
@@ -689,13 +713,36 @@ async fn open_invalidates_visible_and_pending_notices_when_it_supersedes_a_scan(
         }));
         w.send(Command::Refresh);
         wait_for_signal(&scan_read).await;
-        w.fake.set_installation(None);
-        w.send(Command::Open(id(NN)));
-        let mut events = w.until_end(NN).await;
-        assert!(
-            matches!(events.last(), Some(Event::AppActionRejected { err, .. })
-            if err.kind == OpErrorKind::NotAvailable)
-        );
+        if removed {
+            w.fake.set_installation(None);
+        }
+        // With the same metadata the fixture still changes the next notice to
+        // Uncertain, as when a different bundle occupies the same directory.
+        w.send(command.clone());
+        let mut events = collect_until(&w.handle, |event| {
+            matches!(
+                (&command, event),
+                (_, Event::AppActionRejected { .. })
+                    | (Command::Open(_), Event::AppOpened(_))
+                    | (
+                        Command::QuickOpen { .. },
+                        Event::QuickOpenFinished { request: 17, .. }
+                    )
+            )
+        })
+        .await;
+        assert!(match (&command, events.last()) {
+            (Command::Open(_), Some(Event::AppActionRejected { err, .. })) if removed => {
+                err.kind == OpErrorKind::NotAvailable
+            }
+            (Command::Open(_), Some(Event::AppOpened(app))) => app == &id(NN),
+            (Command::QuickOpen { .. }, Some(Event::QuickOpenFinished { result: Ok(()), .. })) =>
+                true,
+            // The fake has no native file manager. The authoritative detection
+            // still runs before the platform Reveal is refused.
+            (Command::Reveal(_), Some(Event::AppActionRejected { id: app, .. })) => app == &id(NN),
+            _ => false,
+        });
         if !events
             .iter()
             .any(|event| matches!(event, Event::RepairNotice { .. }))
@@ -720,7 +767,14 @@ async fn open_invalidates_visible_and_pending_notices_when_it_supersedes_a_scan(
             state.update_check.status != UpdateCheckStatus::Checking
         })
         .await;
-        assert_eq!(refreshed.apps[0].view.status, AppStatus::NotInstalled);
+        if removed {
+            assert_eq!(refreshed.apps[0].view.status, AppStatus::NotInstalled);
+        } else {
+            assert!(matches!(&refreshed.apps[0].view.status,
+                AppStatus::UpdateAvailable { installed, latest }
+                    if installed == &ver("1.2.2") && latest == &ver("1.2.3")
+            ));
+        }
         if pending {
             release_notice.send(()).unwrap();
             wait_for_signal(&notice_finished).await;
@@ -780,16 +834,7 @@ async fn scans_during_a_download_recheck_once_after_success_cancellation_or_fail
             })
         ));
 
-        let started = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        w.routes.set(
-            "/dl/nimble-newt/setup.exe",
-            Reply::Held {
-                started: Arc::clone(&started),
-                release: Arc::clone(&release),
-                bytes: payload(),
-            },
-        );
+        let (started, release) = hold_app_download(&w, NN);
         if outcome == Some(OpErrorKind::Other) {
             w.fake.0.fail_install.store(true, Ordering::SeqCst);
         }
@@ -860,6 +905,184 @@ async fn scans_during_a_download_recheck_once_after_success_cancellation_or_fail
         assert_no_extra_repair_notice(&w).await;
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
+}
+
+#[tokio::test]
+async fn first_details_during_a_writer_discover_recovery_once_after_cancellation() {
+    use hedgerow_backend::{RepairDisposition, RepairNotice};
+
+    let w = World::start(Options {
+        installed: Some(nsis_user("1.2.2")),
+        ..Options::default()
+    })
+    .await;
+    wait_state(&w.handle, |state| {
+        state.update_check.status == UpdateCheckStatus::Complete
+    })
+    .await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let notice = RepairNotice {
+        disposition: RepairDisposition::RetiredResidue,
+        location: Some("/fixture/settled".into()),
+    };
+    *w.fake.0.repair_notice_hook.lock().unwrap() = Some(Arc::new({
+        let calls = Arc::clone(&calls);
+        let notice = notice.clone();
+        move |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(notice.clone()))
+        }
+    }));
+    let (started, release) = hold_app_download(&w, NN);
+    w.send(Command::Install(id(NN)));
+    wait_for_signal(&started).await;
+    w.send(Command::ObserveRepairNotice(id(NN)));
+    // A second navigation before release still schedules one read-only observation.
+    w.send(Command::ObserveRepairNotice(id(NN)));
+    let mut acknowledgements = 0;
+    while acknowledgements < 2 {
+        match next_event(&w.handle).await {
+            Event::RepairNoticeCleared(app) if app == id(NN) => acknowledgements += 1,
+            Event::RepairNotice { .. } | Event::AppActionRejected { .. } => {
+                panic!("automatic rediscovery must wait for the writer")
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    w.send(Command::Cancel(id(NN)));
+    let mut events = w.until_end(NN).await;
+    release.notify_one();
+    assert!(
+        matches!(events.last(), Some(Event::Failed { err, .. }) if err.kind == OpErrorKind::Cancelled)
+    );
+    if !events
+        .iter()
+        .any(|event| matches!(event, Event::RepairNotice { .. }))
+    {
+        events.extend(
+            collect_until(&w.handle, |event| {
+                matches!(event, Event::RepairNotice { .. })
+            })
+            .await,
+        );
+    }
+    assert!(events.iter().any(|event| matches!(
+        event, Event::RepairNotice { result: Ok(Some(actual)), .. } if actual == &notice
+    )));
+    assert_no_extra_repair_notice(&w).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+fn hold_app_download(w: &World, app: &str) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    w.routes.set(
+        &format!("/dl/{app}/setup.exe"),
+        Reply::Held {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+            bytes: payload(),
+        },
+    );
+    (started, release)
+}
+
+#[tokio::test]
+async fn finder_refusals_preserve_verified_status_and_never_defer_the_launch() {
+    use hedgerow_backend::{AppUpdate, RepairDisposition, RepairNotice};
+
+    for queue in [true, false] {
+        let w = World::start(Options {
+            installed: Some(nsis_user("1.2.2")),
+            partridge: Some(nsis_user("1.2.2")),
+            ..Options::default()
+        })
+        .await;
+        wait_state(&w.handle, |state| {
+            state.update_check.status == UpdateCheckStatus::Complete
+        })
+        .await;
+        let notice = RepairNotice {
+            disposition: RepairDisposition::OriginalRetained,
+            location: Some("/fixture/recovery".into()),
+        };
+        *w.fake.0.repair_notice.lock().unwrap() = Some(notice.clone());
+        *w.fake.0.reveal_notice.lock().unwrap() = Some(notice.clone());
+        w.send(Command::ObserveRepairNotice(id(NN)));
+        let events = collect_until(&w.handle, |event| {
+            matches!(event, Event::RepairNotice { .. })
+        })
+        .await;
+        assert!(
+            matches!(events.last(), Some(Event::RepairNotice { result: Ok(Some(actual)), .. }) if actual == &notice)
+        );
+
+        if queue {
+            let (started, release) = hold_app_download(&w, PP);
+            w.send(Command::StartUpdates(vec![AppUpdate {
+                id: id(PP),
+                version: ver("1.2.3"),
+            }]));
+            wait_for_signal(&started).await;
+            assert_finder_refused_without_touching_notice(&w).await;
+            release.notify_one();
+            collect_until(&w.handle, |event| {
+                matches!(
+                    event, Event::UpdateQueue(queue) if !queue.active && !queue.items.is_empty()
+                )
+            })
+            .await;
+            assert_no_extra_repair_notice(&w).await;
+        } else {
+            let started = Arc::new(tokio::sync::Notify::new());
+            let (release, held) = mpsc::channel();
+            let held = Mutex::new(Some(held));
+            *w.fake.0.detect_hook.lock().unwrap() = Some(Arc::new({
+                let started = Arc::clone(&started);
+                move |_, found| {
+                    let receiver = held.lock().unwrap().take();
+                    if let Some(receiver) = receiver {
+                        started.notify_one();
+                        receiver.recv_timeout(Duration::from_secs(15)).unwrap();
+                    }
+                    Ok(found)
+                }
+            }));
+            w.send(Command::Open(id(NN)));
+            wait_for_signal(&started).await;
+            assert_finder_refused_without_touching_notice(&w).await;
+            release.send(()).unwrap();
+            collect_until(&w.handle, |event| {
+                matches!(
+                    event, Event::RepairNotice { result: Ok(Some(actual)), .. } if actual == &notice
+                )
+            })
+            .await;
+            assert_no_extra_repair_notice(&w).await;
+        }
+        assert_eq!(w.fake.0.reveal_calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+async fn assert_finder_refused_without_touching_notice(w: &World) {
+    w.send(Command::RevealRepairNotice(id(NN)));
+    let events = collect_until(&w.handle, |event| {
+        matches!(
+            event,
+            Event::AppActionRejected { .. } | Event::RepairNotice { .. }
+        )
+    })
+    .await;
+    assert!(events.iter().all(|event| !matches!(
+        event,
+        Event::RepairNoticeCleared(_) | Event::RepairNotice { .. }
+    )));
+    assert!(
+        matches!(events.last(), Some(Event::AppActionRejected { id: app, err })
+        if app == &id(NN) && err.kind == OpErrorKind::Busy)
+    );
 }
 
 async fn assert_scan_loses_to_operation(command: Command, late_failure: bool, post_failure: bool) {

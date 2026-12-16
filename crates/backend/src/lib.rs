@@ -113,6 +113,8 @@ pub enum Command {
     RetryUpdates,
     Repair(AppUpdate),
     RecoverWindowsRepair(AppId),
+    /// Discover recovery status when entering app details. May wait for an app writer.
+    ObserveRepairNotice(AppId),
     CheckRepairNotice(AppId),
     RevealRepairNotice(AppId),
     Reveal(AppId),
