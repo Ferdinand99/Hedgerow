@@ -732,10 +732,10 @@ async fn assert_action_invalidates_notice(command: Command, removed: bool) {
         })
         .await;
         assert!(match (&command, events.last()) {
-            (Command::Open(_), Some(Event::AppActionRejected { err, .. })) if removed => {
-                err.kind == OpErrorKind::NotAvailable
+            (Command::Open(_), Some(Event::AppActionRejected { id: app, err })) if removed => {
+                app == &id(NN) && err.kind == OpErrorKind::NotAvailable
             }
-            (Command::Open(_), Some(Event::AppOpened(app))) => app == &id(NN),
+            (Command::Open(_), Some(Event::AppOpened(app))) if !removed => app == &id(NN),
             (Command::QuickOpen { .. }, Some(Event::QuickOpenFinished { result: Ok(()), .. })) =>
                 true,
             // The fake has no native file manager. The authoritative detection
