@@ -261,6 +261,9 @@ type DetectHook = dyn Fn(
     ) -> Result<Option<Installation>, PlatformError>
     + Send
     + Sync;
+type RepairNoticeHook = dyn Fn(Option<&Installation>) -> Result<Option<hedgerow_backend::RepairNotice>, PlatformError>
+    + Send
+    + Sync;
 type InstallHook = dyn Fn(&AppId, &Version) -> Result<(), PlatformError> + Send + Sync;
 
 #[derive(Default)]
@@ -275,6 +278,9 @@ pub struct FakeInner {
     pub opens: AtomicUsize,
     pub repairs_recovered: Mutex<Vec<Version>>,
     pub repair_notice: Mutex<Option<hedgerow_backend::RepairNotice>>,
+    pub repair_notice_hook: Mutex<Option<Arc<RepairNoticeHook>>>,
+    pub reveal_notice: Mutex<Option<hedgerow_backend::RepairNotice>>,
+    pub repair_preflight_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     pub repair_pending: AtomicBool,
     pub repair_stage_blocked: AtomicBool,
     pub fail_install: AtomicBool,
@@ -407,6 +413,10 @@ impl Platform for Fake {
         _app: &hedgerow_catalog::AppEntry,
         _installed: &Installation,
     ) -> Result<(), PlatformError> {
+        let hook = self.0.repair_preflight_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
         if self.0.repair_stage_blocked.load(Ordering::SeqCst) {
             Err(PlatformError::RepairCopyPresent)
         } else {
@@ -419,7 +429,23 @@ impl Platform for Fake {
         _app: &hedgerow_catalog::AppEntry,
         installed: Option<&Installation>,
     ) -> Result<Option<hedgerow_backend::RepairNotice>, PlatformError> {
-        Ok(installed.and_then(|_| self.0.repair_notice.lock().unwrap().clone()))
+        let hook = self.0.repair_notice_hook.lock().unwrap().clone();
+        match hook {
+            Some(hook) => hook(installed),
+            None => Ok(installed.and_then(|_| self.0.repair_notice.lock().unwrap().clone())),
+        }
+    }
+
+    fn reveal_repair(
+        &self,
+        _app: &hedgerow_catalog::AppEntry,
+    ) -> Result<hedgerow_backend::RepairNotice, PlatformError> {
+        self.0
+            .reveal_notice
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or(PlatformError::NotSupported)
     }
 
     fn is_running(&self, inst: &Installation) -> bool {

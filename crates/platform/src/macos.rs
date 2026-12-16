@@ -1139,21 +1139,20 @@ impl crate::types::Platform for MacPlatform {
             .find_map(|dir| repair_records::discover(dir, &mac.bundle_id, &mac.app_name)))
     }
 
-    fn reveal_repair(
-        &self,
-        app: &AppEntry,
-        installed: Option<&Installation>,
-    ) -> Result<(), PlatformError> {
-        let location = self
-            .repair_notice(app, installed)?
-            .and_then(|notice| notice.location)
+    fn reveal_repair(&self, app: &AppEntry) -> Result<crate::RepairNotice, PlatformError> {
+        let notice = self
+            .repair_notice(app, None)?
+            .ok_or(PlatformError::NotSupported)?;
+        let location = notice
+            .location
+            .as_ref()
             .ok_or(PlatformError::NotSupported)?;
         let status = std::process::Command::new("/usr/bin/open")
             .arg("-R")
             .arg(location)
             .status()?;
         if status.success() {
-            Ok(())
+            Ok(notice)
         } else {
             Err(PlatformError::Io(
                 "Finder could not reveal the repair copy".into(),

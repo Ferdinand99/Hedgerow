@@ -4242,10 +4242,22 @@ fn repair_notice_is_rediscovered_without_sending_a_path_to_finder(cx: &mut TestA
             .read_with(h.cx, |model, _| model.repair_notices[&app].location.clone()),
         Some(copy)
     );
+    assert!(h.cx.debug_bounds("repair-move-folder").is_some());
     let button = h.cx.debug_bounds("repair-reveal").unwrap();
     h.cx.simulate_click(button.center(), gpui::Modifiers::default());
     h.cx.run_until_parked();
     assert_eq!(h.sent(), [Command::RevealRepairNotice(app.clone())]);
+
+    h.push(Event::RepairNotice {
+        id: app.clone(),
+        result: Ok(Some(hedgerow_backend::RepairNotice {
+            disposition: hedgerow_backend::RepairDisposition::Uncertain,
+            location: Some(PathBuf::from("/Applications/.hedgerow-repair-fixture")),
+        })),
+    });
+    h.draw();
+    assert!(h.cx.debug_bounds("repair-move-folder").is_none());
+    assert!(h.cx.debug_bounds("repair-reveal").is_some());
 
     h.push(Event::RepairNoticeCleared(app.clone()));
     h.push(Event::RepairNotice {

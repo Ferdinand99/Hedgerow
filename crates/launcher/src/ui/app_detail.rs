@@ -64,7 +64,12 @@ impl RootView {
                 .gap(px(8.0))
                 .child(t(self.locale, key))
                 .when(mac && confirmed, |panel| {
-                    panel.child(t(self.locale, "repair.move_folder"))
+                    panel.child(
+                        div()
+                            .id("repair-move-folder")
+                            .debug_selector(|| "repair-move-folder".into())
+                            .child(t(self.locale, "repair.move_folder")),
+                    )
                 })
                 .when_some(location, |panel, path| {
                     panel.child(

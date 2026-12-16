@@ -278,14 +278,7 @@ impl Ctx {
 
         if repair {
             let installation = existing.as_ref().cloned().ok_or_else(repair_unavailable)?;
-            let platform = self.platform.clone();
-            let entry = app.clone();
-            let guard = Arc::clone(&guard);
-            self.blocking(OPEN_TIMEOUT, move || {
-                let _guard = guard;
-                platform.prepare_repair(&entry, &installation)
-            })
-            .await??;
+            self.prepare_repair(&app, &installation, &guard).await?;
         }
 
         // A catalog rejection during preflight must stop the queued app before it contacts
@@ -542,6 +535,24 @@ impl Ctx {
         Ok(InstallOutcome::Installed(version))
     }
 
+    async fn prepare_repair(
+        &self,
+        app: &hedgerow_catalog::AppEntry,
+        existing: &Installation,
+        guard: &Arc<OpGuard>,
+    ) -> Result<(), OpError> {
+        let platform = self.platform.clone();
+        let entry = app.clone();
+        let installation = existing.clone();
+        let guard = Arc::clone(guard);
+        self.blocking(OPEN_TIMEOUT, move || {
+            let _guard = guard;
+            platform.prepare_repair(&entry, &installation)
+        })
+        .await??;
+        Ok(())
+    }
+
     async fn repair_windows(
         self: &Arc<Self>,
         app: hedgerow_catalog::AppEntry,
@@ -573,6 +584,16 @@ impl Ctx {
             .ok_or_else(repair_unavailable)?;
         if self.is_running(&existing).await {
             return Err(app_running());
+        }
+        self.prepare_repair(&app, &existing, &guard).await?;
+        // Preflight can block on local resources. Recheck the approved catalog entry
+        // before any repair request, and keep the checks before download and mutation.
+        let (current, fresh) = self.app_entry_for_install(&app.id, true)?;
+        if fresh != Freshness::Fresh {
+            return Err(outdated(fresh));
+        }
+        if current.latest_version != *approved || !same_install_entry(&current, &app) {
+            return Ok(InstallOutcome::OfferChanged);
         }
         use hedgerow_platform::winrepair::ASSET;
         let release =

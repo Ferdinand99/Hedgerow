@@ -417,6 +417,183 @@ async fn a_late_repair_notice_cannot_publish_after_uninstall_or_replace_a_newer_
     }
 }
 
+#[tokio::test]
+async fn a_refresh_rechecks_visible_mac_recovery_guidance_even_at_the_same_version() {
+    use hedgerow_backend::{RepairDisposition, RepairNotice};
+
+    let w = World::start(Options {
+        target: Some(Target::MacUniversal),
+        installed: Some(Installation {
+            kind: InstallKind::MacApp,
+            ..nsis_user("1.2.2")
+        }),
+        ..Options::default()
+    })
+    .await;
+    wait_state(&w.handle, |state| {
+        state.update_check.status != UpdateCheckStatus::Checking
+            && state
+                .catalog
+                .as_ref()
+                .is_some_and(|c| c.source == CatalogSource::Network)
+    })
+    .await;
+    let replaced = Arc::new(AtomicBool::new(false));
+    let location = Some("/Applications/.hedgerow-repair-fixture".into());
+    *w.fake.0.repair_notice_hook.lock().unwrap() = Some(Arc::new({
+        let replaced = Arc::clone(&replaced);
+        let location = location.clone();
+        move |_| {
+            Ok(Some(RepairNotice {
+                disposition: if replaced.load(Ordering::SeqCst) {
+                    RepairDisposition::Uncertain
+                } else {
+                    RepairDisposition::OriginalRetained
+                },
+                location: location.clone(),
+            }))
+        }
+    }));
+    w.send(Command::CheckRepairNotice(id(NN)));
+    let first = collect_until(&w.handle, |event| {
+        matches!(event, Event::RepairNotice { .. })
+    })
+    .await;
+    assert!(
+        matches!(first.last(), Some(Event::RepairNotice { result: Ok(Some(notice)), .. })
+        if notice.disposition == RepairDisposition::OriginalRetained)
+    );
+
+    // The ordinary lookup still shows the earlier confirmation. Finder is the
+    // authoritative revalidation and sees the replaced live bundle.
+    let uncertain = RepairNotice {
+        disposition: RepairDisposition::Uncertain,
+        location,
+    };
+    *w.fake.0.reveal_notice.lock().unwrap() = Some(uncertain.clone());
+    w.send(Command::RevealRepairNotice(id(NN)));
+    let revealed = collect_until(&w.handle, |event| {
+        matches!(event, Event::RepairNotice { .. })
+    })
+    .await;
+    assert!(
+        matches!(revealed.last(), Some(Event::RepairNotice { result: Ok(Some(notice)), .. }) if notice == &uncertain)
+    );
+
+    // Restore displayed advice to the old confirmation, then simulate another
+    // external replacement at the same version and location before refreshing.
+    w.send(Command::CheckRepairNotice(id(NN)));
+    let restored = collect_until(&w.handle, |event| {
+        matches!(event, Event::RepairNotice { .. })
+    })
+    .await;
+    assert!(
+        matches!(restored.last(), Some(Event::RepairNotice { result: Ok(Some(notice)), .. })
+        if notice.disposition == RepairDisposition::OriginalRetained)
+    );
+    replaced.store(true, Ordering::SeqCst);
+    w.send(Command::Refresh);
+    let refreshed = collect_until(&w.handle, |event| {
+        matches!(event, Event::RepairNotice { .. })
+    })
+    .await;
+    assert!(refreshed
+        .iter()
+        .any(|event| matches!(event, Event::RepairNoticeCleared(app) if app == &id(NN))));
+    assert!(
+        matches!(refreshed.last(), Some(Event::RepairNotice { result: Ok(Some(notice)), .. }) if notice == &uncertain)
+    );
+}
+
+#[tokio::test]
+async fn a_scan_supersedes_a_held_windows_repair_notice_after_disappearance_or_detection_failure() {
+    use hedgerow_backend::{RepairDisposition, RepairNotice};
+
+    for inconclusive in [false, true] {
+        let w = World::start(Options {
+            installed: Some(nsis_user("1.2.2")),
+            ..Options::default()
+        })
+        .await;
+        wait_state(&w.handle, |state| {
+            state.update_check.status == UpdateCheckStatus::Complete
+        })
+        .await;
+        let first = AtomicBool::new(true);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let finished = Arc::new(tokio::sync::Notify::new());
+        let (release, held) = mpsc::channel();
+        let held = Mutex::new(held);
+        *w.fake.0.repair_notice_hook.lock().unwrap() = Some(Arc::new({
+            let entered = Arc::clone(&entered);
+            let finished = Arc::clone(&finished);
+            move |installed| {
+                if first.swap(false, Ordering::SeqCst) {
+                    assert!(installed.is_some());
+                    entered.notify_one();
+                    held.lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(15))
+                        .unwrap();
+                    finished.notify_one();
+                    return Ok(Some(RepairNotice {
+                        disposition: RepairDisposition::PlacementConfirmedRecoveryRequired,
+                        location: None,
+                    }));
+                }
+                assert!(installed.is_none());
+                Ok(None)
+            }
+        }));
+        w.send(Command::CheckRepairNotice(id(NN)));
+        wait_for_signal(&entered).await;
+        if inconclusive {
+            w.fake.0.fail_detect.store(true, Ordering::SeqCst);
+        } else {
+            w.fake.set_installation(None);
+        }
+        w.send(Command::Refresh);
+        let refreshed = collect_until(&w.handle, |event| {
+            matches!(event, Event::RepairNotice { .. })
+        })
+        .await;
+        assert!(
+            refreshed
+                .iter()
+                .filter(|event| matches!(event, Event::RepairNoticeCleared(app) if app == &id(NN)))
+                .count()
+                >= 2
+        );
+        assert!(
+            matches!(
+                refreshed.last(),
+                Some(Event::RepairNotice { result: Err(_), .. })
+            ) && inconclusive
+                || matches!(
+                    refreshed.last(),
+                    Some(Event::RepairNotice {
+                        result: Ok(None),
+                        ..
+                    })
+                ) && !inconclusive
+        );
+        release.send(()).unwrap();
+        wait_for_signal(&finished).await;
+        assert!(tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if matches!(
+                    w.handle.events.recv().await.unwrap(),
+                    Event::RepairNotice { .. }
+                ) {
+                    return;
+                }
+            }
+        })
+        .await
+        .is_err());
+    }
+}
+
 async fn assert_scan_loses_to_operation(command: Command, late_failure: bool, post_failure: bool) {
     let w = World::start(Options {
         installed: Some(nsis_user("1.2.2")),
@@ -2171,6 +2348,27 @@ async fn a_refused_homepage_has_its_own_failure_event() {
     );
 }
 
+// The update check publishes Complete before the artwork worker begins. The two
+// screenshots are the last network batch in this fixture, after icons and news.
+async fn wait_for_repair_fixture_network_to_settle(w: &World) {
+    wait_state(&w.handle, |state| {
+        state.update_check.status == UpdateCheckStatus::Complete
+    })
+    .await;
+    let mut screenshots = std::collections::HashSet::new();
+    while screenshots.len() < 2 {
+        if let Event::ImageReady { url, .. } = next_event(&w.handle).await {
+            if matches!(
+                url.path(),
+                "/catalog/v1/screenshots/nimble-newt.png"
+                    | "/catalog/v1/screenshots/patient-partridge.png"
+            ) {
+                screenshots.insert(url);
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn recovery_command_uses_the_installed_release_even_when_the_catalog_is_expired() {
     let w = World::start(Options {
@@ -2179,7 +2377,7 @@ async fn recovery_command_uses_the_installed_release_even_when_the_catalog_is_ex
         ..Options::default()
     })
     .await;
-    w.ready().await;
+    wait_for_repair_fixture_network_to_settle(&w).await;
     w.fake
         .0
         .repair_pending
@@ -2204,27 +2402,48 @@ async fn a_blocking_repair_stage_is_reported_before_release_requests() {
         ..Options::default()
     })
     .await;
-    wait_state(&w.handle, |state| {
-        state.update_check.status == UpdateCheckStatus::Complete
-    })
-    .await;
+    wait_for_repair_fixture_network_to_settle(&w).await;
     w.fake.0.repair_stage_blocked.store(true, Ordering::SeqCst);
-    let release_requests = || {
-        w.server
-            .requests()
-            .iter()
-            .filter(|request| {
-                request.path.contains("/releases/") && request.path.contains("Nimble-Newt")
-            })
-            .count()
-    };
-    let before = release_requests();
+    let before = w.server.requests().len();
     w.send(Command::Repair(hedgerow_backend::AppUpdate {
         id: id(NN),
         version: ver("1.2.3"),
     }));
     w.expect_error(NN, OpErrorKind::RepairCopyPresent).await;
-    assert_eq!(release_requests(), before);
+    assert_eq!(w.server.requests().len(), before);
+}
+
+#[tokio::test]
+async fn an_expired_catalog_after_windows_repair_preflight_stops_before_network() {
+    let w = World::start(Options {
+        installed: Some(nsis_user("1.2.3")),
+        ..Options::default()
+    })
+    .await;
+    wait_for_repair_fixture_network_to_settle(&w).await;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let (release, held) = mpsc::channel();
+    let held = Mutex::new(held);
+    *w.fake.0.repair_preflight_hook.lock().unwrap() = Some(Arc::new({
+        let entered = Arc::clone(&entered);
+        move || {
+            entered.notify_one();
+            held.lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(15))
+                .unwrap();
+        }
+    }));
+    let before = w.server.requests().len();
+    w.send(Command::Repair(hedgerow_backend::AppUpdate {
+        id: id(NN),
+        version: ver("1.2.3"),
+    }));
+    wait_for_signal(&entered).await;
+    w.set_clock("2027-02-01T00:00:00Z");
+    release.send(()).unwrap();
+    w.expect_error(NN, OpErrorKind::CatalogOutdated).await;
+    assert_eq!(w.server.requests().len(), before);
 }
 
 #[tokio::test]

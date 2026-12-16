@@ -208,15 +208,23 @@ impl Installations {
         }
     }
 
-    fn record_scan(&mut self, scanned: Vec<(AppId, u64)>, found: Result<Vec<Detection>, OpError>) {
+    fn record_scan(
+        &mut self,
+        scanned: Vec<(AppId, u64)>,
+        found: Result<Vec<Detection>, OpError>,
+    ) -> Vec<(AppId, bool)> {
+        let mut accepted = Vec::new();
         let mut found = found.unwrap_or_default().into_iter();
         for (id, revision) in scanned {
             // A timed-out scan has no answers. Only mark apps that still have the same revision.
             let result = found.next().unwrap_or(Err(()));
             if self.revision(&id) == revision && !self.mutating.contains(&id) {
+                let conclusive = result.is_ok();
                 self.record(&id, result);
+                accepted.push((id, conclusive));
             }
         }
+        accepted
     }
 }
 
@@ -606,7 +614,16 @@ impl Ctx {
     fn begin_repair_notice(&self, id: &AppId) -> Option<(AppEntry, u64, u64)> {
         let busy = self.lock_busy();
         let mut shared = self.lock_shared();
-        let request = self.clear_repair_notice(&mut shared, id);
+        self.begin_repair_notice_locked(&busy, &mut shared, id)
+    }
+
+    fn begin_repair_notice_locked(
+        &self,
+        busy: &Busy,
+        shared: &mut Shared,
+        id: &AppId,
+    ) -> Option<(AppEntry, u64, u64)> {
+        let request = self.clear_repair_notice(shared, id);
         if busy
             .apps
             .get(id)
@@ -659,28 +676,30 @@ impl Ctx {
                     .get(&app.id)
                     .is_none_or(|kind| *kind == ReservationKind::Open)
         };
-        let mut result = self.read_repair_notice(&app).await;
-        if reveal
-            && result.as_ref().is_ok_and(|notice| {
-                notice
-                    .as_ref()
-                    .is_none_or(|notice| notice.location.is_none())
-            })
-        {
-            result = Err(PlatformError::NotSupported.into());
-        }
-        if reveal && result.is_ok() {
-            {
-                let busy = self.lock_busy();
-                let shared = self.lock_shared();
-                if !current(&busy, &shared) {
-                    return;
+        let result = if reveal {
+            match self.acquire(&app.id, ReservationKind::Open, false) {
+                Ok((guard, _)) => {
+                    {
+                        let busy = self.lock_busy();
+                        let shared = self.lock_shared();
+                        if !current(&busy, &shared) {
+                            return;
+                        }
+                    }
+                    let platform = self.platform.clone();
+                    let entry = app.clone();
+                    self.blocking(Duration::from_secs(30), move || {
+                        let _guard = guard;
+                        platform.reveal_repair(&entry)
+                    })
+                    .await
+                    .and_then(|result| result.map(Some).map_err(OpError::from))
                 }
+                Err(error) => Err(error.into()),
             }
-            if let Err(error) = self.reveal_checked_repair_folder(&app).await {
-                result = Err(error);
-            }
-        }
+        } else {
+            self.read_repair_notice(&app).await
+        };
         let busy = self.lock_busy();
         let shared = self.lock_shared();
         if current(&busy, &shared) {
@@ -689,19 +708,6 @@ impl Ctx {
                 result,
             });
         }
-    }
-
-    async fn reveal_checked_repair_folder(self: &Arc<Self>, app: &AppEntry) -> Result<(), OpError> {
-        let (guard, _) = self.acquire(&app.id, ReservationKind::Open, false)?;
-        let platform = self.platform.clone();
-        let entry = app.clone();
-        self.blocking(Duration::from_secs(30), move || {
-            let _guard = guard;
-            // The platform revalidates the folder using the app entry, with no caller path.
-            platform.reveal_repair(&entry, None)
-        })
-        .await?
-        .map_err(OpError::from)
     }
 
     /// Looks the app up on the system and records even an inconclusive result or timeout.
@@ -914,7 +920,35 @@ impl Ctx {
                     .collect::<Vec<_>>()
             })
             .await;
-        self.lock_shared().installations.record_scan(scanned, found);
+        let lookups = {
+            let busy = self.lock_busy();
+            let mut shared = self.lock_shared();
+            let accepted = shared.installations.record_scan(scanned, found);
+            let mut lookups = Vec::new();
+            for (id, conclusive) in accepted {
+                if !shared.repair_notice_requests.contains_key(&id) {
+                    continue;
+                }
+                // A replacement can have the same detected path and version. Recheck
+                // observed notices against current disk identities after every accepted scan.
+                if conclusive {
+                    if let Some(lookup) = self.begin_repair_notice_locked(&busy, &mut shared, &id) {
+                        lookups.push(lookup);
+                    }
+                } else {
+                    self.clear_repair_notice(&mut shared, &id);
+                    self.send(Event::RepairNotice {
+                        id,
+                        result: Err(OpError::other("the installed app could not be checked")),
+                    });
+                }
+            }
+            lookups
+        };
+        for lookup in lookups {
+            let ctx = self.clone();
+            tokio::spawn(async move { ctx.repair_notice_action(lookup, false).await });
+        }
     }
 
     fn stop_queue_for_expired_catalog(&self) {
@@ -1581,7 +1615,8 @@ mod tests {
         ];
         installations.record(&removed, Ok(None));
 
-        installations.record_scan(scan, Err(OpError::other("it took too long")));
+        let observations = installations.record_scan(scan, Err(OpError::other("it took too long")));
+        assert_eq!(observations, [(untouched.clone(), false)]);
 
         assert_eq!(installations.known.get(&removed), Some(&None));
         assert!(!installations.failed.contains(&removed));

@@ -1065,6 +1065,8 @@ impl crate::types::Platform for WindowsPlatform {
     }
 
     fn prepare_repair(&self, app: &AppEntry, existing: &Installation) -> Result<(), PlatformError> {
+        let target = Self::target(app)?;
+        self.check_repair_target(target, existing)?;
         crate::winrepair::native::prepare(app, existing)
     }
 

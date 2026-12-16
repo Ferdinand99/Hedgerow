@@ -82,11 +82,8 @@ pub trait Platform: Send + Sync {
         Ok(None)
     }
 
-    fn reveal_repair(
-        &self,
-        _app: &AppEntry,
-        _installed: Option<&Installation>,
-    ) -> Result<(), PlatformError> {
+    /// Reveals the folder and returns the same verified notice used to select it.
+    fn reveal_repair(&self, _app: &AppEntry) -> Result<RepairNotice, PlatformError> {
         Err(PlatformError::NotSupported)
     }
 
