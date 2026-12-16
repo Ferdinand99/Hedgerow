@@ -2415,7 +2415,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "hedgerow"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-channel",
  "block2 0.6.2",
@@ -2450,7 +2450,7 @@ dependencies = [
 
 [[package]]
 name = "hedgerow-backend"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-channel",
  "flate2",
@@ -2475,7 +2475,7 @@ dependencies = [
 
 [[package]]
 name = "hedgerow-catalog"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "base64 0.23.1",
  "hedgerow-catalog",
@@ -2490,7 +2490,7 @@ dependencies = [
 
 [[package]]
 name = "hedgerow-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -2513,7 +2513,7 @@ dependencies = [
 
 [[package]]
 name = "hedgerow-platform"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "flate2",
  "hedgerow-catalog",
@@ -2536,7 +2536,7 @@ dependencies = [
 
 [[package]]
 name = "hedgerow-tool"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "assert_cmd",
  "base64 0.23.1",
@@ -2561,7 +2561,7 @@ dependencies = [
 
 [[package]]
 name = "hedgerow-ui-model"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "hedgerow-backend",
  "hedgerow-catalog",
