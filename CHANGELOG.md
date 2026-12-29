@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.1](https://github.com/Ferdinand99/Hedgerow/compare/v0.5.0...v0.5.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* **deps:** update zbus to 6.9.0 ([#43](https://github.com/Ferdinand99/Hedgerow/issues/43)) ([bfac3c5](https://github.com/Ferdinand99/Hedgerow/commit/bfac3c5d7274551779b3f483512c19ef146defb7))
+
 ## [0.5.0](https://github.com/Ferdinand99/Hedgerow/compare/v0.4.0...v0.5.0) (2026-12-16)
 
 
